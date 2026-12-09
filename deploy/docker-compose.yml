@@ -1,0 +1,218 @@
+name: chokepoint
+
+x-upstream: &upstream
+  build:
+    context: ../engine
+  image: chokepoint-engine:dev
+  restart: unless-stopped
+
+services:
+  redis:
+    image: redis:7.4.1-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  upstream-healthy:
+    <<: *upstream
+    command: ["/usr/local/bin/upstream", "-mode", "healthy"]
+    environment:
+      UPSTREAM_LISTEN: ":9001"
+      UPSTREAM_MODE: healthy
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_SERVICE_NAME: chokepoint-upstream-healthy
+    ports:
+      - "127.0.0.1:9001:9001"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9001/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  upstream-slow:
+    <<: *upstream
+    command: ["/usr/local/bin/upstream", "-mode", "slow"]
+    environment:
+      UPSTREAM_LISTEN: ":9002"
+      UPSTREAM_MODE: slow
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_SERVICE_NAME: chokepoint-upstream-slow
+    ports:
+      - "127.0.0.1:9002:9002"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9002/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  upstream-flaky:
+    <<: *upstream
+    command: ["/usr/local/bin/upstream", "-mode", "flaky"]
+    environment:
+      UPSTREAM_LISTEN: ":9003"
+      UPSTREAM_MODE: flaky
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_SERVICE_NAME: chokepoint-upstream-flaky
+    ports:
+      - "127.0.0.1:9003:9003"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9003/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  upstream-degrading:
+    <<: *upstream
+    command: ["/usr/local/bin/upstream", "-mode", "degrading"]
+    environment:
+      UPSTREAM_LISTEN: ":9004"
+      UPSTREAM_MODE: degrading
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_SERVICE_NAME: chokepoint-upstream-degrading
+    ports:
+      - "127.0.0.1:9004:9004"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9004/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  otel-collector:
+    # Contrib image is minimal (no shell); wrap it on alpine so wget exists for the healthcheck.
+    build:
+      dockerfile_inline: |
+        FROM otel/opentelemetry-collector-contrib:0.111.0 AS collector
+        FROM alpine:3.20
+        COPY --from=collector /otelcol-contrib /otelcol-contrib
+        USER 10001
+        ENTRYPOINT ["/otelcol-contrib"]
+    image: chokepoint-otel-collector:dev
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./observability/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+      - "127.0.0.1:13133:13133"
+    depends_on:
+      tempo:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:13133/"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-lifecycle
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  tempo:
+    image: grafana/tempo:2.6.1
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    volumes:
+      - ./observability/tempo.yaml:/etc/tempo/tempo.yaml:ro
+    ports:
+      - "127.0.0.1:3200:3200"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3200/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 15s
+
+  grafana:
+    image: grafana/grafana:11.3.1
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3001:3000"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+      tempo:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  proxy:
+    <<: *upstream
+    command: ["/usr/local/bin/chokepoint"]
+    environment:
+      CHOKEPOINT_LISTEN: ":8080"
+      CHOKEPOINT_ADMIN_LISTEN: ":8081"
+      CHOKEPOINT_CONFIG: /etc/chokepoint/rules.yaml
+      REDIS_ADDR: redis:6379
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_SERVICE_NAME: chokepoint-proxy
+    volumes:
+      - ./chokepoint/rules.yaml:/etc/chokepoint/rules.yaml:ro
+    ports:
+      - "8080:8080"
+      - "127.0.0.1:8081:8081"
+    depends_on:
+      redis:
+        condition: service_healthy
+      otel-collector:
+        condition: service_healthy
+      upstream-healthy:
+        condition: service_healthy
+      upstream-slow:
+        condition: service_healthy
+      upstream-flaky:
+        condition: service_healthy
+      upstream-degrading:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  web:
+    build:
+      context: ../web
+    image: chokepoint-web:dev
+    restart: unless-stopped
+    environment:
+      CHOKEPOINT_ADMIN_URL: http://proxy:8081
+      PORT: "3000"
+      HOSTNAME: 0.0.0.0
+    ports:
+      - "3000:3000"
+    depends_on:
+      proxy:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s

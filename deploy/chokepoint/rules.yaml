@@ -1,0 +1,31 @@
+version: 1
+
+upstreams:
+  healthy:   { url: "http://upstream-healthy:9001" }
+  slow:      { url: "http://upstream-slow:9002" }
+  flaky:     { url: "http://upstream-flaky:9003" }
+  degrading: { url: "http://upstream-degrading:9004" }
+
+routes:
+  - match: { path_prefix: /orders, method: [GET, POST] }
+    upstream: healthy
+    rate_limit: { algo: sliding_window, limit: 100, window: 1s, key: header:X-Api-Key }
+    breaker: { error_rate: 0.5, min_requests: 20, open_for: 10s }
+    faults: []
+
+  - match: { path_prefix: /search }
+    upstream: slow
+    rate_limit: { algo: token_bucket, limit: 200, window: 1s, key: ip }
+    breaker: { error_rate: 0.5, min_requests: 20, open_for: 10s }
+
+  - match: { path_prefix: /payments }
+    upstream: flaky
+    breaker: { error_rate: 0.5, min_requests: 20, open_for: 10s }
+
+  - match: { path_prefix: /reports }
+    upstream: degrading
+    breaker: { error_rate: 0.6, min_requests: 50, open_for: 15s }
+
+  # Fallback: anything else goes to the healthy upstream.
+  - match: { path_prefix: / }
+    upstream: healthy
