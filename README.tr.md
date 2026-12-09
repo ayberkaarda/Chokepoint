@@ -1,0 +1,280 @@
+<div align="center">
+
+# Chokepoint
+
+**Go ile HTTP katmanından başlayarak yazılmış bir ters vekil sunucu (reverse proxy), hız sınırlayıcı ve yük üreteci: tek bir panodan trafiği kısmak, bozmak ve yeniden oynatmak, bir servisin tam olarak nerede çöktüğünü göstermek için.**
+
+[English](README.md) | Türkçe
+
+[![CI](https://github.com/ayberkaarda/Chokepoint/actions/workflows/ci.yml/badge.svg)](https://github.com/ayberkaarda/Chokepoint/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+<img src="docs/images/design/01-traffic-wall.png" alt="Chokepoint trafik duvarının tasarım maketi: her rota için canlı istek hızı grafiği, durum kodu dağılımı ve p50/p95/p99 gecikme çizgileri" width="900">
+
+</div>
+
+> **Yayın öncesi.** P0 fazı (iskelet) sürüyor: Go modülü, Next.js pano kabuğu, demo upstream servisleri ve gözlemlenebilirlik yığınıyla Docker Compose ortamı ve CI. Vekil sunucu istekleri `deploy/chokepoint/rules.yaml` dosyasına göre yol önekiyle demo upstream'lere yönlendiriyor; aşağıda mod ya da özellik olarak anlatılan geri kalan her şey fazlara göre planlanmıştır ve henüz yazılmadı. Görseller tasarım maketidir. Bkz. [Proje durumu](#proje-durumu).
+
+**Göz atmaya değer:**
+
+- **`httputil.ReverseProxy` değil, kendi iletim döngüsü.** Çekirdek yol doğrudan `net/http` üzerine yazılıyor: bağlantı havuzu ve zaman aşımlarıyla ayarlanmış bir upstream transport'u, hop-by-hop başlıkların temizlenmesi, `X-Forwarded-*`, akış hâlinde gövdeler ve düz `func(Handler) Handler` biçiminde ara katmanlar; böylece bir isteğin her adımı görünür ve ölçülebilir olur ([ADR-0001](docs/adr/0001-own-forwarding-loop.md)).
+- **Tek Redis gidiş-dönüşünde dağıtık hız sınırı.** Paylaşılan sınırlayıcı, önceki pencereyi ağırlıklandıran bir kayan pencere sayacıdır ve tek bir Lua betiği olarak çalışır; böylece birden fazla vekil kopyası, oku-değiştir-yaz yarışı olmadan tek bir sınırı paylaşabilir. Yerel durum için atomik işlemlerle kilitsiz bir token bucket var.
+- **Hiçbir isteği düşürmeden kural yenileme.** Kural değişikliği doğrulanır, değişmez bir anlık görüntüye derlenir ve eskisinin yerine bütün olarak bir `atomic.Pointer` arkasında geçer: yoldaki istekler başladıkları sürümle biter, yeni istekler yenisini görür.
+- **Ham örnek tutmadan yüzdelikler.** Her rota birer saniyelik histogramlardan oluşan bir halka tutar; bunlar 1 dakikalık ve 5 dakikalık pencerelerde birleşir. Böylece p50/p95/p99 yüksek istek hızlarında da ucuz kalır ve pano her saniye taze bir görüntü alır.
+- **Yalan söylemeyen yük rakamları.** Açık modelli yük üreteci her isteği planlanan anında gönderir ve gecikmeyi bu planlanan başlangıçtan ölçer; bu da coordinated omission hatasını düzeltir. Yanında sabit eşzamanlılıklı kapalı model ve rampa profilleri bulunur.
+- **Sır sızdırmayan yakalamalar.** Yakalama noktası istek/yanıt çiftlerini sınırlı bir bellek içi halkada tutar; gövde boyutu sınırı ve bir maskeleme listesi (`Authorization`, `Cookie`) her şey saklanmadan önce uygulanır.
+
+## Demo
+
+Kayıt P6'da gelecek.
+
+## Özellikler
+
+Üç mod da tek bir vekil çekirdeğini ve tek bir panoyu paylaşır. Yol önekiyle yönlendirme dışında hepsi planlanmıştır, henüz yazılmadı; her parçayı hangi fazın getireceği [Proje durumu](#proje-durumu) bölümünde yazıyor.
+
+- **Ağ geçidi (Gateway) modu.** Yol öneki ve metoda göre yönlendirme, hız sınırlama (yerel token bucket ya da bir başlığa göre anahtarlanan Redis kayan pencere), devre kesici (kapalı, açık, deneme kotalı yarı açık; açıkken `Retry-After` ile `503`), rota başına canlı gecikme yüzdelikleri ve yeniden başlatma gerektirmeden çalışma anında değiştirilen sürümlü kurallar.
+- **İnceleme (Inspect) modu.** İstek/yanıt çiftlerinin yakalanması, canlı akış üzerinde süzgeç (rota, durum, eşiğin üstünde gecikme, metin araması), yakalanan bir isteğin düzenlenip yeniden oynatılması ve iki yanıtın JSON farkı.
+- **Kaos/Yük (Chaos/Load) modu.** Kurala bağlı hata enjeksiyonu (gecikme, hata durumu, bağlantı düşürme; her biri bir olasılıkla), açık ve kapalı modeller ve rampalarla bir hedefe yük koşuları, ve istek hızını, hata oranını ve zaman içindeki gecikme dağılımını gösteren, p99'un SLO'yu aştığı noktayı işaretleyen bir koşu raporu.
+
+## Mimari
+
+```mermaid
+flowchart LR
+  subgraph Clients
+    APP["Client traffic"]
+    LG["Load generator<br/>(Go, in-process or worker)"]
+  end
+  subgraph Proxy["Chokepoint proxy (Go)"]
+    L["Listener<br/>HTTP/1.1"]
+    subgraph Chain["Middleware chain"]
+      RT["Router"]
+      RL["Rate limiter"]
+      CB["Circuit breaker"]
+      FI["Fault injector<br/>delay, error, drop"]
+      CAP["Capture tap"]
+    end
+    UP["Upstream pool<br/>keep-alive, timeouts"]
+    STATS["Stats engine<br/>histograms per route, 1s buckets"]
+    CFG["Config store<br/>atomic.Pointer snapshot"]
+  end
+  REDIS[("Redis<br/>shared limiter state")]
+  CS[("Capture store<br/>ring + SQLite")]
+  ADMIN["Admin API<br/>REST + WebSocket"]
+  UI["Dashboard (Next.js)"]
+  SVC["Demo upstream services<br/>(healthy, slow, flaky, degrading)"]
+  OTEL["OTel → Prometheus / Tempo / Grafana"]
+
+  APP --> L
+  LG --> L
+  L --> RT --> RL --> CB --> FI --> UP --> SVC
+  UP --> CAP --> CS
+  RL <--> REDIS
+  Chain --> STATS
+  ADMIN --> CFG
+  CFG -. "hot reload" .-> Chain
+  STATS -- "1s snapshots" --> ADMIN
+  CS --> ADMIN
+  ADMIN <-- WS --> UI
+  ADMIN --> LG
+  Proxy -.-> OTEL
+```
+
+Bir isteğin zinciri bu sırayla geçmesi planlanıyor: rota eşleme, hız sınırı, devre kesici, hata enjeksiyonu, upstream, yakalama. Yönetim API'si bir kural değişikliğini doğrular, derler ve yapılandırma işaretçisini değiştirir; istatistik motoru saniyelik görüntüyü yönetim API'si üzerinden WebSocket ile panoya iter. Yenilenen bir kuralla isteğin akış diyagramı, paket düzeni, kural modeli ve temel mühendislik problemleri [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) dosyasında.
+
+## Tasarım önizlemesi
+
+Bunlar planlanan panonun tasarım maketleridir; fazlar tamamlandıkça yerlerini gerçek ekran görüntüleri alacak.
+
+### Trafik duvarı
+
+Her rota için canlı istek hızı grafiği, durum kodu dağılımı ve p50/p95/p99 çizgilerini taşıyan bir kart.
+
+<img src="docs/images/design/01-traffic-wall.png" alt="Trafik duvarı maketi" width="900">
+
+### Rota ayrıntısı
+
+Tek bir rotanın kayan pencere üzerindeki gecikme histogramı, sınırlayıcı ve devre kesici durumuyla birlikte.
+
+<img src="docs/images/design/02-route-detail.png" alt="Rota ayrıntısı maketi" width="900">
+
+### Kural düzenleyici
+
+Sürümlü kural kümesi JSON şemasına karşı düzenlenir ve atomik değişimden önce doğrulanır.
+
+<img src="docs/images/design/03-rule-editor.png" alt="Kural düzenleyici maketi" width="900">
+
+### Yakalama gezgini
+
+Rota, durum, gecikme ve metin üzerinde çalışan bir süzgeç diliyle yakalanmış istek/yanıt çiftleri.
+
+<img src="docs/images/design/04-capture-explorer.png" alt="Yakalama gezgini maketi" width="900">
+
+### Yeniden oynatma ve fark
+
+Yakalanan bir istek düzenlenip yeniden oynatılır; özgün ve yeni yanıtın JSON farkı gösterilir.
+
+<img src="docs/images/design/05-replay-diff.png" alt="Yeniden oynatma ve fark maketi" width="900">
+
+### Yük koşusu
+
+Bozulan upstream'e karşı bir rampa: zaman içinde istek hızı, hata oranı ve p99, p99'un SLO'yu aştığı noktayla birlikte.
+
+<img src="docs/images/design/06-load-run.png" alt="Yük koşusu maketi" width="900">
+
+## Teknoloji yığını
+
+| Bileşen | Yol | Yığın |
+|---|---|---|
+| engine | [`engine`](engine) | Go 1.24 modülü: `cmd/chokepoint` (vekil veri düzlemi ve yönetim API'si) ve `cmd/upstream` (`healthy`, `slow`, `flaky` ve `degrading` modlarıyla demo upstream); `log/slog` ile JSON loglar, OTLP/HTTP üzerinden OpenTelemetry |
+| web | [`web`](web) | Next.js (App Router, standalone çıktı), katı TypeScript, pnpm, ESLint, Prettier, Vitest |
+| deploy | [`deploy`](deploy) | Docker Compose: vekil, Redis, dört demo upstream, web, OpenTelemetry Collector, Prometheus, Tempo, hazır panolarıyla Grafana |
+| CI | [`.github/workflows`](.github/workflows) | GitHub Actions: engine, web, imaj derleme ve Compose duman testi işleri |
+
+## Hızlı başlangıç
+
+Gereksinim: Compose v2 ile Docker. Makinede başka hiçbir şey gerekmez, harici API anahtarı da gerekmez.
+
+```sh
+git clone https://github.com/ayberkaarda/Chokepoint.git
+cd Chokepoint
+docker compose -f deploy/docker-compose.yml up --build
+```
+
+Her servisin bir sağlık kontrolü vardır ve bağımlı servisler, bağımlılıkları sağlıklı olana kadar bekler. P0'da veri düzlemi (`:8080`) istekleri [`deploy/chokepoint/rules.yaml`](deploy/chokepoint/rules.yaml) dosyasına göre yol önekiyle yönlendirir: `/orders` → `upstream-healthy`, `/search` → `upstream-slow`, `/payments` → `upstream-flaky` (yanıtların yaklaşık %20'si bilerek `500`), `/reports` → `upstream-degrading`, geri kalan her şey → `upstream-healthy`. `rate_limit`, `breaker` ve `faults` alanları okunup doğrulanır ama henüz uygulanmaz.
+
+| Servis (Compose adı) | Makine portu | Sağlık kontrolü |
+|---|---|---|
+| `proxy` veri düzlemi | 8080 | Yönetim portunda `GET /healthz` |
+| `proxy` yönetim API'si | 8081 | `GET /healthz` → 200 `{"status":"ok"}` |
+| `upstream-healthy` | 9001 | `GET /healthz` |
+| `upstream-slow` | 9002 | `GET /healthz` |
+| `upstream-flaky` | 9003 | `GET /healthz` |
+| `upstream-degrading` | 9004 | `GET /healthz` |
+| `redis` | 6379 | `redis-cli ping` |
+| `web` (pano) | 3000 | `GET /api/health` → 200 |
+| `otel-collector` | 4317 (gRPC), 4318 (HTTP), 13133 (sağlık) | `GET :13133/` |
+| `prometheus` | 9090 | `GET /-/ready` |
+| `tempo` | 3200 | `GET /ready` |
+| `grafana` | 3001 (konteyner içinde 3000) | `GET /api/health` |
+
+Ardından panoyu (P0'da bir yer tutucu sayfa) <http://localhost:3000> adresinde, Grafana'yı <http://localhost:3001> adresinde açın ve vekil üzerinden bir istek gönderin:
+
+```sh
+curl -i http://localhost:8080/
+scripts/smoke.sh   # tüm sağlık uç noktalarını ve bir vekil isteğini kontrol eder
+```
+
+## Kaynaktan derleme
+
+Gereksinimler: Go 1.24 veya üstü, pnpm ile Node.js 22 ve imajlar için Docker. Her bloğu deponun kök dizininden çalıştırın.
+
+**Engine.** Dört demo upstream'i her biri ayrı bir terminalde başlatın:
+
+```sh
+cd engine
+go build ./...
+go run ./cmd/upstream -mode healthy   -listen :9001
+go run ./cmd/upstream -mode slow      -listen :9002
+go run ./cmd/upstream -mode flaky     -listen :9003
+go run ./cmd/upstream -mode degrading -listen :9004
+```
+
+Compose kural dosyası upstream'leri konteyner adlarıyla (`upstream-healthy:9001` vb.) anar; bu adlar makinede çözümlenmez. `localhost`'u gösteren yerel bir kopya yazın ve vekili onunla başlatın:
+
+```sh
+cd engine
+sed 's#//upstream-[a-z]*:#//localhost:#' ../deploy/chokepoint/rules.yaml > "${TMPDIR:-/tmp}/chokepoint-rules.yaml"
+go run ./cmd/chokepoint -config "${TMPDIR:-/tmp}/chokepoint-rules.yaml"   # :8080'de vekil, :8081'de yönetim API'si
+curl -i http://localhost:8080/orders
+```
+
+Kural dosyası olmadan vekil hiç rotasız başlar ve her isteğe `502 no route` ile yanıt verir; `-fallback-upstream http://localhost:9001` (ya da `CHOKEPOINT_FALLBACK_UPSTREAM`) eşleşmeyen istekleri bunun yerine tek bir upstream'e gönderir.
+
+**Web ve imajlar:**
+
+```sh
+cd web
+pnpm install
+pnpm build
+cd ..
+docker build -t chokepoint-engine engine
+docker build -t chokepoint-web web
+```
+
+Vekil ayarlarını bayraklardan ya da ortam değişkenlerinden okur: `CHOKEPOINT_LISTEN` (`:8080`), `CHOKEPOINT_ADMIN_LISTEN` (`:8081`), `CHOKEPOINT_CONFIG` (kural dosyası; varsayılanı `/etc/chokepoint/rules.yaml`, Compose `deploy/chokepoint/rules.yaml` dosyasını buraya bağlar), `CHOKEPOINT_FALLBACK_UPSTREAM`, `REDIS_ADDR`, `OTEL_EXPORTER_OTLP_ENDPOINT` ve `OTEL_SERVICE_NAME`. `OTEL_EXPORTER_OTLP_ENDPOINT` boşsa telemetri gönderimi kapalıdır. Pano yönetim API'sine `CHOKEPOINT_ADMIN_URL` üzerinden ulaşır.
+
+## Testler ve kalite kapıları
+
+| Kapı | Komut | Ne çalıştırır |
+|---|---|---|
+| Go biçim | `gofmt -l engine` | Biçimlenmemiş bir Go dosyası varsa başarısız olur |
+| Go lint | `golangci-lint run ./...` (`engine` içinde) | Modül için yapılandırılmış linter'lar |
+| Go testleri | `go test -race ./...` (`engine` içinde) | Yarış dedektörüyle birim testleri |
+| web lint | `pnpm lint` ve `pnpm format:check` (`web` içinde) | ESLint ve Prettier |
+| web tipleri | `pnpm typecheck` (`web` içinde) | Katı `tsc --noEmit` |
+| web testleri | `pnpm test` (`web` içinde) | Vitest |
+| web derleme | `pnpm build` (`web` içinde) | Next.js üretim derlemesi |
+| duman testi | `docker compose -f deploy/docker-compose.yml up -d --build --wait` ardından `scripts/smoke.sh` | Tüm yığın, her sağlık uç noktası ve bir vekil isteği |
+
+Sonraki fazlar sınırlayıcılar için özellik tabanlı testler ("hiçbir pencerede sınır artı patlama payından fazlasını kabul etmez"), `goleak` ile goroutine sızıntısı kontrolleri ve iki kopyalı sınırlayıcı doğruluk testi ekleyecek.
+
+### CI
+
+Pull request'ler ve `main` dalına yapılan push'lar tek bir iş akışını, `ci.yml`'ı çalıştırır; dört işi vardır: `engine` (gofmt kontrolü, golangci-lint, `go test -race ./...`), `web` (`pnpm install --frozen-lockfile`, lint, biçim kontrolü, tip kontrolü, testler, derleme), `images` (engine ve web imajlarının Docker derlemesi) ve `smoke` (diğerlerinden sonra: Compose yığını `--wait` ile ayağa kalkar, `scripts/smoke.sh` çalışır, ardından `down -v`). Bir pull request yalnızca CI yeşilken birleştirilir. Henüz kıyaslama iş akışı yok: kıyaslamalar P1 (vekil ek yükü) ve P6 (yayımlanan rakamlar) ile gelecek ve ayrı, elle tetiklenen bir iş akışında çalışacak; asla pull request kapısı olmayacak.
+
+## Kıyaslamalar
+
+Henüz rakam yok. Yayımlanması planlanan kıyaslamalar, her biri ölçüldüğü makine ve yeniden üretme yöntemiyle birlikte:
+
+- **Vekil ek yükü:** sağlıklı upstream'e doğrudan çağrılara göre vekilin eklediği p50 ve p99 gecikme.
+- **Verim:** çekirdek başına en yüksek saniyedeki istek sayısı.
+- **Kopyalar arası sınırlayıcı doğruluğu:** 100 rps'lik bir sınırı paylaşan iki vekil kopyasının bu sınırı yük altında ne kadar tuttuğu.
+- **Yük üreteci doğruluğu:** Chokepoint'in açık modelli üretecinin bir referans yük aracıyla karşılaştırılması.
+
+## Proje durumu
+
+| Faz | Kapsam | Durum |
+|---|---|---|
+| P0 | İskelet: Go modülü, Next.js pano kabuğu, demo upstream'ler ve gözlemlenebilirlikle Compose yığını, CI | Sürüyor |
+| P1 | İletim çekirdeği: dinleyici, yönlendirici, upstream havuzu, zaman aşımları, akış, başlık hijyeni, düzgün kapanış | Planlandı |
+| P2 | Sınırlayıcılar ve devre kesici: token bucket, Redis kayan pencere, devre kesici, özellik tabanlı testler | Planlandı |
+| P3 | İstatistik ve yönetim: rota başına istatistik motoru, yönetim REST ve WebSocket, sıcak yenilemeli sürümlü kurallar | Planlandı |
+| P4 | Yakalama ve yeniden oynatma: yakalama halkası, süzgeçler, düzenleyip yeniden oynatma, yanıt farkı | Planlandı |
+| P5 | Hata enjeksiyonu ve yük üreteci: gecikme, durum ve düşürme hataları, açık ve kapalı modeller, rampalar, koşu raporları | Planlandı |
+| P6 | Pano ve gözlemlenebilirlik cilası: trafik duvarı, histogramlar, kural düzenleyici, yük koşusu görünümü, vekil üzerinden izler, Grafana panosu, demo kaydı, kıyaslamalar | Planlandı |
+
+Güncel faz, açık pull request, son CI sonucu ve sonraki adım [docs/STATUS.md](docs/STATUS.md) dosyasında izlenir.
+
+### Bilinen sınırlamalar
+
+- **Yalnızca iskelet:** P0'da vekil yalnızca yol önekiyle yönlendirir ve iletir; kurallardaki hız sınırları, devre kesiciler ve hata enjeksiyonları okunup doğrulanır ama uygulanmaz, yakalama ve yük koşuları ise henüz yok.
+- **Yalnızca HTTP/1.1:** HTTP/2, gRPC ve HTTPS araya girme çekirdek kapsamın dışında.
+- **Ekran görüntüsü değil, maket:** tasarım önizlemesi çalışan panoyu değil, planlanan panoyu gösterir.
+- **Kıyaslama rakamı yok:** rakamlar P6 ile yayımlanacak.
+
+## Proje yapısı
+
+```text
+Chokepoint/
+├── engine/                Go modülü: cmd/chokepoint (vekil + yönetim API'si), cmd/upstream (demo upstream'ler), internal/ paketleri
+├── web/                   Next.js panosu
+├── deploy/
+│   ├── docker-compose.yml Tek komutluk yığın
+│   ├── chokepoint/        Varsayılan kural dosyası
+│   └── observability/     OpenTelemetry Collector, Prometheus, Tempo, Grafana hazırlığı
+├── scripts/smoke.sh       CI'ın kullandığı sağlık ve vekil duman testi
+├── docs/                  Mimari, durum, ADR'ler, tasarım maketleri
+└── .github/workflows/     CI
+```
+
+## Belgeler
+
+| Belge | İçerik |
+|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Bileşen ve istek akışı diyagramları, paketler, kural modeli, temel mühendislik problemleri |
+| [docs/adr/](docs/adr/) | Mimari karar kayıtları: [0001](docs/adr/0001-own-forwarding-loop.md) `httputil.ReverseProxy` yerine kendi iletim döngüsü |
+| [docs/STATUS.md](docs/STATUS.md) | Güncel faz, açık pull request, son CI sonucu, sonraki adım |
+
+## Lisans
+
+[MIT Lisansı](LICENSE) ile yayımlanmıştır.
