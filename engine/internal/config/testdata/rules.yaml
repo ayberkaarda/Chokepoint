@@ -1,0 +1,16 @@
+version: 42
+upstreams:
+  orders: { url: "http://upstream-healthy:9001" }
+  slow: http://upstream-slow:9002
+routes:
+  - match: { path_prefix: /orders, method: [GET, POST] }
+    upstream: orders
+    rate_limit: { algo: sliding_window, limit: 100, window: 1s, key: header:X-Api-Key }
+    breaker: { error_rate: 0.5, min_requests: 20, open_for: 10s }
+    faults:
+      - { type: delay, ms: 300, probability: 0.1 }
+      - { type: status, code: 503, probability: 0.02 }
+  - match: { path_prefix: /slow }
+    upstream: slow
+  - match: { path_prefix: / }
+    upstream: orders
