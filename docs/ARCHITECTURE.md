@@ -47,7 +47,7 @@ flowchart LR
   Proxy -.-> OTEL
 ```
 
-The middleware chain runs in a fixed order: route match, rate limit, circuit breaker, fault injection, upstream, capture. Every stage records into the stats engine. The proxy exports traces and metrics over OTLP to an OpenTelemetry Collector, which fans out to Prometheus (metrics) and Tempo (traces); Grafana reads both through provisioned data sources and dashboards.
+The middleware chain runs in a fixed order: an outermost observe stage (status, duration and route of every request, recorded once the rest of the chain is done), route match, then the rate limiter, circuit breaker, fault injector and capture tap slots, and finally the forwarding step. The capture tap wraps the forwarding step, so it sees the upstream response. Since P1 the observe, route match and forward stages are implemented; the four policy slots pass requests through unchanged until their phases plug them in. The proxy exports traces and metrics over OTLP to an OpenTelemetry Collector, which fans out to Prometheus (metrics) and Tempo (traces); Grafana reads both through provisioned data sources and dashboards.
 
 ## Critical path: a request through the chain with a hot-reloaded rule
 

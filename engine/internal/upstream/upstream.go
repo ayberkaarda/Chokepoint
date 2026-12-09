@@ -29,6 +29,8 @@ type Options struct {
 	SlowSigma  float64
 	// MaxLatency caps any sampled latency.
 	MaxLatency time.Duration
+	// Healthy: optional fixed service time added to every answer (default 0).
+	Latency time.Duration
 	// Flaky: fraction of requests answered with 500, in [0, 1].
 	ErrorRate float64
 	// Degrading: latency = BaseLatency * (1 + (inflight/Knee)^2).
@@ -59,7 +61,7 @@ func (o Options) Validate() error {
 	if o.ErrorRate < 0 || o.ErrorRate > 1 {
 		return fmt.Errorf("error rate %v outside [0, 1]", o.ErrorRate)
 	}
-	if o.SlowSigma < 0 || o.SlowMedian < 0 || o.BaseLatency < 0 || o.MaxLatency <= 0 {
+	if o.SlowSigma < 0 || o.SlowMedian < 0 || o.BaseLatency < 0 || o.Latency < 0 || o.MaxLatency <= 0 {
 		return fmt.Errorf("latency settings must not be negative")
 	}
 	if o.Knee <= 0 {
@@ -135,6 +137,8 @@ func (s *Service) serve(w http.ResponseWriter, r *http.Request) {
 func (s *Service) latency(inflight int64) time.Duration {
 	var d float64
 	switch s.opts.Mode {
+	case ModeHealthy:
+		d = float64(s.opts.Latency)
 	case ModeSlow:
 		d = float64(s.opts.SlowMedian) * math.Exp(s.opts.SlowSigma*s.normal())
 	case ModeDegrading:

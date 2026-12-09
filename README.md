@@ -13,7 +13,7 @@ English | [Türkçe](README.tr.md)
 
 </div>
 
-> **Pre-release.** Phase P0 (skeleton) is in progress: the Go module, the Next.js dashboard shell, the Docker Compose stack with demo upstreams and observability, and CI. The proxy routes requests by path prefix to the demo upstreams per `deploy/chokepoint/rules.yaml`; everything else described below as a mode or a feature is planned per phase and is not built yet. The images are design mockups. See [Project status](#project-status).
+> **Pre-release.** Phases P0 (skeleton) and P1 (forwarding core) are done: the Go module, the Next.js dashboard shell, the Docker Compose stack with demo upstreams and observability, CI, and the proxy's own forwarding loop with routing, upstream pools, timeouts, streaming, WebSocket passthrough and graceful shutdown. Everything else described below as a mode or a feature is planned per phase and is not built yet. The images are design mockups. See [Project status](#project-status).
 
 **Worth a look:**
 
@@ -30,9 +30,9 @@ The recording arrives in P6.
 
 ## Features
 
-All three modes share one proxy core and one dashboard. Apart from path-prefix routing, they are planned, not built yet; the phase that delivers each part is listed in [Project status](#project-status).
+All three modes share one proxy core and one dashboard. The forwarding core under them is built (P1); the mode features are planned, not built yet; the phase that delivers each part is listed in [Project status](#project-status).
 
-- **Gateway mode.** Routing by path prefix and method, rate limiting (local token bucket or Redis sliding window keyed by a header), a circuit breaker (closed, open, half-open with a probe quota, `503` with `Retry-After` when open), live per-route latency percentiles, and versioned rules changed at runtime without a restart.
+- **Gateway mode.** Built: longest-prefix routing matched at path segment boundaries (`/orders` matches `/orders/1`, not `/orderszzz`) with optional methods, round-robin over an upstream's endpoints, per-route upstream inactivity timeout (`504`) and request body idle timeout (`408`), paths with dot segments refused with `400`, streamed and chunked responses, WebSocket passthrough, and graceful drain on shutdown. Planned: rate limiting (local token bucket or Redis sliding window keyed by a header), a circuit breaker (closed, open, half-open with a probe quota, `503` with `Retry-After` when open), live per-route latency percentiles, and versioned rules changed at runtime without a restart.
 - **Inspect mode.** Capture of request/response pairs, a filter over the live stream (route, status, latency above a threshold, text search), edit and replay of a captured request, and a JSON diff of two responses.
 - **Chaos/Load mode.** Fault injection by rule (delay, error status, dropped connection, each with a probability), load runs against a target with open and closed models and ramps, and a run report with request rate, error rate and the latency distribution over time, marking where p99 crosses the SLO.
 
@@ -140,7 +140,7 @@ cd Chokepoint
 docker compose -f deploy/docker-compose.yml up --build
 ```
 
-Every service has a healthcheck, and dependents wait for their dependencies to be healthy. In P0 the data plane on `:8080` routes requests by path prefix per [`deploy/chokepoint/rules.yaml`](deploy/chokepoint/rules.yaml): `/orders` to `upstream-healthy`, `/search` to `upstream-slow`, `/payments` to `upstream-flaky` (about 20% of answers are `500` on purpose), `/reports` to `upstream-degrading`, and everything else to `upstream-healthy`. The `rate_limit`, `breaker` and `faults` fields are parsed and validated but not enforced yet.
+Every service has a healthcheck, and dependents wait for their dependencies to be healthy. The data plane on `:8080` routes each request to the route with the longest matching path prefix, matched at segment boundaries, per [`deploy/chokepoint/rules.yaml`](deploy/chokepoint/rules.yaml): `/orders` to `upstream-healthy`, `/search` to `upstream-slow`, `/payments` to `upstream-flaky` (about 20% of answers are `500` on purpose), `/reports` to `upstream-degrading`, and everything else to `upstream-healthy`. The `rate_limit`, `breaker` and `faults` fields are parsed and validated but not enforced yet.
 
 | Service (compose name) | Host port | Health |
 |---|---|---|
@@ -216,28 +216,38 @@ The proxy reads its settings from flags or the environment: `CHOKEPOINT_LISTEN` 
 | web build | `pnpm build` (in `web`) | Next.js production build |
 | smoke | `docker compose -f deploy/docker-compose.yml up -d --build --wait` then `scripts/smoke.sh` | The whole stack, every health endpoint and one proxied request |
 
-Later phases add property tests for the limiters ("never admits more than limit plus burst in any window"), goroutine leak checks with `goleak`, and a two-replica limiter accuracy test.
+The Go tests check for leaked goroutines with `goleak`. Later phases add property tests for the limiters ("never admits more than limit plus burst in any window") and a two-replica limiter accuracy test.
 
 ### CI
 
-Pull requests and pushes to `main` run one workflow, `ci.yml`, with four jobs: `engine` (gofmt check, golangci-lint, `go test -race ./...`), `web` (`pnpm install --frozen-lockfile`, lint, format check, typecheck, tests, build), `images` (Docker build of the engine and web images) and `smoke` (after the others: the Compose stack up with `--wait`, `scripts/smoke.sh`, then `down -v`). A pull request is merged only when CI is green. There is no benchmark workflow yet: benchmarks arrive with P1 (proxy overhead) and P6 (published numbers) and will run in a separate manual workflow, never as a pull request gate.
+Pull requests and pushes to `main` run one workflow, `ci.yml`, with four jobs: `engine` (gofmt check, golangci-lint, `go test -race ./...`), `web` (`pnpm install --frozen-lockfile`, lint, format check, typecheck, tests, build), `images` (Docker build of the engine and web images) and `smoke` (after the others: the Compose stack up with `--wait`, `scripts/smoke.sh`, then `down -v`). A pull request is merged only when CI is green. Benchmarks run in a separate `bench` workflow, on demand and weekly, never as a pull request gate ([Benchmarks](#benchmarks)).
 
 ## Benchmarks
 
-No numbers yet. The benchmarks planned for publication, each with the machine it ran on and how to reproduce it:
+P1 forwarding overhead, recorded on 2026-12-09 with [`scripts/bench-p1.sh`](scripts/bench-p1.sh). Closed-loop load, median of three 10 s runs after a 3 s warm-up; upstream, proxy and load generator share one machine over loopback. Why the gate uses an upstream with a 2 ms service time is explained in [ADR-0002](docs/adr/0002-benchmark-methodology.md); full tables are in [docs/benchmarks/p1-forwarding.md](docs/benchmarks/p1-forwarding.md).
 
-- **Proxy overhead:** p50 and p99 latency added by the proxy compared with direct calls to the healthy upstream.
-- **Throughput:** maximum requests per second per core.
-- **Limiter accuracy across replicas:** how closely two proxy replicas sharing a 100 rps limit hold it under load.
-- **Load generator accuracy:** Chokepoint's open-model generator compared with a reference load tool.
+| Measurement | Direct | Through Chokepoint | Result |
+|---|---:|---:|---|
+| **Gate:** throughput, 2 ms upstream, 64 connections | 23,752 req/s | 20,690 req/s | 12.9% overhead (limit 15%): **PASS** |
+| Added latency, zero-latency upstream, 8 connections | p50 0.214 ms, p99 0.788 ms | p50 0.464 ms, p99 1.411 ms | p50 **+0.250 ms**, p99 **+0.623 ms** |
+| Throughput per core, proxy pinned to `GOMAXPROCS=1`, 64 connections | | 14,451 req/s | reported, no gate |
+| Throughput, zero-latency upstream, 64 connections | 82,890 req/s | 47,957 req/s | 42.1% overhead, no gate |
+
+The zero-latency ratio mostly measures the extra network hop, not proxy cost: with an upstream that does no work, every proxied request crosses two connections (client to proxy, proxy to upstream) where the direct call crosses one, so any proxy loses about that much. The gate therefore uses an upstream with real service time, and the zero-latency figure is published so the cost of the hop stays visible.
+
+**Machine:** AMD Ryzen 5 7600 (6 cores, 12 threads), Linux 6.18 (WSL2, x86_64) in a container with 12 CPUs visible, Go 1.24.13; default `GOMAXPROCS` everywhere except the per-core run.
+
+**Reproduce:** run `scripts/bench-p1.sh` from the repository root (a Linux container is recommended for stable numbers). It builds the binaries, runs the four measurements, rewrites `docs/benchmarks/p1-forwarding.md` and exits non-zero when the gate fails; `SERVICE_TIME`, `CONC`, `DUR` and `RUNS` override the defaults. The `bench` workflow runs the same script on demand and weekly, never as a pull request gate.
+
+Limiter accuracy across replicas (P2) and load generator accuracy against a reference tool (P5) follow with their phases.
 
 ## Project status
 
 | Phase | Scope | Status |
 |---|---|---|
-| P0 | Skeleton: Go module, Next.js dashboard shell, Compose stack with demo upstreams and observability, CI | In progress |
-| P1 | Forwarding core: listener, router, upstream pool, timeouts, streaming, header hygiene, graceful shutdown | Planned |
-| P2 | Limiters and breaker: token bucket, Redis sliding window, circuit breaker, property tests | Planned |
+| P0 | Skeleton: Go module, Next.js dashboard shell, Compose stack with demo upstreams and observability, CI | Done |
+| P1 | Forwarding core: listener, router, upstream pool, timeouts, streaming, header hygiene, graceful shutdown | Done |
+| P2 | Limiters and breaker: token bucket, Redis sliding window, circuit breaker, property tests | Next |
 | P3 | Stats and admin: per-route stats engine, admin REST and WebSocket, versioned rules with hot reload | Planned |
 | P4 | Capture and replay: capture ring, filters, edit and replay, response diff | Planned |
 | P5 | Fault injection and load generator: delay, status and drop faults, open and closed models, ramps, run reports | Planned |
@@ -247,10 +257,10 @@ The current phase, open pull request, last CI result and next step are tracked i
 
 ### Known limitations
 
-- **Skeleton only:** in P0 the proxy only routes by path prefix and forwards; rate limits, breakers and faults in the rules are parsed and validated but not enforced, and capture and load runs do not exist yet.
+- **Forwarding core only:** the proxy routes and forwards; rate limits, breakers and faults in the rules are parsed and validated but not enforced until P2 and P5, and capture and load runs do not exist yet.
 - **HTTP/1.1 only:** HTTP/2, gRPC and HTTPS interception are out of the core scope.
 - **Mockups, not screenshots:** the design preview shows the planned dashboard, not the running one.
-- **No benchmark numbers:** they are published with P6.
+- **Benchmarks cover forwarding only:** limiter and load generator numbers follow in P2 and P5, and the P1 numbers come from one development machine.
 
 ## Project structure
 
@@ -272,7 +282,8 @@ Chokepoint/
 | Document | Contents |
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Component and request sequence diagrams, packages, rule model, core engineering problems |
-| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-own-forwarding-loop.md) own forwarding loop instead of `httputil.ReverseProxy` |
+| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-own-forwarding-loop.md) own forwarding loop instead of `httputil.ReverseProxy`, [0002](docs/adr/0002-benchmark-methodology.md) benchmark methodology for forwarding overhead |
+| [docs/benchmarks/](docs/benchmarks/) | Recorded benchmark results: [P1 forwarding](docs/benchmarks/p1-forwarding.md) |
 | [docs/STATUS.md](docs/STATUS.md) | Current phase, open pull request, last CI result, next step |
 
 ## License

@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"strconv"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -26,6 +27,14 @@ var DurationBuckets = []float64{0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.
 type RequestMetrics struct {
 	requests metric.Int64Counter
 	duration metric.Float64Histogram
+	// attrs caches the attribute options per route and per route+code so the
+	// hot path does not rebuild attribute sets on every request.
+	attrs sync.Map // attrKey -> metric.MeasurementOption
+}
+
+type attrKey struct {
+	route string
+	code  int // 0 keys the route-only set used by the histogram
 }
 
 // NewRequestMetrics creates the instruments on the given meter provider, or the
@@ -52,7 +61,25 @@ func NewRequestMetrics(mp metric.MeterProvider) (*RequestMetrics, error) {
 
 // Record adds one finished request.
 func (m *RequestMetrics) Record(ctx context.Context, route string, code int, d time.Duration) {
-	routeAttr := attribute.String("route", route)
-	m.requests.Add(ctx, 1, metric.WithAttributes(routeAttr, attribute.String("code", strconv.Itoa(code))))
-	m.duration.Record(ctx, d.Seconds(), metric.WithAttributes(routeAttr))
+	m.requests.Add(ctx, 1, m.option(route, code))
+	m.duration.Record(ctx, d.Seconds(), m.option(route, 0))
+}
+
+// Count adds one finished exchange to the request counter without a duration
+// sample; used for upgraded connections, whose lifetime is not a latency.
+func (m *RequestMetrics) Count(ctx context.Context, route string, code int) {
+	m.requests.Add(ctx, 1, m.option(route, code))
+}
+
+func (m *RequestMetrics) option(route string, code int) metric.MeasurementOption {
+	k := attrKey{route: route, code: code}
+	if o, ok := m.attrs.Load(k); ok {
+		return o.(metric.MeasurementOption)
+	}
+	kv := []attribute.KeyValue{attribute.String("route", route)}
+	if code != 0 {
+		kv = append(kv, attribute.String("code", strconv.Itoa(code)))
+	}
+	o, _ := m.attrs.LoadOrStore(k, metric.WithAttributeSet(attribute.NewSet(kv...)))
+	return o.(metric.MeasurementOption)
 }

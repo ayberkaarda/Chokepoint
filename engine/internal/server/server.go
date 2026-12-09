@@ -13,14 +13,32 @@ import (
 	"time"
 )
 
+// Listener timeouts. ReadTimeout and WriteTimeout stay zero on purpose: they
+// would cut streamed and upgraded exchanges. Request bodies get a per-route
+// read deadline from the proxy instead, and response streams end when the
+// upstream or the client ends them.
+const (
+	ReadHeaderTimeout = 10 * time.Second
+	IdleTimeout       = 120 * time.Second
+	MaxHeaderBytes    = 1 << 20
+)
+
 // New returns an http.Server with conservative timeouts.
 func New(addr string, h http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              addr,
 		Handler:           h,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
+		ReadHeaderTimeout: ReadHeaderTimeout,
+		IdleTimeout:       IdleTimeout,
+		MaxHeaderBytes:    MaxHeaderBytes,
 	}
+}
+
+// Drainer is implemented by handlers that own connections http.Server.Shutdown
+// does not track, such as hijacked upgrade tunnels. Drain waits for them until
+// ctx ends and then closes what is left.
+type Drainer interface {
+	Drain(ctx context.Context) error
 }
 
 // Run serves every server until ctx is cancelled or one of them fails, then
@@ -64,18 +82,42 @@ func Serve(ctx context.Context, log *slog.Logger, grace time.Duration, servers [
 	log.Info("shutting down", "grace", grace.String())
 	shutdownCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), grace)
 	defer stop()
-	var errs []error
-	for _, srv := range servers {
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			errs = append(errs, fmt.Errorf("shutdown %s: %w", srv.Addr, err))
-		}
+	shutdownErrs := make([]error, len(servers))
+	var sd sync.WaitGroup
+	for i, srv := range servers {
+		sd.Add(1)
+		go func(i int, srv *http.Server) {
+			defer sd.Done()
+			shutdownErrs[i] = shutdown(shutdownCtx, srv)
+		}(i, srv)
 	}
+	sd.Wait()
 	wg.Wait()
 	close(errc)
+	errs := shutdownErrs
 	for err := range errc {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// shutdown drains one server within ctx: first in-flight requests, then, when
+// the handler is a Drainer, its tunnels. Draining after Shutdown has returned
+// means every upgrade that was still in flight has either opened its tunnel
+// (and is waited for) or been refused. Whatever is still open when ctx ends is
+// closed, so no handler outlives the shutdown.
+func shutdown(ctx context.Context, srv *http.Server) error {
+	err := srv.Shutdown(ctx)
+	if err != nil {
+		_ = srv.Close()
+		err = fmt.Errorf("shutdown %s: %w", srv.Addr, err)
+	}
+	if d, ok := srv.Handler.(Drainer); ok {
+		if derr := d.Drain(ctx); derr != nil {
+			err = errors.Join(err, fmt.Errorf("drain %s: %w", srv.Addr, derr))
+		}
+	}
+	return err
 }
 
 // Healthcheck performs a GET on url and fails unless the response is 2xx.

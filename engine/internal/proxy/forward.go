@@ -1,0 +1,426 @@
+package proxy
+
+import (
+	"context"
+	"errors"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// hopHeaders are connection-specific and never forwarded (RFC 9110 section 7.6.1).
+var hopHeaders = []string{
+	"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
+	"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
+}
+
+// errUpstreamTimeout is the cancellation cause when a route's upstream timeout fires.
+var errUpstreamTimeout = errors.New("upstream timeout")
+
+// NewTransport returns the pooled upstream transport: HTTP/1.1 keep-alive with
+// a deep idle pool per host, bounded dial and TLS handshakes, and a hard
+// ceiling on the wait for response headers (routes set tighter limits).
+// Compression is left to the endpoints: the proxy passes Accept-Encoding and
+// encoded bodies through untouched.
+func NewTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		MaxIdleConns:          2048,
+		MaxIdleConnsPerHost:   512,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Minute,
+		ExpectContinueTimeout: time.Second,
+		DisableCompression:    true,
+		WriteBufferSize:       32 << 10,
+		ReadBufferSize:        32 << 10,
+	}
+}
+
+var copyBufPool = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
+
+// forward is the last stage: it sends the request to the next endpoint of the
+// matched route and streams the response back.
+func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
+	rt := RouteFrom(r.Context())
+	var target *url.URL
+	if rt != nil && rt.Pool != nil {
+		target = rt.Pool.Next()
+	}
+	if target == nil {
+		http.Error(w, "no upstream", http.StatusBadGateway)
+		return
+	}
+
+	ctx, cancel := context.WithCancelCause(r.Context())
+	defer cancel(nil)
+	// A shallow copy with a fresh URL and header map: the only parts that are
+	// changed. (Request.Clone would also deep-copy fields the proxy never
+	// touches, and this is the hot path.)
+	out := r.WithContext(ctx)
+	out.RequestURI = ""
+	out.Close = false
+	u := &url.URL{Scheme: target.Scheme, Host: target.Host, RawQuery: r.URL.RawQuery}
+	u.Path, u.RawPath = joinURLPath(target, r.URL)
+	out.URL = u
+	out.Host = target.Host
+	out.Header = r.Header.Clone()
+	if out.Header == nil {
+		out.Header = http.Header{}
+	}
+
+	// The header timer measures upstream inactivity: it is restarted by every
+	// read of the request body, so a slow upload is not mistaken for a slow
+	// upstream, and after the last read it bounds the wait for the headers.
+	ht := newHeaderTimer(rt.Timeout, func() { cancel(errUpstreamTimeout) })
+	var body *clientBody
+	switch {
+	case r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0:
+		out.Body = nil
+	default:
+		body = newClientBody(w, r.Body, rt.BodyTimeout, ht.restart)
+		out.Body = body
+	}
+
+	upgrade := upgradeType(r.Header)
+	removeHopHeaders(out.Header) // also drops a refused Upgrade such as h2c
+	if upgrade != "" {
+		out.Header.Set("Connection", "Upgrade")
+		out.Header.Set("Upgrade", upgrade)
+	}
+	// "TE: trailers" is the one hop-by-hop value that must reach the upstream.
+	if headerHasToken(r.Header, "Te", "trailers") {
+		out.Header.Set("Te", "trailers")
+	}
+	if _, ok := out.Header["User-Agent"]; !ok {
+		out.Header["User-Agent"] = []string{""} // keep the transport from adding its own
+	}
+	if ip, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		if prior := out.Header.Values("X-Forwarded-For"); len(prior) > 0 {
+			ip = strings.Join(prior, ", ") + ", " + ip
+		}
+		out.Header.Set("X-Forwarded-For", ip)
+	}
+	out.Header.Set("X-Forwarded-Host", r.Host)
+	if r.TLS != nil {
+		out.Header.Set("X-Forwarded-Proto", "https")
+	} else {
+		out.Header.Set("X-Forwarded-Proto", "http")
+	}
+
+	ht.start()
+	resp, err := p.transport.RoundTrip(out)
+	if fired := ht.stop(); fired && err == nil {
+		// The timeout fired as the headers arrived; the body is already cancelled.
+		_ = resp.Body.Close()
+		resp, err = nil, errUpstreamTimeout
+	}
+	if err != nil {
+		p.upstreamError(ctx, w, r, body, target, err)
+		return
+	}
+
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		p.tunnel(w, r, resp, upgrade)
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	removeHopHeaders(resp.Header)
+	h := w.Header()
+	for k, vs := range resp.Header {
+		h[k] = append(h[k], vs...)
+	}
+	// Announce trailers so the client knows to expect them after the body.
+	for k := range resp.Trailer {
+		h.Add("Trailer", k)
+	}
+	w.WriteHeader(resp.StatusCode)
+	if err := copyResponse(w, resp); err != nil {
+		if r.Context().Err() != nil {
+			exchangeFrom(r.Context()).markClientGone()
+		} else {
+			p.log.WarnContext(r.Context(), "copy response", "err", err)
+		}
+	}
+	// resp.Trailer is filled once the body has been read to EOF; values set
+	// now under the announced keys are sent as trailers.
+	for k, vs := range resp.Trailer {
+		h[k] = vs
+	}
+}
+
+func (p *Proxy) upstreamError(ctx context.Context, w http.ResponseWriter, r *http.Request, body *clientBody, target *url.URL, err error) {
+	// Failures of the client's own body come first: a stalled body also
+	// cancels the request context (the server treats the read deadline as a
+	// dead connection), and neither case is the upstream's fault.
+	if body != nil {
+		switch {
+		case body.timedOut.Load():
+			p.log.WarnContext(r.Context(), "request body idle timeout", "upstream", target.Host)
+			w.Header().Set("Connection", "close")
+			http.Error(w, http.StatusText(http.StatusRequestTimeout), http.StatusRequestTimeout)
+			return
+		case body.failed.Load() && r.Context().Err() == nil:
+			p.log.InfoContext(r.Context(), "malformed request body", "err", err)
+			w.Header().Set("Connection", "close")
+			http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+			return
+		}
+	}
+	if r.Context().Err() != nil {
+		exchangeFrom(r.Context()).markClientGone()
+		return // nothing to answer; observe records 499
+	}
+	status := http.StatusBadGateway
+	var ne net.Error
+	switch {
+	case errors.Is(err, errUpstreamTimeout) || errors.Is(context.Cause(ctx), errUpstreamTimeout):
+		status = http.StatusGatewayTimeout
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()):
+		status = http.StatusGatewayTimeout
+	}
+	p.log.WarnContext(r.Context(), "upstream error", "upstream", target.Host, "status", status, "err", err)
+	http.Error(w, http.StatusText(status), status)
+}
+
+// copyResponse streams the upstream body to the client. Responses of unknown
+// length (chunked) and event streams are flushed after every read so that
+// each chunk reaches the client as soon as the upstream sends it; bodies of
+// known length are copied through a pooled buffer and flushed by the server.
+func copyResponse(w http.ResponseWriter, resp *http.Response) error {
+	bp := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bp)
+	buf := *bp
+
+	if !isStreaming(resp) {
+		_, err := io.CopyBuffer(writerOnly{w}, resp.Body, buf)
+		return err
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.Flush() // send the headers now: the first event may be a while away
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return werr
+			}
+			if ferr := rc.Flush(); ferr != nil && !errors.Is(ferr, http.ErrNotSupported) {
+				return ferr
+			}
+		}
+		if rerr == io.EOF {
+			return nil
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+}
+
+// writerOnly hides any io.ReaderFrom on the writer so io.CopyBuffer uses the
+// pooled buffer instead of allocating its own.
+type writerOnly struct{ io.Writer }
+
+func isStreaming(resp *http.Response) bool {
+	if resp.ContentLength == -1 {
+		return true
+	}
+	ct := resp.Header.Get("Content-Type")
+	if !strings.HasPrefix(strings.ToLower(ct), "text/event-stream") {
+		return false
+	}
+	mt, _, _ := mime.ParseMediaType(ct)
+	return mt == "text/event-stream"
+}
+
+// clientBody wraps the client's request body on its way to the upstream. It
+// enforces the body idle timeout through the connection's read deadline,
+// re-armed after reads that make progress, and reports progress to the header
+// timer. At EOF the deadline is cleared; net/http already clears it when the
+// body ends, so this is defence in depth. What matters is that nothing re-arms
+// it after EOF: a deadline left on the connection would cancel the request
+// while the response is still streaming.
+type clientBody struct {
+	io.ReadCloser
+	rc       *http.ResponseController
+	idle     time.Duration
+	armedAt  time.Time
+	progress func()
+	timedOut atomic.Bool // the idle timeout expired
+	failed   atomic.Bool // any other read error (malformed framing, reset)
+}
+
+func newClientBody(w http.ResponseWriter, body io.ReadCloser, idle time.Duration, progress func()) *clientBody {
+	b := &clientBody{ReadCloser: body, progress: progress}
+	if idle > 0 {
+		b.rc = http.NewResponseController(w)
+		if b.rc.SetReadDeadline(time.Now().Add(idle)) == nil {
+			b.idle, b.armedAt = idle, time.Now()
+		}
+	}
+	return b
+}
+
+func (b *clientBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	switch {
+	case err == io.EOF:
+		if b.idle > 0 {
+			_ = b.rc.SetReadDeadline(time.Time{})
+		}
+	case err != nil:
+		if isTimeout(err) {
+			b.timedOut.Store(true)
+		} else {
+			b.failed.Store(true)
+		}
+	case n > 0 && b.idle > 0:
+		// Re-arm at most every idle/4 so steady streams do not pay a deadline
+		// update per read; the effective idle limit stays within [3/4, 1] of idle.
+		if now := time.Now(); now.Sub(b.armedAt) >= b.idle/4 {
+			_ = b.rc.SetReadDeadline(now.Add(b.idle))
+			b.armedAt = now
+		}
+	}
+	if n > 0 || err == io.EOF {
+		b.progress()
+	}
+	return n, err
+}
+
+// headerTimer cancels the upstream exchange when no progress is seen for d
+// before the response headers arrive. Restarts after stop are ignored, so a
+// late body read can never re-arm it while the response is streaming.
+type headerTimer struct {
+	d       time.Duration
+	fire    func()
+	mu      sync.Mutex
+	t       *time.Timer
+	stopped bool
+	fired   bool
+}
+
+func newHeaderTimer(d time.Duration, fire func()) *headerTimer {
+	return &headerTimer{d: d, fire: fire}
+}
+
+func (h *headerTimer) start() {
+	if h.d <= 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.stopped && h.t == nil {
+		h.t = time.AfterFunc(h.d, h.expire)
+	}
+}
+
+func (h *headerTimer) expire() {
+	h.mu.Lock()
+	if h.stopped {
+		h.mu.Unlock()
+		return
+	}
+	h.fired = true
+	h.mu.Unlock()
+	h.fire()
+}
+
+func (h *headerTimer) restart() {
+	if h.d <= 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.t != nil && !h.stopped && !h.fired {
+		h.t.Reset(h.d)
+	}
+}
+
+// stop disarms the timer and reports whether it had already fired.
+func (h *headerTimer) stop() bool {
+	if h.d <= 0 {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.stopped = true
+	if h.t != nil {
+		h.t.Stop()
+	}
+	return h.fired
+}
+
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout())
+}
+
+func removeHopHeaders(h http.Header) {
+	for _, f := range h["Connection"] {
+		for _, name := range strings.Split(f, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				h.Del(name)
+			}
+		}
+	}
+	for _, name := range hopHeaders {
+		delete(h, name)
+	}
+}
+
+func headerHasToken(h http.Header, name, token string) bool {
+	for _, v := range h.Values(name) {
+		for _, t := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(t), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// upgradeType returns the requested protocol of an HTTP/1.1 Upgrade request,
+// or "" when the request does not ask for one. h2c is never passed on: after
+// a switch to cleartext HTTP/2 the client could reach any upstream path on
+// that connection, bypassing route match and every stage of the chain.
+func upgradeType(h http.Header) string {
+	if !headerHasToken(h, "Connection", "upgrade") {
+		return ""
+	}
+	if up := h.Get("Upgrade"); !headerHasToken(h, "Upgrade", "h2c") {
+		return up
+	}
+	return ""
+}
+
+// joinURLPath joins the target and request paths in both decoded and escaped
+// form, so encoded separators such as %2F survive forwarding.
+func joinURLPath(target, req *url.URL) (path, rawPath string) {
+	if target.RawPath == "" && req.RawPath == "" {
+		return joinPath(target.Path, req.Path), ""
+	}
+	return joinPath(target.Path, req.Path), joinPath(target.EscapedPath(), req.EscapedPath())
+}
+
+func joinPath(base, path string) string {
+	switch {
+	case base == "" || base == "/":
+		return path
+	case strings.HasSuffix(base, "/") && strings.HasPrefix(path, "/"):
+		return base + path[1:]
+	case !strings.HasSuffix(base, "/") && !strings.HasPrefix(path, "/"):
+		return base + "/" + path
+	default:
+		return base + path
+	}
+}
