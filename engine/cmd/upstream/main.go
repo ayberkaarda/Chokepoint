@@ -24,6 +24,7 @@ func main() {
 	def := upstream.DefaultOptions(*mode)
 	healthcheck := flag.String("healthcheck", "", "GET this URL, exit 0 on 2xx and 1 otherwise, then quit")
 	listen := flag.String("listen", envflag.String("UPSTREAM_LISTEN", ":9001"), "listen address")
+	latency := flag.Duration("latency", envflag.Duration("UPSTREAM_LATENCY", 0), "healthy: fixed service time added to every answer")
 	errorRate := flag.Float64("error-rate", envflag.Float("UPSTREAM_ERROR_RATE", def.ErrorRate), "flaky: fraction of requests answered with 500")
 	slowMedian := flag.Duration("slow-median", envflag.Duration("UPSTREAM_SLOW_MEDIAN", def.SlowMedian), "slow: median latency")
 	slowSigma := flag.Float64("slow-sigma", envflag.Float("UPSTREAM_SLOW_SIGMA", def.SlowSigma), "slow: lognormal sigma")
@@ -41,7 +42,7 @@ func main() {
 	}
 
 	opts := upstream.Options{
-		Mode: *mode, ErrorRate: *errorRate, SlowMedian: *slowMedian, SlowSigma: *slowSigma,
+		Mode: *mode, Latency: *latency, ErrorRate: *errorRate, SlowMedian: *slowMedian, SlowSigma: *slowSigma,
 		BaseLatency: *base, Knee: *knee, MaxLatency: *maxLatency,
 	}
 	name := "upstream-" + *mode

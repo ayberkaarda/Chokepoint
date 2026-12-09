@@ -193,3 +193,23 @@ func TestSleepHonoursCancel(t *testing.T) {
 		t.Error("sleep ignored cancellation")
 	}
 }
+
+func TestHealthyFixedLatency(t *testing.T) {
+	opts := DefaultOptions(ModeHealthy)
+	if got := newService(t, opts).latency(1); got != 0 {
+		t.Errorf("default healthy latency = %v, want 0", got)
+	}
+	opts.Latency = 2 * time.Millisecond
+	s := newService(t, opts)
+	if got := s.latency(1); got != 2*time.Millisecond {
+		t.Errorf("latency = %v, want 2ms", got)
+	}
+	_, rep := get(t, s.Handler(), "/x")
+	if rep.LatencyMs != 2 {
+		t.Errorf("reply latency_ms = %v, want 2", rep.LatencyMs)
+	}
+	opts.Latency = -time.Millisecond
+	if _, err := New(opts); err == nil {
+		t.Error("negative latency accepted")
+	}
+}
