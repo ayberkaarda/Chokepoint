@@ -109,6 +109,10 @@ func TestValidateErrors(t *testing.T) {
 		{"fault probability", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, faults: [{ type: drop, probability: 2 }] }]", "faults[0].probability"},
 		{"fault delay", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, faults: [{ type: delay, probability: 0.1 }] }]", "faults[0].ms"},
 		{"fault status", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, faults: [{ type: status, code: 42, probability: 0.1 }] }]", "faults[0].code"},
+		{"empty upstream", "upstreams: { a: {} }", "needs url or endpoints"},
+		{"bad endpoint", "upstreams: { a: { endpoints: [http://ok:1, 'nope'] } }", "upstreams.a"},
+		{"negative timeout", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, timeout: -1s }]", "timeout must not be negative"},
+		{"negative body timeout", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, body_timeout: -1s }]", "body_timeout must not be negative"},
 		{"bad duration", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, breaker: { error_rate: 0.5, min_requests: 1, open_for: soon } }]", "decode rules"},
 	}
 	for _, tt := range tests {
@@ -146,11 +150,17 @@ func TestRouteMatches(t *testing.T) {
 		{"GET", "/orders/7", true},
 		{"POST", "/orders", false},
 		{"GET", "/order", false},
+		{"GET", "/ordersX", false},
+		{"GET", "/orders/", true},
 	}
 	for _, c := range cases {
 		if got := r.Matches(c.method, c.path); got != c.want {
 			t.Errorf("Matches(%s %s) = %v, want %v", c.method, c.path, got, c.want)
 		}
+	}
+	slash := Route{Match: Match{PathPrefix: "/api/"}}
+	if !slash.Matches("GET", "/api/x") || slash.Matches("GET", "/api") {
+		t.Error("prefix with trailing slash: want /api/x in and /api out")
 	}
 	all := Route{Match: Match{PathPrefix: "/"}}
 	if !all.Matches("DELETE", "/x") {
@@ -161,5 +171,40 @@ func TestRouteMatches(t *testing.T) {
 func TestLoadMissingFile(t *testing.T) {
 	if _, err := Load(filepath.Join(t.TempDir(), "nope.yaml")); err == nil {
 		t.Fatal("want error for missing file")
+	}
+}
+
+func TestUpstreamEndpointsAndTimeouts(t *testing.T) {
+	cfg, err := Parse(strings.NewReader(`
+upstreams:
+  pool: { url: "http://a:1", endpoints: ["http://b:1", "http://c:1"] }
+  list: ["http://d:1", "http://e:1"]
+routes:
+  - match: { path_prefix: /p }
+    upstream: pool
+    timeout: 250ms
+    body_timeout: 2s
+  - match: { path_prefix: /l }
+    upstream: list
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	eps, ok := cfg.UpstreamEndpoints("pool")
+	if !ok || strings.Join(eps, ",") != "http://a:1,http://b:1,http://c:1" {
+		t.Errorf("UpstreamEndpoints(pool) = %v, %v", eps, ok)
+	}
+	eps, ok = cfg.UpstreamEndpoints("list")
+	if !ok || strings.Join(eps, ",") != "http://d:1,http://e:1" {
+		t.Errorf("UpstreamEndpoints(list) = %v, %v", eps, ok)
+	}
+	if u, ok := cfg.UpstreamURL("list"); !ok || u != "http://d:1" {
+		t.Errorf("UpstreamURL(list) = %q, %v", u, ok)
+	}
+	if r := cfg.Routes[0]; r.Timeout != 250*time.Millisecond || r.BodyTimeout != 2*time.Second {
+		t.Errorf("timeouts = %v, %v", r.Timeout, r.BodyTimeout)
+	}
+	if r := cfg.Routes[1]; r.Timeout != 0 || r.BodyTimeout != 0 {
+		t.Errorf("default timeouts = %v, %v", r.Timeout, r.BodyTimeout)
 	}
 }

@@ -35,19 +35,33 @@ type Config struct {
 	Routes    []Route             `yaml:"routes" json:"routes"`
 }
 
-// Upstream is a named forwarding target. In YAML it is written either as
-// `{ url: http://host:port }` or as a plain URL string.
+// Upstream is a named forwarding target with one or more endpoints that are
+// used in round-robin order. In YAML it is written as `{ url: http://host:port }`,
+// `{ endpoints: [http://a:1, http://b:1] }`, a plain URL string or a list of URLs.
 type Upstream struct {
-	URL string `yaml:"url" json:"url"`
+	URL       string   `yaml:"url,omitempty" json:"url,omitempty"`
+	Endpoints []string `yaml:"endpoints,omitempty" json:"endpoints,omitempty"`
 }
 
-// UnmarshalYAML accepts both the mapping and the scalar form.
+// UnmarshalYAML accepts the mapping, the scalar and the sequence form.
 func (u *Upstream) UnmarshalYAML(n *yaml.Node) error {
-	if n.Kind == yaml.ScalarNode {
+	switch n.Kind {
+	case yaml.ScalarNode:
 		return n.Decode(&u.URL)
+	case yaml.SequenceNode:
+		return n.Decode(&u.Endpoints)
 	}
 	type plain Upstream
 	return n.Decode((*plain)(u))
+}
+
+// All returns every endpoint URL: URL first (when set), then Endpoints.
+func (u Upstream) All() []string {
+	out := make([]string, 0, len(u.Endpoints)+1)
+	if u.URL != "" {
+		out = append(out, u.URL)
+	}
+	return append(out, u.Endpoints...)
 }
 
 // Route binds a request matcher to an upstream and the policies applied on the way.
@@ -57,6 +71,15 @@ type Route struct {
 	RateLimit *RateLimit `yaml:"rate_limit,omitempty" json:"rate_limit,omitempty"`
 	Breaker   *Breaker   `yaml:"breaker,omitempty" json:"breaker,omitempty"`
 	Faults    []Fault    `yaml:"faults,omitempty" json:"faults,omitempty"`
+	// Timeout bounds upstream inactivity before the response headers: it runs
+	// while the request body is being sent (restarted by each body read) and
+	// then bounds the wait for the headers once the body is done. Zero uses the
+	// proxy default. Streaming response bodies are not cut by it.
+	Timeout time.Duration `yaml:"timeout,omitempty" json:"timeout,omitempty"`
+	// BodyTimeout is an idle timeout for the client's request body: the
+	// longest gap allowed between two reads that make progress. Zero uses the
+	// proxy default.
+	BodyTimeout time.Duration `yaml:"body_timeout,omitempty" json:"body_timeout,omitempty"`
 }
 
 // Match selects requests by path prefix and, optionally, method.
@@ -132,8 +155,14 @@ func (c *Config) Validate() error {
 		if name == "" {
 			errs = append(errs, errors.New("upstreams: empty name"))
 		}
-		if err := validateURL(up.URL); err != nil {
-			errs = append(errs, fmt.Errorf("upstreams.%s: %w", name, err))
+		all := up.All()
+		if len(all) == 0 {
+			errs = append(errs, fmt.Errorf("upstreams.%s: needs url or endpoints", name))
+		}
+		for _, raw := range all {
+			if err := validateURL(raw); err != nil {
+				errs = append(errs, fmt.Errorf("upstreams.%s: %w", name, err))
+			}
 		}
 	}
 	for i := range c.Routes {
@@ -157,8 +186,14 @@ func (r *Route) validate(upstreams map[string]Upstream) []error {
 	switch {
 	case r.Upstream == "":
 		errs = append(errs, errors.New("upstream is required"))
-	case len(upstreams) > 0 && upstreams[r.Upstream].URL == "" && validateURL(r.Upstream) != nil:
+	case len(upstreams) > 0 && len(upstreams[r.Upstream].All()) == 0 && validateURL(r.Upstream) != nil:
 		errs = append(errs, fmt.Errorf("upstream %q is not defined in upstreams", r.Upstream))
+	}
+	if r.Timeout < 0 {
+		errs = append(errs, errors.New("timeout must not be negative"))
+	}
+	if r.BodyTimeout < 0 {
+		errs = append(errs, errors.New("body_timeout must not be negative"))
 	}
 	if rl := r.RateLimit; rl != nil {
 		if rl.Algo != AlgoTokenBucket && rl.Algo != AlgoSlidingWindow {
@@ -215,9 +250,19 @@ func validKey(key string) bool {
 	return ok && name != ""
 }
 
+// PrefixMatches reports whether path falls under prefix at a segment
+// boundary: "/orders" matches "/orders" and "/orders/7" but not "/ordersX".
+// A prefix that ends in "/" (such as "/") matches everything below it.
+func PrefixMatches(prefix, path string) bool {
+	if !strings.HasPrefix(path, prefix) {
+		return false
+	}
+	return len(path) == len(prefix) || strings.HasSuffix(prefix, "/") || path[len(prefix)] == '/'
+}
+
 // Matches reports whether the route applies to the given method and path.
 func (r *Route) Matches(method, path string) bool {
-	if !strings.HasPrefix(path, r.Match.PathPrefix) {
+	if !PrefixMatches(r.Match.PathPrefix, path) {
 		return false
 	}
 	if len(r.Match.Method) == 0 {
@@ -231,16 +276,28 @@ func (r *Route) Matches(method, path string) bool {
 	return false
 }
 
-// UpstreamURL resolves a route's upstream to a base URL: a named entry in Upstreams
-// first, then the name itself when it is an absolute URL. ok is false otherwise.
+// UpstreamURL resolves a route's upstream to its first base URL; see
+// UpstreamEndpoints. ok is false when the name does not resolve.
 func (c *Config) UpstreamURL(name string) (string, bool) {
-	if u, ok := c.Upstreams[name]; ok && u.URL != "" {
-		return u.URL, true
+	eps, ok := c.UpstreamEndpoints(name)
+	if !ok {
+		return "", false
+	}
+	return eps[0], true
+}
+
+// UpstreamEndpoints resolves a route's upstream to its base URLs: a named entry
+// in Upstreams first, then the name itself when it is an absolute URL.
+func (c *Config) UpstreamEndpoints(name string) ([]string, bool) {
+	if u, ok := c.Upstreams[name]; ok {
+		if all := u.All(); len(all) > 0 {
+			return all, true
+		}
 	}
 	if validateURL(name) == nil {
-		return name, true
+		return []string{name}, true
 	}
-	return "", false
+	return nil, false
 }
 
 func validateURL(raw string) error {
