@@ -1,0 +1,163 @@
+// Package upstream implements the demo services the proxy is exercised
+// against: healthy, slow, flaky and degrading.
+package upstream
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"net/http"
+	"sync/atomic"
+	"time"
+)
+
+// Modes.
+const (
+	ModeHealthy   = "healthy"
+	ModeSlow      = "slow"
+	ModeFlaky     = "flaky"
+	ModeDegrading = "degrading"
+)
+
+// Options tune the behaviour of each mode.
+type Options struct {
+	Mode string
+	// Slow: latency is lognormal with this median and sigma (of the underlying normal).
+	SlowMedian time.Duration
+	SlowSigma  float64
+	// MaxLatency caps any sampled latency.
+	MaxLatency time.Duration
+	// Flaky: fraction of requests answered with 500, in [0, 1].
+	ErrorRate float64
+	// Degrading: latency = BaseLatency * (1 + (inflight/Knee)^2).
+	BaseLatency time.Duration
+	Knee        float64
+}
+
+// DefaultOptions returns sensible demo defaults for a mode.
+func DefaultOptions(mode string) Options {
+	return Options{
+		Mode:        mode,
+		SlowMedian:  200 * time.Millisecond,
+		SlowSigma:   0.6,
+		MaxLatency:  10 * time.Second,
+		ErrorRate:   0.2,
+		BaseLatency: 10 * time.Millisecond,
+		Knee:        32,
+	}
+}
+
+// Validate checks the options.
+func (o Options) Validate() error {
+	switch o.Mode {
+	case ModeHealthy, ModeSlow, ModeFlaky, ModeDegrading:
+	default:
+		return fmt.Errorf("unknown mode %q (want healthy, slow, flaky or degrading)", o.Mode)
+	}
+	if o.ErrorRate < 0 || o.ErrorRate > 1 {
+		return fmt.Errorf("error rate %v outside [0, 1]", o.ErrorRate)
+	}
+	if o.SlowSigma < 0 || o.SlowMedian < 0 || o.BaseLatency < 0 || o.MaxLatency <= 0 {
+		return fmt.Errorf("latency settings must not be negative")
+	}
+	if o.Knee <= 0 {
+		return fmt.Errorf("knee must be positive")
+	}
+	return nil
+}
+
+// Service is a demo upstream.
+type Service struct {
+	opts     Options
+	inflight atomic.Int64
+	// Random sources and sleep are swappable in tests.
+	uniform func() float64
+	normal  func() float64
+	sleep   func(context.Context, time.Duration) error
+}
+
+// New validates opts and returns a service.
+func New(opts Options) (*Service, error) {
+	if err := opts.Validate(); err != nil {
+		return nil, err
+	}
+	return &Service{opts: opts, uniform: rand.Float64, normal: rand.NormFloat64, sleep: sleepCtx}, nil
+}
+
+// Handler serves /healthz and answers every other path according to the mode.
+func (s *Service) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "mode": s.opts.Mode})
+	})
+	mux.HandleFunc("/", s.serve)
+	return mux
+}
+
+type reply struct {
+	Mode      string  `json:"mode"`
+	Method    string  `json:"method"`
+	Path      string  `json:"path"`
+	LatencyMs float64 `json:"latency_ms"`
+	Inflight  int64   `json:"inflight,omitempty"`
+	Error     string  `json:"error,omitempty"`
+}
+
+func (s *Service) serve(w http.ResponseWriter, r *http.Request) {
+	n := s.inflight.Add(1)
+	defer s.inflight.Add(-1)
+
+	rep := reply{Mode: s.opts.Mode, Method: r.Method, Path: r.URL.Path}
+	delay := s.latency(n)
+	if delay > 0 {
+		if err := s.sleep(r.Context(), delay); err != nil {
+			return // client went away
+		}
+	}
+	rep.LatencyMs = float64(delay) / float64(time.Millisecond)
+
+	code := http.StatusOK
+	switch s.opts.Mode {
+	case ModeFlaky:
+		if s.uniform() < s.opts.ErrorRate {
+			code = http.StatusInternalServerError
+			rep.Error = "injected failure"
+		}
+	case ModeDegrading:
+		rep.Inflight = n
+	}
+	writeJSON(w, code, rep)
+}
+
+// latency returns the delay for a request given the in-flight count including itself.
+func (s *Service) latency(inflight int64) time.Duration {
+	var d float64
+	switch s.opts.Mode {
+	case ModeSlow:
+		d = float64(s.opts.SlowMedian) * math.Exp(s.opts.SlowSigma*s.normal())
+	case ModeDegrading:
+		x := float64(inflight) / s.opts.Knee
+		d = float64(s.opts.BaseLatency) * (1 + x*x)
+	}
+	// Compare in float64 so huge samples cannot overflow the Duration conversion.
+	return time.Duration(math.Min(d, float64(s.opts.MaxLatency)))
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
