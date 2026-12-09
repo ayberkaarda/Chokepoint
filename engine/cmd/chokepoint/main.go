@@ -31,6 +31,8 @@ func main() {
 	rulesPath := flag.String("config", envflag.String("CHOKEPOINT_CONFIG", "/etc/chokepoint/rules.yaml"), "rules file (YAML or JSON)")
 	fallback := flag.String("fallback-upstream", envflag.String("CHOKEPOINT_FALLBACK_UPSTREAM", ""), "upstream URL for requests no route matches")
 	grace := flag.Duration("shutdown-grace", envflag.Duration("CHOKEPOINT_SHUTDOWN_GRACE", 15*time.Second), "graceful shutdown timeout")
+	upstreamTimeout := flag.Duration("upstream-timeout", envflag.Duration("CHOKEPOINT_UPSTREAM_TIMEOUT", proxy.DefaultUpstreamTimeout), "default upstream inactivity limit before response headers, restarted by request body progress (routes may override; negative disables, the transport's 5m header ceiling still applies)")
+	bodyTimeout := flag.Duration("body-timeout", envflag.Duration("CHOKEPOINT_BODY_TIMEOUT", proxy.DefaultBodyTimeout), "default idle timeout between reads of a request body (routes may override; negative disables)")
 	flag.Parse()
 
 	if *healthcheck != "" {
@@ -42,13 +44,14 @@ func main() {
 	}
 
 	log := telemetry.NewLogger(os.Stdout, logLevel(), serviceName)
-	if err := run(log, *listen, *adminListen, *rulesPath, *fallback, *grace); err != nil {
+	opts := proxy.Options{UpstreamTimeout: *upstreamTimeout, BodyTimeout: *bodyTimeout}
+	if err := run(log, *listen, *adminListen, *rulesPath, *fallback, *grace, opts); err != nil {
 		log.Error("exit", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(log *slog.Logger, listen, adminListen, rulesPath, fallback string, grace time.Duration) error {
+func run(log *slog.Logger, listen, adminListen, rulesPath, fallback string, grace time.Duration, opts proxy.Options) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -80,13 +83,17 @@ func run(log *slog.Logger, listen, adminListen, rulesPath, fallback string, grac
 		if fallbackURL, err = url.Parse(fallback); err != nil {
 			return fmt.Errorf("fallback upstream: %w", err)
 		}
+		if (fallbackURL.Scheme != "http" && fallbackURL.Scheme != "https") || fallbackURL.Host == "" {
+			return fmt.Errorf("fallback upstream: want an absolute http(s) URL, got %q", fallback)
+		}
 	}
 
 	metrics, err := telemetry.NewRequestMetrics(nil)
 	if err != nil {
 		return fmt.Errorf("metrics: %w", err)
 	}
-	p := proxy.New(cfg, proxy.Options{Fallback: fallbackURL, Metrics: metrics, Log: log})
+	opts.Fallback, opts.Metrics, opts.Log, opts.Tracing = fallbackURL, metrics, log, enabled
+	p := proxy.New(cfg, opts)
 	defer p.CloseIdleConnections()
 
 	return server.Run(ctx, log, grace,
