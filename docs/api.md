@@ -372,23 +372,31 @@ The run's report. While the run is going, the series ends with the last complete
   "stages": [{"stage": 0, "step": 0, "model": "open", "start_s": 0, "rate": 50, "to_rate": 800, "summary": { "…": "as above, for this phase" }}],
   "series": [
     {"t": 17, "time": "2026-12-10T04:24:28.503Z", "stage": 0, "step": 0, "offered": 378, "sent": 378, "missed": 0, "late": 8,
-     "expired": 0, "responses": 378, "codes": {"2xx": 378}, "errors": {}, "error_rate": 0, "achieved_rps": 333,
+     "expired": 0, "responses": 378, "codes": {"2xx": 378}, "errors": {}, "error_rate": 0, "achieved_rps": 310, "goodput_rps": 310,
      "latency_ms": {"p50": 27.0, "p90": "…", "p95": "…", "p99": 262.144, "max": "…"}, "service_ms": { "…": "…" }}
   ],
   "slo": {
     "percentile": 99, "latency_ms": 250, "sustain_s": 2, "crossed": true, "second": 17, "time": "2026-12-10T04:24:28.503Z",
     "stage": 0, "step": 0, "offered_rps": 378, "value_ms": 262.144, "last_ok_offered_rps": 359,
     "stages": [{"stage": 0, "step": 0, "value_ms": 10002.455, "pass": false}]
+  },
+  "breaking_point": {
+    "method": "goodput-ratio", "detected": true, "confidence": "high",
+    "reason": "goodput kept up for 17 s up to 359 req/s offered, then fell below 90% of the offered rate at 378 req/s and stayed there (median ratio after the knee 0.00)",
+    "points": 40, "threshold": 0.9, "smoothing_s": 3, "confirm_s": 5, "peak_goodput_rps": 339.3,
+    "knee": {"second": 17, "stage": 0, "step": 0, "offered_rps": 378, "goodput_rps": 249, "ratio": 0.659, "last_ok_offered_rps": 359, "baseline_s": 17},
+    "sustainable": {"percentile": 99, "latency_ms": 250, "sustain_s": 2, "found": true, "max_rps": 341, "from_s": 15, "to_s": 16, "value_ms": 22.282}
   }
 }
 ```
 
 - `offered` counts intended sends (open stages) or sends (closed stages); `sent` requests actually sent; `responses` requests that finished (answered, timed out, expired or failed to connect); `canceled` requests abandoned by a stop.
 - `codes` counts answers by status class (`1xx`..`5xx`, `other`); `errors` counts `4xx`, `5xx` and `other` answers, `timeout` (including `expired`), `connection` failures and `missed` sends; `error_rate` is errors over responses plus missed sends. Missed sends were never sent and have no latency: while a second or stage has any, its percentiles are a lower bound.
-- `achieved_rps`: in the summary, HTTP answers (any status) per second of the run; in a series point, the answers that arrived during that wall-clock second.
+- `achieved_rps`: in the summary, HTTP answers (any status) per second of the run; in a series point, the answers that arrived during that wall-clock second. A point's `goodput_rps` counts those of them with a status below 400.
 - A series point's outcomes and latencies belong to the second its requests were **scheduled** in, so a slow second is charged to the offered rate that caused it. `t` is the second since the run started; points after the last stage carry only answers that arrived late.
 - `latency_ms` is measured from the intended send time (coordinated omission corrected), `service_ms` from the actual send; durations are float milliseconds, percentiles as in the statistics (relative error at most 1/64, exact `max`).
 - `slo.crossed` is true when a second's percentile went above `latency_ms` and stayed above it for `sustain_s` seconds with responses (or until the last second with responses of a finished run; seconds without responses neither confirm nor end it); `second`, `time`, `stage`, `step`, `offered_rps` (offered in that second) and `value_ms` describe the first such second. `last_ok_offered_rps` is the highest offered count of a second within the SLO before it. `slo.stages` judges each phase over all its requests.
+- `breaking_point` ([ADR-0007](adr/0007-breaking-point-detection.md)) is computed from the open-model seconds within the planned duration that offered load (`points`). The **knee** is the first second whose goodput, summed with its neighbours over a centered `smoothing_s` (3) window, is below `threshold` (90 %) of the offered requests of the same window and stays below for `confirm_s` (5) seconds, after at least 3 seconds that kept up; `knee` gives that second, its offered rate, the smoothed goodput and ratio, `last_ok_offered_rps` (the highest offered rate of a second that kept up before it) and `baseline_s` (how many did). `peak_goodput_rps` is the highest smoothed goodput: the capacity estimate. `detected` is false and `knee` absent with fewer than 8 points, when goodput was short from the start, when it fell short only in the last seconds, or when it kept up throughout; `reason` says which. `confidence` is `high` (at least 5 s kept up and the median ratio after the knee is below 0.75), `medium` (a shorter baseline or a shallow drop, e.g. a plateau), `low` (the offered rate at the knee was not above what had been sustained: the target degraded over time, not with rate) or `none`. With an SLO, `sustainable` names the highest offered rate held for `sustain_s` consecutive seconds with every second's percentile within the objective and the window's goodput at least 90 % of its offered requests: `max_rps` is the lowest offered rate in the best such window (`from_s` to `to_s`, worst percentile `value_ms`); `found` is false when no window qualifies. Closed-model seconds count for `sustainable` but not for the knee.
 
 ### `GET /loadgen/runs`
 

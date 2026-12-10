@@ -58,4 +58,32 @@ SLO result as reported:
 - From second 24 on, no request is answered within the timeout: the upstream holds about 1,000 requests at its 10 s latency cap.
 - The demo script asserts both the crossing (within 200 to 600 req/s offered) and the coordinated-omission effect: latency p99 must exceed service-time p99 by at least 100 ms in some second (here by up to 5,000 ms).
 
+## Breaking point (M3)
+
+Design: [ADR-0007](../adr/0007-breaking-point-detection.md). The same ramp was run again with breaking-point detection (2026-12-10, same setup); the SLO crossing came at the same second and rate (second 17, 378 req/s offered, last second within the SLO at 359 req/s). The report's `breaking_point`:
+
+```json
+{"method": "goodput-ratio", "detected": true, "confidence": "high", "points": 40,
+ "threshold": 0.9, "smoothing_s": 3, "confirm_s": 5, "peak_goodput_rps": 339.3,
+ "knee": {"second": 17, "offered_rps": 378, "goodput_rps": 249, "ratio": 0.659,
+          "last_ok_offered_rps": 359, "baseline_s": 17},
+ "sustainable": {"percentile": 99, "latency_ms": 250, "sustain_s": 2, "found": true,
+                 "max_rps": 341, "from_s": 15, "to_s": 16, "value_ms": 22.282}}
+```
+
+| t (s) | offered | goodput/s | p99 (ms) | smoothed goodput / offered |
+|---:|---:|---:|---:|---:|
+| 14 | 322 | 321 | 17.9 | 1.00 |
+| 15 | 341 | 340 | 19.1 | 1.00 |
+| 16 | 359 | 357 | 22.3 | 0.94 |
+| **17** | **378** | **310** | 864.0 | **0.66** |
+| 18 | 397 | 80 | 5010 | 0.37 |
+| 19 | 416 | 52 | 5002 | 0.13 |
+
+- **Knee at 378 req/s offered** (second 17, high confidence): goodput kept up for 17 seconds up to 359 req/s, then the 3-second smoothed goodput fell to 66 % of the offered rate and never came back (median ratio after the knee 0.00). The upstream's theoretical limit is 400 req/s.
+- **Max sustainable rate with p99 within 250 ms: 341 req/s**, held over seconds 15 and 16 (worst p99 22 ms). On a linear ramp of about 19 req/s per second this is one step below the last second within the SLO (359 req/s).
+- **Peak goodput 339 req/s** (smoothed): the most the upstream delivered in any 3-second window.
+- The knee and the SLO crossing agree here because the degrading upstream fails by latency first; on a rate-limited route goodput plateaus at the limit while latency stays low, and only the knee shows it (covered by a unit test against a target that answers `429` above 100 req/s).
+- The recorded report is kept as a test fixture (`engine/internal/loadgen/testdata/degrading-ramp.json`); a unit test recomputes the breaking point from its series and checks it against the report's own. `scripts/demo-p5.sh` asserts a detected knee with high or medium confidence between 250 and 500 req/s offered and a sustainable rate between 200 and 450 req/s, not above the knee.
+
 The CI smoke job runs the same script with a shorter ramp (100 to 700 req/s over 15 s) and asserts that a crossing is reported; locally that run crossed at second 7, 400 req/s offered (360 req/s the last second within the SLO), and the whole script, including starting the containers, took 52 s.
