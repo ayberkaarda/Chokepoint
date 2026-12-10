@@ -45,7 +45,7 @@ var DefaultRetryOn = []string{RetryConnectError, "502", "503", "504"}
 // Retries are capped by a budget: over a rolling 10s window, retries may not
 // exceed BudgetRatio times the route's successful requests plus
 // MinPerSecond per second of the window. Backoff is the base of an
-// exponential back-off with full jitter between attempts (default
+// exponential back-off between attempts, half of each pause jittered (default
 // DefaultRetryBackoff).
 type Retry struct {
 	Attempts     int           `yaml:"attempts" json:"attempts"`
@@ -55,14 +55,15 @@ type Retry struct {
 	Backoff      time.Duration `yaml:"backoff,omitempty" json:"backoff,omitempty"`
 }
 
-// Hedge sends an extra copy of an idempotent request without a body when
-// the upstream has not answered within a delay; the first response headers
-// win and the other attempts are cancelled.
+// Hedge sends an extra copy of a safe request (GET, HEAD, OPTIONS) without a
+// body when the upstream has not answered within a delay; the first response
+// headers win and the other attempts are cancelled. Only the first attempt
+// round is hedged, never a retry.
 //
-// After is the delay: a fixed duration such as "50ms", or a latency
-// percentile of the route such as "p95" (p50 to p99.9), read from the stats
-// engine over the last 10s and clamped to [MinDelay, MaxDelay]; MaxDelay is
-// also used while the route has too few samples. MaxExtra caps the extra
+// After is the delay: a fixed duration such as "50ms", or a percentile (p50
+// to p99.9) of the route's upstream time to response headers over the last
+// 10s, clamped to [MinDelay, MaxDelay]; MaxDelay is also used while the
+// route has too few samples. MaxExtra caps the extra
 // copies per request (1 to MaxHedgeExtra, default 1), each sent one delay
 // after the previous one. BudgetRatio caps hedges at that fraction of the
 // route's requests over a rolling 10s window (default DefaultHedgeBudget).

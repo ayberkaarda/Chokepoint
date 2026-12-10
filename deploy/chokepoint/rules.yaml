@@ -28,7 +28,7 @@ upstreams:
 #               retries capped at 10% of successful requests (plus 5/s) over
 #               10s; non-idempotent requests only after connect_error
 #   hedge       { after: p95, max_extra: 1, budget_ratio: 0.05 }
-#               one extra copy of a GET/HEAD/... without a body when no
+#               one extra copy of a GET/HEAD/OPTIONS without a body when no
 #               headers arrived after the route's p95; first answer wins
 routes:
   # Demo step 2: inject 300 ms on 10% of /orders with PUT /rules, for example
@@ -69,9 +69,11 @@ routes:
 
   # Hedging demo: the tail upstream answers in 10 ms except 2% of requests
   # that take 300 ms. Hedged after the route's p95, those requests are
-  # answered by their copy, so p99 drops from about 300 ms to about 25 ms
-  # for a few percent of extra upstream load (docs/benchmarks/m7-hedging.md).
-  # Failed attempts are retried within a budget.
+  # answered by their copy. Measured with two such upstreams (the hedge goes
+  # to the other one) and budget_ratio 0.1, p99 dropped from about 300 ms to
+  # about 23 ms for about 2% extra upstream load (docs/benchmarks/m7-hedging.md);
+  # this single-upstream demo with a 5% budget is not measured. Failed
+  # attempts are retried within a budget.
   - match: { path_prefix: /catalog, method: [GET, HEAD] }
     upstream: tail
     hedge: { after: p95, max_extra: 1, budget_ratio: 0.05 }
