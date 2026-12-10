@@ -65,11 +65,11 @@ type Proxy struct {
 	// upstreamLatency holds, per hedged route ID, the time to response
 	// headers of upstream attempts: the source of percentile hedge delays.
 	upstreamLatency *stats.Engine
-	resMet    *telemetry.ResilienceMetrics
-	log       *slog.Logger
-	tracing   bool
-	chain     http.Handler
-	tunnels   tunnels
+	resMet          *telemetry.ResilienceMetrics
+	log             *slog.Logger
+	tracing         bool
+	chain           http.Handler
+	tunnels         tunnels
 	// replayBytes counts request bytes buffered for retries right now.
 	replayBytes atomic.Int64
 }
@@ -132,14 +132,14 @@ func New(cfg *config.Config, opts Options) *Proxy {
 			Timeout:     timeoutOrDefault(opts.UpstreamTimeout, DefaultUpstreamTimeout),
 			BodyTimeout: timeoutOrDefault(opts.BodyTimeout, DefaultBodyTimeout),
 		},
-		transport: opts.Transport,
-		metrics:   opts.Metrics,
-		stats:     opts.Stats,
+		transport:       opts.Transport,
+		metrics:         opts.Metrics,
+		stats:           opts.Stats,
 		upstreamLatency: stats.New(stats.WithHistory(hedgeWindow)),
-		resMet:    opts.Resilience,
-		log:       opts.Log,
-		tracing:   opts.Tracing,
-		policies:  opts.Policies,
+		resMet:          opts.Resilience,
+		log:             opts.Log,
+		tracing:         opts.Tracing,
+		policies:        opts.Policies,
 	}
 	if c, ok := opts.Transport.(interface{ CloseIdleConnections() }); ok {
 		p.idle = c
