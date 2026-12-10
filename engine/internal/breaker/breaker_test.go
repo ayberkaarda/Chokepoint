@@ -608,20 +608,94 @@ func TestStaleClosedFailureDoesNotExtendOpen(t *testing.T) {
 
 func TestLateFailureAmendsSuccess(t *testing.T) {
 	b, _, _ := newTest(t)
-	call(b, false)
-	call(b, false)
+	for range 3 {
+		call(b, false)
+	}
 	d, _ := b.Allow()
 	d(Success)
 	d(LateFailure)
 	d(LateFailure) // amends once only
+	// 3 successes + 1 failure = 1/4; a second amend would make it 2/4 and trip.
 	if b.State() != Closed {
-		t.Fatal("tripped below MinRequests")
+		t.Fatal("the request was amended twice")
 	}
-	// 2 successes + 2 failures out of 4 requests trips at 0.5. Counting the
-	// amended request twice (5 requests) would keep the breaker closed.
+	call(b, true) // 2/5
+	if b.State() != Closed {
+		t.Fatal("tripped at 2/5")
+	}
+	// 3/6 trips. Counting the amended request twice (3/7) would not.
 	call(b, true)
 	if b.State() != Open {
 		t.Fatalf("state = %v, want open", b.State())
+	}
+}
+
+func TestLateFailureConvertsItsOwnBucket(t *testing.T) {
+	b, c, _ := newTest(t)
+	d, _ := b.Allow()
+	d(Success)
+	c.Advance(2 * time.Second)
+	call(b, true)
+	// The success two buckets back becomes the failure: 2 requests, 2
+	// failures. Adding a new failed request instead would leave 3 requests.
+	d(LateFailure)
+	call(b, false)
+	if b.State() != Closed { // 3 requests: below MinRequests
+		t.Fatal("the late failure was counted as a request of its own")
+	}
+
+	// Once its bucket has left the window, the late failure counts as a
+	// failed request; no other request's success is converted.
+	b, c, _ = newTest(t)
+	d, _ = b.Allow()
+	d(Success)
+	c.Advance(11 * time.Second)
+	for range 3 {
+		call(b, false)
+	}
+	d(LateFailure) // 3 successes + 1 failure
+	call(b, true)  // 2/5; converting another success would make it 2/4
+	if b.State() != Closed {
+		t.Fatal("a late failure converted another request's success")
+	}
+}
+
+func TestLateFailureFromEarlierGenerationIgnored(t *testing.T) {
+	b, c, _ := newTest(t, WithProbes(1))
+	d, _ := b.Allow()
+	d(Success)
+	trip(t, b)
+	c.Advance(10 * time.Second)
+	call(b, false) // the probe closes the breaker
+	for range 3 {
+		call(b, false)
+	}
+	d(LateFailure) // admitted two generations ago
+	call(b, true)
+	call(b, true)
+	// 3 successes + 2 failures = 2/5. Counting the stale late failure in the
+	// new window would make it 3/6 and trip.
+	if b.State() != Closed {
+		t.Fatal("a late failure from an earlier closed period changed the new window")
+	}
+}
+
+func TestLateFailureLongAfterCloseIsAClosedFailure(t *testing.T) {
+	b, c, _ := newTest(t, WithProbes(1))
+	trip(t, b)
+	c.Advance(10 * time.Second)
+	d, ok := b.Allow()
+	if !ok {
+		t.Fatal("probe rejected")
+	}
+	d(Success) // a long stream's headers close the breaker
+	for range 3600 {
+		c.Advance(time.Second)
+		call(b, false)
+	}
+	d(LateFailure) // the stream breaks off an hour later
+	if b.State() != Closed {
+		t.Fatalf("state = %v: an hour-old probe reopened a healthy breaker", b.State())
 	}
 }
 

@@ -131,8 +131,9 @@ type Breaker struct {
 	st       State
 	gen      uint64 // bumped on every transition; outcomes from older generations are dropped
 	openedAt time.Time
-	inflight int // half-open probes admitted and not yet finished
-	passed   int // half-open probes that succeeded
+	closedAt time.Time // when the last half-open period closed
+	inflight int       // half-open probes admitted and not yet finished
+	passed   int       // half-open probes that succeeded
 	buckets  []bucket
 }
 
@@ -222,45 +223,61 @@ func (b *Breaker) Allow() (done func(Outcome), ok bool) {
 		succeeded
 		final
 	)
-	var state atomic.Int32
+	var (
+		state atomic.Int32
+		at    int64 // bucket epoch the success was counted in, set before succeeded
+	)
 	return func(o Outcome) {
-		next := final
-		if o == Success {
-			next = succeeded
-		}
 		switch {
-		case state.CompareAndSwap(pending, next):
+		case state.CompareAndSwap(pending, final):
 			if o == LateFailure {
 				o = Failure
 			}
-			b.record(st, gen, o)
+			epoch := b.record(st, gen, o)
+			if o == Success {
+				at = epoch
+				state.Store(succeeded) // publishes at
+			}
 		case o == LateFailure && state.CompareAndSwap(succeeded, final):
-			b.amend(st, gen)
+			b.amend(st, gen, at)
 		}
 	}, true
 }
 
 // amend turns the Success already recorded for a request admitted in state st
-// during generation gen into a Failure. In closed state one success in the
-// window becomes a failure (a new failed request when the current bucket has
-// none left to convert). A probe that fails after it was counted reopens the
-// breaker, also when its success was the one that closed it.
-func (b *Breaker) amend(st State, gen uint64) {
+// during generation gen, counted in bucket epoch at, into a Failure.
+//
+// In closed state the success is converted in its own bucket while that is
+// still in the window; otherwise the late failure counts as a failed request
+// in the current bucket. A probe that fails after it was counted reopens a
+// half-open breaker, and also the breaker its success just closed, but only
+// within one bucket width of the close: a long stream that broke off later is
+// an ordinary failure of the closed period. Requests from older generations
+// are ignored.
+func (b *Breaker) amend(st State, gen uint64, at int64) {
 	now := b.now()
 	b.mu.Lock()
 	from := b.st
 	changed := false
-	switch {
-	case st == Closed && b.st == Closed && gen == b.gen:
-		total, failures := b.convertLocked(now)
+	trip := func(total, failures int) {
 		if total >= b.minRequests && float64(failures) >= b.errorRate*float64(total) {
 			b.openLocked(now)
 			changed = true
 		}
-	case st == HalfOpen && b.st == HalfOpen && gen == b.gen,
-		st == HalfOpen && b.st == Closed && gen+1 == b.gen:
+	}
+	switch {
+	case st == Closed && b.st == Closed && gen == b.gen:
+		trip(b.convertLocked(now, at))
+	case st == HalfOpen && b.st == HalfOpen && gen == b.gen:
 		b.openLocked(now)
 		changed = true
+	case st == HalfOpen && b.st == Closed && gen+1 == b.gen:
+		if now.Sub(b.closedAt) < b.width {
+			b.openLocked(now)
+			changed = true
+		} else {
+			trip(b.addLocked(now, true))
+		}
 	}
 	to := b.st
 	b.mu.Unlock()
@@ -268,20 +285,23 @@ func (b *Breaker) amend(st State, gen uint64) {
 }
 
 // record applies the outcome of a request admitted in state st during
-// generation gen.
-func (b *Breaker) record(st State, gen uint64, o Outcome) {
+// generation gen. It returns the epoch of the bucket a closed-state outcome
+// was counted in (0 otherwise).
+func (b *Breaker) record(st State, gen uint64, o Outcome) int64 {
 	now := b.now()
 	b.mu.Lock()
 	if gen != b.gen {
 		b.mu.Unlock()
-		return
+		return 0
 	}
 	from := b.st
 	changed := false
 	failure := o == Failure
+	var epoch int64
 	switch {
 	case st == Closed && o == Ignore:
 	case st == Closed:
+		epoch = b.epochOf(now)
 		total, failures := b.addLocked(now, failure)
 		if total >= b.minRequests && failures > 0 &&
 			float64(failures) >= b.errorRate*float64(total) {
@@ -299,6 +319,7 @@ func (b *Breaker) record(st State, gen uint64, o Outcome) {
 			b.passed++
 			if b.passed >= b.probes {
 				b.setLocked(Closed)
+				b.closedAt = now
 				changed = true
 			}
 		}
@@ -306,24 +327,26 @@ func (b *Breaker) record(st State, gen uint64, o Outcome) {
 	to := b.st
 	b.mu.Unlock()
 	b.notify(changed, from, to)
+	return epoch
 }
 
-// addLocked counts one outcome in the current bucket and returns the totals
-// over the window.
-func (b *Breaker) addLocked(now time.Time, failure bool) (total, failures int) {
-	epoch := now.UnixNano() / int64(b.width)
+func (b *Breaker) epochOf(now time.Time) int64 { return now.UnixNano() / int64(b.width) }
+
+// bucketLocked returns the bucket for epoch, reset when it held an older one.
+func (b *Breaker) bucketLocked(epoch int64) *bucket {
 	slot := epoch % int64(b.nBuckets)
 	if slot < 0 {
 		slot += int64(b.nBuckets)
 	}
-	cur := &b.buckets[slot]
-	if cur.epoch != epoch {
-		*cur = bucket{epoch: epoch}
+	bk := &b.buckets[slot]
+	if bk.epoch != epoch {
+		*bk = bucket{epoch: epoch}
 	}
-	cur.total++
-	if failure {
-		cur.failures++
-	}
+	return bk
+}
+
+// windowLocked sums the buckets in the window ending at epoch.
+func (b *Breaker) windowLocked(epoch int64) (total, failures int) {
 	oldest := epoch - int64(b.nBuckets)
 	for i := range b.buckets {
 		if bk := &b.buckets[i]; bk.epoch > oldest && bk.epoch <= epoch {
@@ -334,21 +357,30 @@ func (b *Breaker) addLocked(now time.Time, failure bool) (total, failures int) {
 	return total, failures
 }
 
-// convertLocked turns one success in the current bucket into a failure, or
-// counts a failed request when the bucket has no success left, and returns
-// the totals over the window.
-func (b *Breaker) convertLocked(now time.Time) (total, failures int) {
-	total, failures = b.addLocked(now, true)
-	epoch := now.UnixNano() / int64(b.width)
-	slot := epoch % int64(b.nBuckets)
-	if slot < 0 {
-		slot += int64(b.nBuckets)
+// addLocked counts one outcome in the current bucket and returns the totals
+// over the window.
+func (b *Breaker) addLocked(now time.Time, failure bool) (total, failures int) {
+	epoch := b.epochOf(now)
+	cur := b.bucketLocked(epoch)
+	cur.total++
+	if failure {
+		cur.failures++
 	}
-	if cur := &b.buckets[slot]; cur.total > cur.failures {
-		cur.total--
-		total--
+	return b.windowLocked(epoch)
+}
+
+// convertLocked turns the success counted in bucket epoch at into a failure
+// while that bucket is still in the window, or else counts a failed request
+// in the current bucket, and returns the totals over the window.
+func (b *Breaker) convertLocked(now time.Time, at int64) (total, failures int) {
+	epoch := b.epochOf(now)
+	if at > epoch-int64(b.nBuckets) && at <= epoch {
+		if bk := b.bucketLocked(at); bk.total > bk.failures {
+			bk.failures++
+			return b.windowLocked(epoch)
+		}
 	}
-	return total, failures
+	return b.addLocked(now, true)
 }
 
 func (b *Breaker) openLocked(now time.Time) {
