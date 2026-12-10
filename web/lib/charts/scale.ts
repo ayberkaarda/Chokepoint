@@ -110,8 +110,10 @@ export function rebinLog(
     out.push({ lo: 10 ** (llo + i * w), hi: 10 ** (llo + (i + 1) * w), count: 0 });
   let prev = 0;
   for (const b of buckets) {
-    // The first bucket has no lower bound: buckets are a few percent wide.
-    const bLo = prev > 0 ? prev : b.le_ms * 0.9;
+    // Empty buckets are left out of the API's list, so a bucket's samples sit
+    // near its upper bound, not across the gap to the previous one listed
+    // (merged buckets are at most a few tens of percent wide).
+    const bLo = Math.max(prev, b.le_ms / 1.25);
     const bHi = Math.max(b.le_ms, bLo * 1.000001);
     prev = b.le_ms;
     if (b.count <= 0) continue;

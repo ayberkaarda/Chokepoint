@@ -1,11 +1,12 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useLive } from "@/components/live/use-live";
 import { useRules } from "@/components/live/use-rules";
 import { Page } from "@/components/shell/page";
 import { Button, EmptyState, ErrorState, Figure, PageHeader, Skeleton } from "@/components/ui/ui";
-import type { RouteSnapshot } from "@/lib/api/types";
+import { getJson } from "@/lib/api/client";
+import type { RouteSnapshot, VersionsResponse } from "@/lib/api/types";
 import { bucketPercentile, mergeBuckets } from "@/lib/charts/scale";
 import { buildFlow } from "@/lib/flow/model";
 import { clock, ms, pct, rps } from "@/lib/format";
@@ -28,6 +29,23 @@ export function FlowScreen() {
   const [at, setAt] = useState<number | undefined>(undefined);
   const [selection, setSelection] = useState<Selection>({ stage: "faults" });
   const { moments, latest } = live;
+  const version = latest?.rules_version;
+  const [versionTimes, setVersionTimes] = useState<{ t: number; version: number }[]>([]);
+  useEffect(() => {
+    if (version === undefined) return;
+    let alive = true;
+    getJson<VersionsResponse>("/rules/versions").then(
+      ({ data }) =>
+        alive &&
+        setVersionTimes(
+          data.versions.map((v) => ({ t: Date.parse(v.created_at), version: v.version })),
+        ),
+      () => undefined,
+    );
+    return () => {
+      alive = false;
+    };
+  }, [version]);
 
   const index = useMemo(() => {
     if (moments.length === 0) return -1;
@@ -147,6 +165,7 @@ export function FlowScreen() {
           focus={focus}
           at={at}
           onScrub={setAt}
+          versionTimes={versionTimes}
         />
       </section>
     </Page>

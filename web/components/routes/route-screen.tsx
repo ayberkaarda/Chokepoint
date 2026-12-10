@@ -370,7 +370,7 @@ export function RouteScreen({ route }: { route: string }) {
               p50={snap.p50_ms}
               p99={snap.p99_ms}
               faultFrom={
-                delay?.ms !== undefined ? (delay.ms - (delay.jitter_ms ?? 0)) * 0.95 : undefined
+                delay?.ms !== undefined ? (delay.ms - (delay.jitter_ms ?? 0)) * 0.75 : undefined
               }
               faultLabel={delay ? `held ${delay.ms} ms` : undefined}
               height={250}

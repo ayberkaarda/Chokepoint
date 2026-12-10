@@ -42,7 +42,9 @@ export function Scrubber({
   focus,
   at,
   onScrub,
+  versionTimes = [],
 }: {
+  versionTimes?: { t: number; version: number }[];
   moments: Moment[];
   routes: string[];
   focus?: string;
@@ -76,13 +78,19 @@ export function Scrubber({
   series.sort((a, b) => (a.role === "focus" ? 1 : 0) - (b.role === "focus" ? 1 : 0));
   const values = series.flatMap((se) => se.points.map((p) => p.y ?? 0));
   const domain = logDomain(values, FLOOR * 1000, 2);
-  const events: ChartEvent[] = [
-    ...versionChanges(moments).map((v) => ({
-      x: v.t,
-      label: `rules v${v.version}`,
-      tone: "ink" as const,
-    })),
-  ];
+  // Rule changes: seen in the frames, or (before the page opened) from the version list.
+  const seen = versionChanges(moments);
+  const changes = [
+    ...seen,
+    ...versionTimes.filter(
+      (v) => v.t > t0 && v.t <= t1 && !seen.some((x) => x.version === v.version),
+    ),
+  ].sort((a, b) => a.t - b.t);
+  const events: ChartEvent[] = changes.map((v) => ({
+    x: v.t,
+    label: `rules v${v.version}`,
+    tone: "ink" as const,
+  }));
   const spans = routes.flatMap((r) => breakerSpans(moments, r));
   const lastSpan = spans.sort((a, b) => b.from - a.from)[0];
   if (lastSpan) events.push({ x: lastSpan.from, label: "breaker open", tone: "failed" });

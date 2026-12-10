@@ -103,6 +103,29 @@ function spreadLabels(ys: number[], min = 14): number[] {
   return out;
 }
 
+/**
+ * Hides event labels that would overlap one already placed; the lines stay.
+ * Failed events (breaker open) go first, then the newest changes.
+ */
+function placeLabels(events: ChartEvent[], xs: (v: number) => number) {
+  const sorted = [...events].sort((a, b) => a.x - b.x);
+  const order = [
+    ...sorted.filter((e) => e.tone === "failed"),
+    ...sorted.filter((e) => e.tone !== "failed").reverse(),
+  ];
+  const spans: [number, number][] = [];
+  const shown = new Set<ChartEvent>();
+  for (const e of order) {
+    const x = xs(e.x);
+    const w = e.label.length * 6.6 + 8;
+    const span: [number, number] = e.tone === "failed" ? [x - w, x] : [x, x + w];
+    if (spans.some(([a, b]) => span[0] < b && span[1] > a)) continue;
+    spans.push(span);
+    shown.add(e);
+  }
+  return sorted.map((ev) => ({ ev, show: shown.has(ev) }));
+}
+
 export function TimeChart({
   panels,
   x,
@@ -301,7 +324,7 @@ export function TimeChart({
                 </g>
               );
             })}
-            {events.map((ev, i) => (
+            {placeLabels(events, xs).map(({ ev, show }, i) => (
               <g key={i}>
                 <line
                   x1={xs(ev.x)}
@@ -311,15 +334,17 @@ export function TimeChart({
                   stroke={ev.tone === "failed" ? "var(--failed)" : "var(--ink)"}
                   strokeWidth={1.2}
                 />
-                <text
-                  x={xs(ev.x) + (ev.tone === "failed" ? -6 : 6)}
-                  y={plotTop - 10}
-                  className={s.eventLabel}
-                  textAnchor={ev.tone === "failed" ? "end" : "start"}
-                  fill={ev.tone === "failed" ? "var(--failed)" : "var(--ink)"}
-                >
-                  {ev.label}
-                </text>
+                {show && (
+                  <text
+                    x={xs(ev.x) + (ev.tone === "failed" ? -6 : 6)}
+                    y={plotTop - 10}
+                    className={s.eventLabel}
+                    textAnchor={ev.tone === "failed" ? "end" : "start"}
+                    fill={ev.tone === "failed" ? "var(--failed)" : "var(--ink)"}
+                  >
+                    {ev.label}
+                  </text>
+                )}
               </g>
             ))}
             {x.ticks.map((t) => (
