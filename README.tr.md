@@ -169,7 +169,7 @@ Paketler, kural modeli ve temel mühendislik sorunları [docs/ARCHITECTURE.md](d
 
 | Bileşen | Yol | Yığın |
 |---|---|---|
-| engine | [`engine`](engine) | Go 1.24 modülü: `cmd/chokepoint` (vekil veri düzlemi, yönetim API'si, yük üreteci), `cmd/upstream` (`healthy`, `slow`, `flaky`, `degrading` ve `tail` modlu demo upstream), `cmd/bench` (ölçümler için yük sürücüsü); `log/slog` JSON günlükleri, OTLP/HTTP üzerinden OpenTelemetry, Redis, saf Go SQLite |
+| engine | [`engine`](engine) | Go 1.26 modülü: `cmd/chokepoint` (vekil veri düzlemi, yönetim API'si, yük üreteci), `cmd/upstream` (`healthy`, `slow`, `flaky`, `degrading` ve `tail` modlu demo upstream), `cmd/bench` (ölçümler için yük sürücüsü); `log/slog` JSON günlükleri, OTLP/HTTP üzerinden OpenTelemetry, Redis, saf Go SQLite |
 | web | [`web`](web) | Next.js (App Router, standalone çıktı), katı TypeScript, pnpm, ESLint, Prettier, Vitest, Playwright |
 | deploy | [`deploy`](deploy) | Docker Compose: vekil, Redis, beş demo upstream, web, OpenTelemetry Collector, Prometheus, Tempo, hazır veri kaynakları ve panosuyla Grafana |
 | CI | [`.github/workflows`](.github/workflows) | GitHub Actions: her pull request'te engine, web, imaj derleme ve Compose duman testi işleri; ölçümler istek üzerine ve haftalık |
@@ -212,7 +212,7 @@ Veri düzlemi dışındaki her port yalnızca loopback üzerinde yayımlanır. G
 
 ## Kaynaktan derleme
 
-Gereksinimler: Go 1.24 veya üstü, pnpm ile Node.js 22 ve imajlar için Docker. Her bloğu depo kökünden çalıştırın.
+Gereksinimler: Go 1.26 veya üstü, pnpm ile Node.js 22 ve imajlar için Docker. Her bloğu depo kökünden çalıştırın.
 
 **Engine.** Demo upstream'leri her biri kendi terminalinde başlatın:
 

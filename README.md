@@ -169,7 +169,7 @@ Packages, the rule model and the core engineering problems are in [docs/ARCHITEC
 
 | Component | Path | Stack |
 |---|---|---|
-| engine | [`engine`](engine) | Go 1.24 module: `cmd/chokepoint` (proxy data plane, admin API, load generator), `cmd/upstream` (demo upstream with `healthy`, `slow`, `flaky`, `degrading` and `tail` modes), `cmd/bench` (load driver for the benchmarks); `log/slog` JSON logs, OpenTelemetry over OTLP/HTTP, Redis, pure-Go SQLite |
+| engine | [`engine`](engine) | Go 1.26 module: `cmd/chokepoint` (proxy data plane, admin API, load generator), `cmd/upstream` (demo upstream with `healthy`, `slow`, `flaky`, `degrading` and `tail` modes), `cmd/bench` (load driver for the benchmarks); `log/slog` JSON logs, OpenTelemetry over OTLP/HTTP, Redis, pure-Go SQLite |
 | web | [`web`](web) | Next.js (App Router, standalone output), TypeScript strict, pnpm, ESLint, Prettier, Vitest, Playwright |
 | deploy | [`deploy`](deploy) | Docker Compose: proxy, Redis, five demo upstreams, web, OpenTelemetry Collector, Prometheus, Tempo, Grafana with provisioned data sources and dashboard |
 | CI | [`.github/workflows`](.github/workflows) | GitHub Actions: engine, web, image build and Compose smoke jobs on every pull request; benchmarks on demand and weekly |
@@ -212,7 +212,7 @@ Every port except the data plane is published on loopback only. Grafana lets ano
 
 ## Building from source
 
-Requirements: Go 1.24 or later, Node.js 22 with pnpm, and Docker for the images. Run each block from the repository root.
+Requirements: Go 1.26 or later, Node.js 22 with pnpm, and Docker for the images. Run each block from the repository root.
 
 **Engine.** Start the demo upstreams, each in its own terminal:
 
