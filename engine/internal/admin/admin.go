@@ -153,6 +153,7 @@ func New(store *rules.Store, st *stats.Engine, opts Options) *API {
 	open("GET /rules", a.getRules)
 	guarded("PUT /rules", a.putRules)
 	guarded("POST /rules/validate", a.validateRules)
+	open("GET /rules/schema", a.rulesSchema)
 	open("GET /rules/versions", a.listVersions)
 	open("GET /rules/versions/{n}", a.getVersion)
 	guarded("POST /rules/rollback/{n}", a.rollback)

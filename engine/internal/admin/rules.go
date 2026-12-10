@@ -77,6 +77,13 @@ func (a *API) writeVersion(w http.ResponseWriter, r *http.Request, v *rules.Vers
 	writeJSON(w, http.StatusOK, d)
 }
 
+// rulesSchema serves the JSON Schema (draft 2020-12) of a rule set, for
+// editors such as the dashboard's.
+func (a *API) rulesSchema(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/schema+json")
+	_, _ = w.Write(config.Schema())
+}
+
 func (a *API) getRules(w http.ResponseWriter, r *http.Request) {
 	v := a.store.Current()
 	if inm := r.Header.Get("If-None-Match"); inm != "" && inm == etag(v.Number) {
