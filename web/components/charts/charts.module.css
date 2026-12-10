@@ -1,0 +1,134 @@
+.figure {
+  margin: 0;
+}
+
+.box {
+  position: relative;
+  width: 100%;
+}
+
+.box svg {
+  display: block;
+  overflow: visible;
+}
+
+.scrub {
+  cursor: ew-resize;
+  touch-action: none;
+}
+
+.grid {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+.threshold {
+  stroke: var(--ink-2);
+  stroke-width: 1;
+  stroke-dasharray: 4 4;
+}
+
+.tickY {
+  font-size: 12px;
+  fill: var(--ink-3);
+  text-anchor: end;
+  font-variant-numeric: tabular-nums;
+}
+
+.tickX {
+  font-size: 12px;
+  fill: var(--ink-3);
+  text-anchor: middle;
+  font-variant-numeric: tabular-nums;
+}
+
+.endLabel {
+  font-size: 13px;
+  font-family: var(--font-cond);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.panelTitle {
+  font-size: 13px;
+  fill: var(--ink-2);
+}
+
+.eventLabel {
+  font-size: 13px;
+  font-family: var(--font-cond);
+  font-weight: 600;
+  paint-order: stroke;
+  stroke: var(--bg);
+  stroke-width: 4px;
+}
+
+.handle {
+  cursor: ew-resize;
+  outline: none;
+}
+
+.handleLine {
+  stroke: var(--ink);
+  stroke-width: 1;
+  opacity: 0.5;
+}
+
+.handleGrip {
+  fill: var(--ink);
+}
+
+.handle:focus-visible .handleGrip {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.handle:focus-visible .handleLine {
+  stroke: var(--accent);
+  opacity: 1;
+}
+
+.tableToggle {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.tableToggle summary {
+  cursor: pointer;
+  width: max-content;
+}
+
+.dataTable {
+  margin-top: 8px;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  max-height: 240px;
+  display: block;
+  overflow: auto;
+}
+
+.dataTable th,
+.dataTable td {
+  padding: 3px 10px 3px 0;
+  text-align: right;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink-2);
+  font-weight: 400;
+}
+
+.dataTable th:first-child,
+.dataTable td:first-child {
+  text-align: left;
+}
+
+/* Histogram */
+.histLabel {
+  font-size: 13px;
+  font-family: var(--font-cond);
+  font-weight: 600;
+  paint-order: stroke;
+  stroke: var(--halo, var(--bg));
+  stroke-width: 4px;
+}

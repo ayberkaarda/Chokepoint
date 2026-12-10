@@ -1,0 +1,355 @@
+/* Pipeline (SVG) */
+.pipeline {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+.band {
+  stroke: var(--band);
+  stroke-linecap: butt;
+  transition: stroke-width 600ms ease;
+}
+
+.particles {
+  stroke: var(--bg);
+  stroke-dasharray: 3 45;
+  opacity: 0.55;
+  animation: flow 1.4s linear infinite;
+}
+
+@keyframes flow {
+  to {
+    stroke-dashoffset: -48;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .particles {
+    display: none;
+  }
+  .band {
+    transition: none;
+  }
+}
+
+.station {
+  fill: var(--raised);
+  stroke: var(--line-2);
+}
+
+.stationName {
+  font-family: var(--font-cond);
+  font-weight: 600;
+  font-size: 15px;
+  fill: var(--ink);
+}
+
+.stationMetric {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  paint-order: stroke;
+  stroke: var(--bg);
+  stroke-width: 4px;
+}
+
+.box {
+  fill: var(--panel);
+  stroke: var(--line-2);
+}
+
+.boxFailed {
+  fill: var(--panel);
+  stroke: var(--failed);
+}
+
+.boxTitle {
+  font-family: var(--font-cond);
+  font-weight: 600;
+  font-size: 15px;
+  fill: var(--ink);
+}
+
+.boxSub {
+  font-size: 13px;
+  fill: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.boxMono {
+  font-family: var(--font-code);
+  font-size: 14px;
+  fill: var(--ink);
+}
+
+.boxFigure {
+  font-family: var(--font-cond);
+  font-weight: 600;
+  font-size: 26px;
+  fill: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.boxUnit {
+  font-size: 15px;
+  fill: var(--ink-2);
+}
+
+.targetFigure {
+  font-family: var(--font-cond);
+  font-weight: 600;
+  font-size: 22px;
+  font-variant-numeric: tabular-nums;
+}
+
+.gridBox {
+  fill: var(--bg);
+  stroke: var(--line-2);
+}
+
+.gridBoxFull {
+  fill: var(--bg);
+  stroke: var(--ink);
+}
+
+.cellBusy {
+  fill: var(--ink);
+}
+
+.cellIdle {
+  fill: var(--raised);
+  stroke: var(--line-2);
+}
+
+.caption {
+  margin: 4px 0 0;
+  text-align: center;
+  font-size: 14px;
+  color: var(--ink);
+  min-height: 20px;
+}
+
+.captionNote {
+  display: block;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.divider {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 20px 0 16px;
+}
+
+.chartHead {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 16px;
+}
+
+.chartTitle {
+  margin: 0;
+  font-family: var(--font-cond);
+  font-weight: 600;
+  font-size: 16px;
+}
+
+.chartAside {
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+/* Inspector */
+.verdictKicker {
+  font-size: 12px;
+  color: var(--ink-3);
+  margin: 0 0 2px;
+}
+
+.verdict {
+  margin: 0;
+  font-family: var(--font-cond);
+  font-weight: 700;
+  font-size: 34px;
+  line-height: 36px;
+  letter-spacing: -0.01em;
+}
+
+.verdictText {
+  margin: 8px 0 0;
+  color: var(--ink-2);
+  font-size: 14px;
+}
+
+.figures {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px 16px;
+  margin-top: 18px;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.table th {
+  text-align: left;
+  font-weight: 400;
+  color: var(--ink-3);
+  padding: 6px 4px;
+  border-bottom: 1px solid var(--line);
+}
+
+.table td {
+  padding: 7px 4px;
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+}
+
+.table td.over {
+  color: var(--failed);
+}
+
+.selectedRow td {
+  background: var(--accent-row);
+}
+
+.selectedRow td:first-child {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.rowButton {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+
+.note {
+  margin: 12px 0 0;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+.link {
+  color: var(--ink-2);
+  font-size: 13px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.link:hover {
+  color: var(--ink);
+}
+
+/* Start form */
+.form {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: 6px;
+  padding: 16px;
+  margin-bottom: 20px;
+}
+
+.formHead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.formTitle {
+  margin: 0;
+  font-family: var(--font-cond);
+  font-weight: 600;
+  font-size: 16px;
+}
+
+.presets {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+  gap: 12px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.fieldWide {
+  grid-column: span 2;
+}
+
+.input {
+  height: 32px;
+  padding: 0 10px;
+  background: var(--bg);
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  font-size: 14px;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.input.mono {
+  font-family: var(--font-code);
+  font-size: 13px;
+}
+
+.formFoot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.problems {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border: 1px solid #ff6b6b66;
+  border-radius: 6px;
+  color: var(--failed);
+  font-size: 13px;
+}
+
+.problems ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--ink);
+}
+
+/* Runs list */
+.runs td a {
+  text-decoration: none;
+}
+
+.runs td a:hover {
+  text-decoration: underline;
+}
+
+.runsName {
+  color: var(--ink);
+}
+
+.muted {
+  color: var(--ink-3);
+}

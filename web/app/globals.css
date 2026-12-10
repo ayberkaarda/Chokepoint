@@ -1,78 +1,148 @@
+/* Chokepoint dashboard: "Switchyard" layout, "Console" colours, dark only.
+   Tokens follow the design spec; status colours are used only for status. */
+
 :root {
   color-scheme: dark;
-  --bg: #0c0e12;
-  --surface: #14171d;
-  --border: #232831;
-  --text: #e6e9ef;
-  --muted: #8b93a1;
-  --accent: #5b9dff;
+  --bg: #0e0e0f;
+  --panel: #161618;
+  --raised: #1d1d20;
+  --line: #2c2c30;
+  --line-2: #3a3a3f;
+  --ink: #e6e3da;
+  --ink-2: #b3afa5;
+  --ink-3: #8e8a81;
+  --band: #77736a;
+  --accent: #ff7ac6;
+  --ok: #7bd88f;
+  --waiting: #f2c14e;
+  --failed: #ff6b6b;
+  --running: #78c6ff;
+
+  --accent-row: rgba(255, 122, 198, 0.1);
+  --ok-row: rgba(123, 216, 143, 0.1);
+  --failed-row: rgba(255, 107, 107, 0.1);
+  --failed-region: rgba(255, 107, 107, 0.08);
+
+  --font-body: var(--font-barlow), system-ui, sans-serif;
+  --font-cond: var(--font-barlow-sc), var(--font-barlow), system-ui, sans-serif;
+  --font-code: var(--font-dm-mono), ui-monospace, monospace;
 }
 
 * {
   box-sizing: border-box;
 }
 
+html,
 body {
   margin: 0;
   background: var(--bg);
-  color: var(--text);
-  font-family:
-    system-ui,
-    -apple-system,
-    "Segoe UI",
-    sans-serif;
+  color: var(--ink);
+}
+
+body {
+  font-family: var(--font-body);
   font-size: 14px;
-  line-height: 1.5;
+  line-height: 20px;
+  min-width: 1024px;
+  -webkit-font-smoothing: antialiased;
 }
 
-.header {
-  display: flex;
-  align-items: center;
-  gap: 32px;
-  padding: 0 24px;
-  height: 52px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
+a {
+  color: inherit;
 }
 
-.brand {
-  font-weight: 600;
-  letter-spacing: 0.02em;
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
 }
 
-nav ul {
-  display: flex;
-  gap: 20px;
-  margin: 0;
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+svg :focus-visible {
+  outline: none;
+}
+
+::selection {
+  background: rgba(255, 122, 198, 0.3);
+}
+
+.mono {
+  font-family: var(--font-code);
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+.cond {
+  font-family: var(--font-cond);
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
   padding: 0;
-  list-style: none;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
-nav a {
-  color: var(--muted);
-  text-decoration: none;
+.skip-link {
+  position: absolute;
+  left: 12px;
+  top: -40px;
+  z-index: 10;
+  padding: 6px 12px;
+  background: var(--accent);
+  color: var(--bg);
+  border-radius: 6px;
+  font-weight: 600;
 }
 
-nav a[aria-current="page"],
-nav a:hover {
+.skip-link:focus {
+  top: 12px;
+}
+
+/* Status colours, for text and icons. */
+.c-ok {
+  color: var(--ok);
+}
+.c-waiting {
+  color: var(--waiting);
+}
+.c-failed {
+  color: var(--failed);
+}
+.c-running {
+  color: var(--running);
+}
+.c-accent {
   color: var(--accent);
 }
-
-.disabled {
-  color: var(--muted);
-  opacity: 0.4;
-  cursor: not-allowed;
+.c-ink {
+  color: var(--ink);
+}
+.c-ink2 {
+  color: var(--ink-2);
+}
+.c-ink3 {
+  color: var(--ink-3);
 }
 
-main {
-  padding: 24px;
-}
-
-h1 {
-  margin: 0 0 8px;
-  font-size: 20px;
-}
-
-.muted {
-  color: var(--muted);
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
 }
