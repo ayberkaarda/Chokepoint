@@ -1105,3 +1105,51 @@ func TestCutByMalformedUploadIsLocal(t *testing.T) {
 		t.Errorf("stats recorded %v, want one 400", got)
 	}
 }
+
+func TestUpstreamErrorDoesNotSmuggleTheUpload(t *testing.T) {
+	// The upstream reads the request headers and hangs up: the proxy answers
+	// 502 while most of the upload is still unread on the client connection.
+	// The rest must never be read as the next request.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var smuggled atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if req, err := http.ReadRequest(bufio.NewReader(c)); err == nil && req.URL.Path == "/smuggled" {
+				smuggled.Add(1)
+			}
+			_ = c.Close()
+		}
+	}()
+	defer wg.Wait()
+	defer func() { _ = ln.Close() }()
+	p := routeProxy(t, "http://"+ln.Addr().String(), config.Route{}, Options{})
+	front := httptest.NewServer(p.Handler())
+	defer front.Close()
+
+	inner := "GET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n"
+	b := strings.Repeat(inner, (260<<10)/len(inner))
+	req := "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: " + strconv.Itoa(len(b)) + "\r\n\r\n" + b +
+		"GET /second HTTP/1.1\r\nHost: x\r\n\r\n"
+	for i := 0; i < 10; i++ {
+		status, second := pipelined(t, front.Listener.Addr().String(), req)
+		if status != http.StatusBadGateway {
+			t.Fatalf("run %d: first answer %d, want 502", i, status)
+		}
+		if second != "" && !strings.HasPrefix(second, "502 ") {
+			t.Fatalf("run %d: second answer %q, want the connection closed or GET /second", i, second)
+		}
+	}
+	if n := smuggled.Load(); n != 0 {
+		t.Errorf("%d smuggled requests reached the upstream", n)
+	}
+}
