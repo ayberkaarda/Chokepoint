@@ -21,6 +21,11 @@ import (
 // to its end. ReqHeaderTruncated means the path, the query or a request
 // header was cut by the header budget; RespHeaderTruncated the same for the
 // response headers.
+//
+// Attempts is the number of upstream attempts sent for the exchange on a
+// route with retry or hedge rules (retries and hedged copies included); 0
+// on other routes, where there is always one. The entry records the response
+// the client got, not the discarded attempts.
 type Entry struct {
 	ID       string
 	Time     time.Time
@@ -49,6 +54,7 @@ type Entry struct {
 	Duration time.Duration
 	ReplayOf string
 	Error    string
+	Attempts int
 }
 
 // Summary is an Entry without headers and bodies, as List returns it.
@@ -128,6 +134,7 @@ type entryJSON struct {
 	DurationMS       float64     `json:"duration_ms"`
 	ReplayOf         string      `json:"replay_of,omitempty"`
 	Error            string      `json:"error,omitempty"`
+	Attempts         int         `json:"attempts,omitempty"`
 }
 
 type summaryJSON struct {
@@ -191,7 +198,7 @@ func (e Entry) MarshalJSON() ([]byte, error) {
 		ReqHeader: e.ReqHeader, ReqTruncated: e.ReqTruncated, ReqSize: e.ReqSize,
 		Status: e.Status, RespHeader: e.RespHeader, RespTruncated: e.RespTruncated,
 		RespSize: e.RespSize, DurationMS: durationMS(e.Duration),
-		ReplayOf: e.ReplayOf, Error: e.Error,
+		ReplayOf: e.ReplayOf, Error: e.Error, Attempts: e.Attempts,
 		ReqHeaderCut: e.ReqHeaderTruncated, RespHeaderCut: e.RespHeaderTruncated,
 	}
 	if j.ReqHeader == nil {
@@ -226,7 +233,7 @@ func (e *Entry) UnmarshalJSON(data []byte) error {
 		ReqHeader: j.ReqHeader, ReqBody: reqBody, ReqTruncated: j.ReqTruncated, ReqSize: j.ReqSize,
 		Status: j.Status, RespHeader: j.RespHeader, RespBody: respBody,
 		RespTruncated: j.RespTruncated, RespSize: j.RespSize,
-		Duration: fromMS(j.DurationMS), ReplayOf: j.ReplayOf, Error: j.Error,
+		Duration: fromMS(j.DurationMS), ReplayOf: j.ReplayOf, Error: j.Error, Attempts: j.Attempts,
 		ReqHeaderTruncated: j.ReqHeaderCut, RespHeaderTruncated: j.RespHeaderCut,
 	}
 	return nil

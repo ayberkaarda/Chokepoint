@@ -1,5 +1,5 @@
 // Package upstream implements the demo services the proxy is exercised
-// against: healthy, slow, flaky and degrading.
+// against: healthy, slow, flaky, degrading and tail.
 package upstream
 
 import (
@@ -21,6 +21,9 @@ const (
 	ModeSlow      = "slow"
 	ModeFlaky     = "flaky"
 	ModeDegrading = "degrading"
+	// ModeTail answers in Latency, except a TailRate fraction of requests
+	// that take TailLatency: a heavy tail for hedging experiments.
+	ModeTail = "tail"
 )
 
 // Options tune the behaviour of each mode.
@@ -31,10 +34,16 @@ type Options struct {
 	SlowSigma  float64
 	// MaxLatency caps any sampled latency.
 	MaxLatency time.Duration
-	// Healthy: optional fixed service time added to every answer (default 0).
+	// Healthy and tail: fixed service time added to every answer (default 0).
 	Latency time.Duration
-	// Flaky: fraction of requests answered with 500, in [0, 1].
+	// Flaky: fraction of requests answered with ErrorCode, in [0, 1].
 	ErrorRate float64
+	// ErrorCode is the status of a flaky failure (default 500).
+	ErrorCode int
+	// Tail: fraction of requests, in [0, 1], that take TailLatency instead
+	// of Latency.
+	TailRate    float64
+	TailLatency time.Duration
 	// Degrading: latency = BaseLatency * (1 + (inflight/Knee)^2).
 	BaseLatency time.Duration
 	Knee        float64
@@ -48,6 +57,9 @@ func DefaultOptions(mode string) Options {
 		SlowSigma:   0.6,
 		MaxLatency:  10 * time.Second,
 		ErrorRate:   0.2,
+		ErrorCode:   http.StatusInternalServerError,
+		TailRate:    0.05,
+		TailLatency: 300 * time.Millisecond,
 		BaseLatency: 10 * time.Millisecond,
 		Knee:        32,
 	}
@@ -56,14 +68,20 @@ func DefaultOptions(mode string) Options {
 // Validate checks the options.
 func (o Options) Validate() error {
 	switch o.Mode {
-	case ModeHealthy, ModeSlow, ModeFlaky, ModeDegrading:
+	case ModeHealthy, ModeSlow, ModeFlaky, ModeDegrading, ModeTail:
 	default:
-		return fmt.Errorf("unknown mode %q (want healthy, slow, flaky or degrading)", o.Mode)
+		return fmt.Errorf("unknown mode %q (want healthy, slow, flaky, degrading or tail)", o.Mode)
 	}
-	if o.ErrorRate < 0 || o.ErrorRate > 1 {
+	if !(o.ErrorRate >= 0 && o.ErrorRate <= 1) {
 		return fmt.Errorf("error rate %v outside [0, 1]", o.ErrorRate)
 	}
-	if o.SlowSigma < 0 || o.SlowMedian < 0 || o.BaseLatency < 0 || o.Latency < 0 || o.MaxLatency <= 0 {
+	if !(o.TailRate >= 0 && o.TailRate <= 1) {
+		return fmt.Errorf("tail rate %v outside [0, 1]", o.TailRate)
+	}
+	if o.ErrorCode != 0 && (o.ErrorCode < 400 || o.ErrorCode > 599) {
+		return fmt.Errorf("error code %d outside [400, 599]", o.ErrorCode)
+	}
+	if o.SlowSigma < 0 || o.SlowMedian < 0 || o.BaseLatency < 0 || o.Latency < 0 || o.TailLatency < 0 || o.MaxLatency <= 0 {
 		return fmt.Errorf("latency settings must not be negative")
 	}
 	if o.Knee <= 0 {
@@ -76,6 +94,7 @@ func (o Options) Validate() error {
 type Service struct {
 	opts     Options
 	inflight atomic.Int64
+	served   atomic.Int64 // requests answered outside /healthz
 	// Random sources and sleep are swappable in tests.
 	uniform func() float64
 	normal  func() float64
@@ -94,7 +113,7 @@ func New(opts Options) (*Service, error) {
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "mode": s.opts.Mode})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "mode": s.opts.Mode, "served": s.served.Load()})
 	})
 	mux.HandleFunc("/", s.serve)
 	return mux
@@ -133,6 +152,7 @@ func echo(r *http.Request) json.RawMessage {
 func (s *Service) serve(w http.ResponseWriter, r *http.Request) {
 	n := s.inflight.Add(1)
 	defer s.inflight.Add(-1)
+	s.served.Add(1)
 
 	rep := reply{Mode: s.opts.Mode, Method: r.Method, Path: r.URL.Path, Echo: echo(r)}
 	delay := s.latency(n)
@@ -147,7 +167,10 @@ func (s *Service) serve(w http.ResponseWriter, r *http.Request) {
 	switch s.opts.Mode {
 	case ModeFlaky:
 		if s.uniform() < s.opts.ErrorRate {
-			code = http.StatusInternalServerError
+			code = s.opts.ErrorCode
+			if code == 0 {
+				code = http.StatusInternalServerError
+			}
 			rep.Error = "injected failure"
 		}
 	case ModeDegrading:
@@ -162,6 +185,11 @@ func (s *Service) latency(inflight int64) time.Duration {
 	switch s.opts.Mode {
 	case ModeHealthy:
 		d = float64(s.opts.Latency)
+	case ModeTail:
+		d = float64(s.opts.Latency)
+		if s.uniform() < s.opts.TailRate {
+			d = float64(s.opts.TailLatency)
+		}
 	case ModeSlow:
 		d = float64(s.opts.SlowMedian) * math.Exp(s.opts.SlowSigma*s.normal())
 	case ModeDegrading:

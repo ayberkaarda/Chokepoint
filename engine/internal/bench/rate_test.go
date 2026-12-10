@@ -87,3 +87,21 @@ func TestRunRatePoissonArrivals(t *testing.T) {
 		t.Errorf("seed = %d", r.Seed)
 	}
 }
+
+func TestRunRateLatencyPercentiles(t *testing.T) {
+	var n atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		if n.Add(1)%10 == 0 {
+			time.Sleep(60 * time.Millisecond) // a 10% tail
+		}
+	}))
+	defer srv.Close()
+	client := &http.Client{Transport: &http.Transport{}, Timeout: 5 * time.Second}
+	defer client.CloseIdleConnections()
+	r := RunRate(context.Background(), client, RateSpec{
+		Targets: []string{srv.URL}, Rate: 200, Duration: 1200 * time.Millisecond, Warmup: 200 * time.Millisecond, MaxInFlight: 64,
+	})
+	if !(r.P50Ms > 0 && r.P50Ms < 30) || r.P95Ms < 55 || r.P99Ms < r.P95Ms || r.P999Ms < r.P99Ms || r.MaxMs < r.P999Ms {
+		t.Errorf("percentiles p50 %.2f p95 %.2f p99 %.2f p99.9 %.2f max %.2f", r.P50Ms, r.P95Ms, r.P99Ms, r.P999Ms, r.MaxMs)
+	}
+}

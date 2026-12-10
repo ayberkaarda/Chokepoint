@@ -321,6 +321,10 @@ func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Durati
 	if err != nil {
 		return fmt.Errorf("metrics: %w", err)
 	}
+	resMetrics, err := telemetry.NewResilienceMetrics(nil)
+	if err != nil {
+		return fmt.Errorf("metrics: %w", err)
+	}
 	popts := policy.Options{Metrics: policyMetrics, Log: log, RedisTimeout: rc.timeout}
 	if rc.addr != "" {
 		rdb := newRedis(rc)
@@ -341,6 +345,7 @@ func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Durati
 		opts.Stages.Capture = proxy.Capture(captures, cc.bodyLimit)
 	}
 	opts.Fallback, opts.Metrics, opts.Log, opts.Tracing, opts.Stats = fallbackURL, metrics, log, enabled, st
+	opts.Resilience = resMetrics
 	p := proxy.New(nil, opts)
 	defer p.CloseIdleConnections()
 
@@ -358,6 +363,7 @@ func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Durati
 			}
 			metrics.Prune(keep)
 			policyMetrics.Prune(keep)
+			resMetrics.Prune(keep)
 		},
 	})
 	if err != nil {

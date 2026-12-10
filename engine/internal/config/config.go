@@ -84,6 +84,12 @@ type Route struct {
 	RateLimit *RateLimit `yaml:"rate_limit,omitempty" json:"rate_limit,omitempty"`
 	Breaker   *Breaker   `yaml:"breaker,omitempty" json:"breaker,omitempty"`
 	Faults    []Fault    `yaml:"faults,omitempty" json:"faults,omitempty"`
+	// Retry re-sends a failed request to the upstream within a budget; see
+	// Retry. Nil disables retries.
+	Retry *Retry `yaml:"retry,omitempty" json:"retry,omitempty"`
+	// Hedge sends an extra copy of a slow request; see Hedge. Nil disables
+	// hedging.
+	Hedge *Hedge `yaml:"hedge,omitempty" json:"hedge,omitempty"`
 	// Timeout bounds upstream inactivity before the response headers: it runs
 	// while the request body is being sent (restarted by each body read) and
 	// then bounds the wait for the headers once the body is done. Zero uses the
@@ -287,6 +293,12 @@ func (r *Route) validate(upstreams map[string]Upstream) []error {
 	}
 	for j, f := range r.Faults {
 		errs = append(errs, f.validate(j)...)
+	}
+	if r.Retry != nil {
+		errs = append(errs, r.Retry.validate()...)
+	}
+	if r.Hedge != nil {
+		errs = append(errs, r.Hedge.validate()...)
 	}
 	return errs
 }

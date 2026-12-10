@@ -58,6 +58,7 @@ func (p *Proxy) tunnel(w http.ResponseWriter, r *http.Request, resp *http.Respon
 	_ = conn.SetDeadline(time.Time{})
 
 	removeHopHeaders(resp.Header)
+	stripProxyMarkers(resp.Header)
 	resp.Header.Set("Connection", "Upgrade")
 	resp.Header.Set("Upgrade", respType)
 

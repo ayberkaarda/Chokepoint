@@ -88,10 +88,12 @@
 //	  "resp_size": 3,
 //	  "duration_ms": 12.5,
 //	  "replay_of": "18a2b3c4d5e6f700",
-//	  "error": "upstream timeout"
+//	  "error": "upstream timeout",
+//	  "attempts": 2
 //	}
 //
-// query, upstream, the encodings, replay_of and error are optional. A Summary
+// query, upstream, the encodings, replay_of, error and attempts are
+// optional; attempts appears on routes with retry or hedge rules. A Summary
 // leaves out headers and bodies:
 //
 //	{"id": "18a2b3c4d5e6f708", "time": "2026-01-02T15:04:05.123456789Z", "route": "/orders",

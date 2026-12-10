@@ -584,3 +584,23 @@ func TestReaderDiscardsSlotRecycledDuringCopy(t *testing.T) {
 		t.Fatalf("torn copy accepted: count %d", a.count)
 	}
 }
+
+func TestQuantileMatchesSnapshot(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(1_700_000_200, 0)}
+	e := New(WithClock(clk.Now))
+	if d, n := e.Quantile("none", 10*time.Second, 0.95); d != 0 || n != 0 {
+		t.Errorf("unknown route: %v, %d", d, n)
+	}
+	for i := range 2000 {
+		e.Record("r", 200, time.Duration(1+i%100)*time.Millisecond)
+		clk.Advance(time.Millisecond)
+	}
+	clk.Advance(time.Second)
+	s := e.Snapshot("r", 10*time.Second)
+	for q, want := range map[float64]time.Duration{0.5: s.P50, 0.95: s.P95, 0.99: s.P99} {
+		got, n := e.Quantile("r", 10*time.Second, q)
+		if got != want || n != s.Count {
+			t.Errorf("Quantile(%v) = %v over %d, Snapshot says %v over %d", q, got, n, want, s.Count)
+		}
+	}
+}

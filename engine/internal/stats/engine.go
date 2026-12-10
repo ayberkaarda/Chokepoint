@@ -325,6 +325,24 @@ func (e *Engine) Snapshot(name string, window time.Duration) Snapshot {
 	return snap
 }
 
+// Quantile returns the latency quantile q (in [0, 1]) of a route over the
+// trailing window, made of complete seconds like Snapshot's, and the number
+// of samples it is based on. It skips the display histogram and the status
+// counts, so it is cheaper than Snapshot; unknown routes yield 0, 0.
+func (e *Engine) Quantile(name string, window time.Duration, q float64) (time.Duration, int64) {
+	r := e.get(name)
+	if r == nil {
+		return 0, 0
+	}
+	secs := e.windowSeconds(window)
+	cur := floorSec(e.clock().UnixNano())
+	a, tmp := new(agg), new(agg)
+	for sec := cur - secs; sec < cur; sec++ {
+		r.add(a, sec, e.ringLen, tmp)
+	}
+	return a.quantile(q), a.count
+}
+
 // Series returns one point per second for the trailing seconds (capped at the
 // configured history), oldest first and ending with the last complete second
 // (the one before the current, still running second).

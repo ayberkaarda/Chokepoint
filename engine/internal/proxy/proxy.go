@@ -20,6 +20,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/ayberkaarda/chokepoint/engine/internal/config"
+	"github.com/ayberkaarda/chokepoint/engine/internal/stats"
 	"github.com/ayberkaarda/chokepoint/engine/internal/telemetry"
 )
 
@@ -39,6 +40,11 @@ const StatusDropped = 444
 // from upstream responses, so only the proxy can set it.
 const FaultHeader = "X-Chokepoint-Fault"
 
+// AttemptsHeader is set on responses of routes with retry or hedge rules
+// when more than one upstream attempt was sent for the request: its value is
+// the number of attempts. Forwarding removes it from upstream responses.
+const AttemptsHeader = "X-Chokepoint-Attempts"
+
 // Default timeouts applied when neither the route nor Options set one.
 const (
 	DefaultUpstreamTimeout = 30 * time.Second
@@ -56,10 +62,19 @@ type Proxy struct {
 	idle      interface{ CloseIdleConnections() }
 	metrics   *telemetry.RequestMetrics
 	stats     Recorder
-	log       *slog.Logger
-	tracing   bool
-	chain     http.Handler
-	tunnels   tunnels
+	// upstreamLatency holds, per hedged route ID, the time to response
+	// headers of upstream attempts: the source of percentile hedge delays.
+	upstreamLatency *stats.Engine
+	resMet          *telemetry.ResilienceMetrics
+	log             *slog.Logger
+	tracing         bool
+	chain           http.Handler
+	tunnels         tunnels
+	// latencyMu orders hedge latency samples against the forgetting of
+	// removed routes on reload (see recordLatency).
+	latencyMu sync.RWMutex
+	// replayBytes counts request bytes buffered for retries right now.
+	replayBytes atomic.Int64
 }
 
 // Options configure a Proxy.
@@ -73,7 +88,9 @@ type Options struct {
 	// connections, whose lifetime is not a latency) under the same route
 	// label as Metrics.
 	Stats Recorder
-	Log   *slog.Logger
+	// Resilience records retries, hedges and budget refusals.
+	Resilience *telemetry.ResilienceMetrics
+	Log        *slog.Logger
 	// UpstreamTimeout (upstream inactivity before response headers) and
 	// BodyTimeout (idle gap while reading the request body) are the route
 	// defaults; zero picks DefaultUpstreamTimeout and DefaultBodyTimeout,
@@ -97,6 +114,13 @@ type Recorder interface {
 	Record(route string, status int, d time.Duration)
 }
 
+// LatencySource reports a latency quantile of a route over a trailing
+// window and the number of samples it is based on; stats.Engine implements
+// it.
+type LatencySource interface {
+	Quantile(route string, window time.Duration, q float64) (time.Duration, int64)
+}
+
 // New builds a proxy serving cfg.
 func New(cfg *config.Config, opts Options) *Proxy {
 	if opts.Transport == nil {
@@ -111,12 +135,14 @@ func New(cfg *config.Config, opts Options) *Proxy {
 			Timeout:     timeoutOrDefault(opts.UpstreamTimeout, DefaultUpstreamTimeout),
 			BodyTimeout: timeoutOrDefault(opts.BodyTimeout, DefaultBodyTimeout),
 		},
-		transport: opts.Transport,
-		metrics:   opts.Metrics,
-		stats:     opts.Stats,
-		log:       opts.Log,
-		tracing:   opts.Tracing,
-		policies:  opts.Policies,
+		transport:       opts.Transport,
+		metrics:         opts.Metrics,
+		stats:           opts.Stats,
+		upstreamLatency: stats.New(stats.WithHistory(hedgeWindow)),
+		resMet:          opts.Resilience,
+		log:             opts.Log,
+		tracing:         opts.Tracing,
+		policies:        opts.Policies,
 	}
 	if c, ok := opts.Transport.(interface{ CloseIdleConnections() }); ok {
 		p.idle = c
@@ -158,7 +184,21 @@ func (p *Proxy) Table() *Table { return p.table.Load() }
 func (p *Proxy) SetConfig(cfg *config.Config) {
 	p.reload.Lock()
 	defer p.reload.Unlock()
-	p.table.Store(compile(cfg, p.fallback, p.defaults, p.policies, p.table.Load()))
+	prev := p.table.Load()
+	next := compile(cfg, p.fallback, p.defaults, p.policies, prev)
+	p.table.Store(next)
+	p.latencyMu.Lock()
+	defer p.latencyMu.Unlock()
+	// Forget the hedge latency of routes that are gone.
+	live := make(map[string]bool, len(next.routes))
+	for _, rt := range next.routes {
+		live[rt.ID()] = true
+	}
+	for _, rt := range prev.routes {
+		if !live[rt.ID()] {
+			p.upstreamLatency.Forget(rt.ID())
+		}
+	}
 }
 
 // Handler returns the data-plane handler, traced when Options.Tracing is set.

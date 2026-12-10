@@ -89,7 +89,7 @@ Answers the version in force with `ETag: "<n>"`; `If-None-Match: "<n>"` with the
 
 ### `PUT /rules`
 
-The body is a complete rule set in YAML or JSON (the [rule model](ARCHITECTURE.md#rule-model)), at most 256 KiB (`413` beyond). Decoding is strict: unknown fields (a typo such as `rate_limt`), YAML anchors and aliases, more than one YAML document, and any list or mapping longer than 2000 entries are refused with `400` before the rules are built; a rule set may have at most 1000 routes, 1000 upstreams, 64 endpoints per upstream, 16 methods and 16 faults per route (`422` beyond). A `422` lists at most 50 problems and then one entry `…and N more problems`. The same strict decoding applies to the rules file at start-up and on `SIGHUP`. An optional `X-Chokepoint-Note` header (up to 200 bytes) is stored with the version.
+The body is a complete rule set in YAML or JSON (the [rule model](ARCHITECTURE.md#rule-model)), at most 256 KiB (`413` beyond). Decoding is strict: unknown fields (a typo such as `rate_limt`), YAML anchors and aliases, more than one YAML document, and any list or mapping longer than 2000 entries are refused with `400` before the rules are built; a rule set may have at most 1000 routes, 1000 upstreams, 64 endpoints per upstream, 16 methods and 16 faults per route (`422` beyond); `retry` and `hedge` rules are validated against the limits in [Retries and hedging](#retries-and-hedging). A `422` lists at most 50 problems and then one entry `…and N more problems`. The same strict decoding applies to the rules file at start-up and on `SIGHUP`. An optional `X-Chokepoint-Note` header (up to 200 bytes) is stored with the version.
 
 ```
 curl -X PUT localhost:8081/rules \
@@ -224,6 +224,8 @@ One exchange. IDs are 16 hex digits that sort in capture order. A body is a stri
 }
 ```
 
+On a route with `retry` or `hedge` rules the entry also has `attempts`, the number of upstream attempts sent; it records the response the client got, not the discarded attempts.
+
 ### `DELETE /captures`
 
 Removes every stored exchange (also from the SQLite file) and answers `{"cleared": 214}`. A state-changing endpoint: foreign browser origins get `403`.
@@ -303,6 +305,35 @@ faults:
 - The first `status` or `drop` that fires ends the evaluation; later faults are not drawn.
 - **Order in the chain:** route match → rate limit → circuit breaker → capture → faults → forward. Faults run after the breaker, so to the breaker they look like the upstream's own behaviour: injected `5xx` and drops count as failures (an injected `503` on enough requests opens it), injected `2xx`/`4xx` as successes, delays as neither. While a breaker is open, faults do not run. Requests refused by the limiter or breaker are never faulted. Captures include injected answers, delay time and drops.
 - Metric: `chokepoint_faults_injected_total{route, type}` with `type` = `delay`, `status` or `drop`.
+
+## Retries and hedging
+
+Like faults, `retry` and `hedge` are part of a route's rules (`PUT /rules`) and take effect on the next request. Both are optional; a route without them forwards exactly as before.
+
+```yaml
+retry:
+  attempts: 3               # attempts in all, the first included: 2..5
+  budget_ratio: 0.1         # retries <= 10% of successful requests over a rolling 10 s window: (0, 1]
+  min_per_second: 5         # plus this many retries per second of the window: 0..1000 (default 0)
+  on: [connect_error, 502, 503, 504]   # default; connect_error or 5xx codes
+  backoff: 25ms             # base of the exponential back-off: 0..5s (default 25ms)
+hedge:
+  after: p95                # a percentile p50..p99.9 of the route's upstream time to headers, or a duration (0, 60s]
+  max_extra: 1              # extra copies per request: 1..2 (default 1)
+  budget_ratio: 0.05        # hedges <= 5% of requests over a rolling 10 s window: (0, 1] (default 0.05)
+  min_delay: 5ms            # clamp of a percentile delay (defaults 5ms and 1s, at most 60s);
+  max_delay: 1s             # max_delay is also used while the route has fewer than 50 samples
+```
+
+- **What is retried.** An attempt is retryable when it failed to connect (`connect_error`) or its status is listed in `on`; a failed exchange counts as the status the proxy would answer with (`502`, or `504` when the route `timeout` expired, which applies per attempt). Requests with an idempotent method (GET, HEAD, OPTIONS, TRACE, PUT, DELETE) or an `Idempotency-Key` / `X-Idempotency-Key` header are retried on every listed condition; other requests only after `connect_error`. Request bodies of known length up to 64 KiB are read in full before the first attempt and resent; larger or chunked bodies, bodies sent with `Expect: 100-continue` (the upstream must still be able to refuse them before the upload), bodies that do not fit in the proxy-wide 32 MiB replay buffer budget, and upgrade requests are forwarded once, never retried or hedged. A retry is never sent after response bytes reached the client. Retries go to another endpoint of the upstream when there is one.
+- **Budget.** Every request that ends with a non-5xx answer deposits `budget_ratio` of a token; each retry takes one. A retry the budget refuses is not sent and the client gets the failed answer. When an upstream fails completely only the `min_per_second` reserve is left, so it is not flooded with retries. Guarantee: at every granted retry, the retries of the trailing 10 s are at most `budget_ratio` × the successful requests of those 10 s + `min_per_second` × 10 (any 10 s window: the successful requests of the 19 s ending with it).
+- **What is hedged.** Safe requests (GET, HEAD, OPTIONS) without a body, in the first attempt round only (a retry is never hedged, so a request costs at most `attempts` + `max_extra` upstream requests). DELETE and PUT are not hedged: the first answer wins, and a hedged DELETE could return the second copy's `404` after the first copy deleted. If no response headers arrived after the delay and the hedge budget (fed by every hedgeable request) allows it, a copy goes to another endpoint. The first response headers that are not retryable win; the other attempts are cancelled. A retryable answer waits for the copies still in flight. A percentile delay follows the route's upstream answers only (time to response headers), not requests answered by the limiter, the breaker or a fault.
+- **One request to the rest of the chain.** Rate limits, the breaker, faults, captures and statistics see the client's request once and the answer it got: the breaker counts the final outcome, latencies are what the client waited, and a capture entry records `attempts`.
+- **Headers.** A response after more than one attempt carries `X-Chokepoint-Attempts: <n>`; the header is removed from every upstream response (`101` included).
+- **Reload.** A route that keeps its path prefix, methods and identical `retry`/`hedge` rules keeps its budgets.
+- **Metrics:** `chokepoint_retries_total{route, reason}` (`connect_error` or a status code), `chokepoint_hedges_total{route, outcome}` (`won`, `lost`, `cancelled`) and `chokepoint_retry_budget_exhausted_total{route, kind}` (`retry` or `hedge`).
+
+Design: [ADR-0008](adr/0008-retry-budgets-and-hedging.md); results: [m7-hedging.md](benchmarks/m7-hedging.md).
 
 ## Load runs
 

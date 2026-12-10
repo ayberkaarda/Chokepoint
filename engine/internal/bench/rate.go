@@ -5,6 +5,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -37,6 +38,14 @@ type RateResult struct {
 	AdmittedPerTarget []int64 `json:"admitted_per_target"`
 	// AdmittedPerSecond is the admitted count in each measured second.
 	AdmittedPerSecond []int64 `json:"admitted_per_second"`
+	// Latency percentiles of every counted response (any status), measured
+	// from the request's scheduled send time to the end of its body, so a
+	// stalled generator cannot hide queueing (coordinated omission).
+	P50Ms  float64 `json:"p50_ms"`
+	P95Ms  float64 `json:"p95_ms"`
+	P99Ms  float64 `json:"p99_ms"`
+	P999Ms float64 `json:"p999_ms"`
+	MaxMs  float64 `json:"max_ms"`
 }
 
 // RateSpec describes an open-loop run.
@@ -75,6 +84,8 @@ func RunRate(parent context.Context, client *http.Client, spec RateSpec) RateRes
 	perTarget := make([]atomic.Int64, len(targets))
 	var admitted, limited, other, errs, sent, skipped atomic.Int64
 	var codes [600]atomic.Int64
+	var latMu sync.Mutex
+	lats := make([]time.Duration, 0, int(rate*measured.Seconds())+16)
 
 	ctx, cancel := context.WithTimeout(parent, dur+5*time.Second)
 	defer cancel()
@@ -131,6 +142,10 @@ func RunRate(parent context.Context, client *http.Client, spec RateSpec) RateRes
 			if !count {
 				return
 			}
+			lat := time.Since(start.Add(at))
+			latMu.Lock()
+			lats = append(lats, lat)
+			latMu.Unlock()
 			if resp.StatusCode >= 100 && resp.StatusCode < len(codes) {
 				codes[resp.StatusCode].Add(1)
 			} else {
@@ -170,6 +185,13 @@ func RunRate(parent context.Context, client *http.Client, spec RateSpec) RateRes
 	res.AdmittedPerSecond = make([]int64, seconds)
 	for i := range perSecond {
 		res.AdmittedPerSecond[i] = perSecond[i].Load()
+	}
+	slices.Sort(lats)
+	ms := func(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
+	res.P50Ms, res.P95Ms = ms(Percentile(lats, 50)), ms(Percentile(lats, 95))
+	res.P99Ms, res.P999Ms = ms(Percentile(lats, 99)), ms(Percentile(lats, 99.9))
+	if len(lats) > 0 {
+		res.MaxMs = ms(lats[len(lats)-1])
 	}
 	return res
 }

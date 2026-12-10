@@ -85,6 +85,27 @@ services:
       timeout: 3s
       retries: 10
 
+  upstream-tail:
+    <<: *upstream
+    command: ["/usr/local/bin/upstream", "-mode", "tail"]
+    environment:
+      UPSTREAM_LISTEN: ":9005"
+      UPSTREAM_MODE: tail
+      # 10 ms per answer, except 2% that take 300 ms: the heavy tail the
+      # /catalog route hedges away.
+      UPSTREAM_LATENCY: 10ms
+      UPSTREAM_TAIL_RATE: "0.02"
+      UPSTREAM_TAIL_LATENCY: 300ms
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_SERVICE_NAME: chokepoint-upstream-tail
+    ports:
+      - "127.0.0.1:9005:9005"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9005/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   otel-collector:
     # Contrib image is minimal (no shell); wrap it on alpine so wget exists for the healthcheck.
     build:
@@ -213,6 +234,8 @@ services:
       upstream-flaky:
         condition: service_healthy
       upstream-degrading:
+        condition: service_healthy
+      upstream-tail:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
