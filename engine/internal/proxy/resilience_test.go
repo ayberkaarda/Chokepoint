@@ -630,3 +630,43 @@ func TestBackoffBounds(t *testing.T) {
 		}
 	}
 }
+
+// TestBufferedBodyTimeouts: a retryable body is read before the first
+// attempt under the body idle timeout (a stalled body is 408), and once read
+// it leaves no deadline behind to cut a slow streaming answer.
+func TestBufferedBodyTimeouts(t *testing.T) {
+	up := countedUpstream(t, func(_ int64, w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+		for range 3 {
+			w.(http.Flusher).Flush()
+			time.Sleep(100 * time.Millisecond) // longer gaps than the body timeout
+			_, _ = io.WriteString(w, "x")
+		}
+	})
+	rule := config.Route{BodyTimeout: 60 * time.Millisecond, Retry: retry503}
+	p, _ := resProxy(t, []string{up.URL}, rule, Options{})
+	front := httptest.NewServer(p.Handler())
+	defer front.Close()
+
+	req, _ := http.NewRequest(http.MethodPut, front.URL+"/", strings.NewReader("payload"))
+	if resp, body := do(t, front.Client(), req); resp.StatusCode != http.StatusOK || body != "xxx" {
+		t.Errorf("slow answer after a buffered body: %d %q", resp.StatusCode, body)
+	}
+
+	conn, err := net.Dial("tcp", front.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_, _ = io.WriteString(conn, "PUT / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc")
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 64)
+	n, _ := conn.Read(buf)
+	if !strings.HasPrefix(string(buf[:n]), "HTTP/1.1 408") {
+		t.Errorf("stalled body: got %q, want 408", buf[:n])
+	}
+	if up.hits.Load() != 1 {
+		t.Errorf("upstream saw %d requests; the stalled one must not be forwarded", up.hits.Load())
+	}
+}
