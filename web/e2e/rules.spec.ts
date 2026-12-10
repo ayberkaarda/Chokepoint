@@ -36,6 +36,8 @@ test("a rule edit is validated, diffed, applied with If-Match and rolled back", 
   await expect(page.getByLabel(`Unified diff against live v${live}`)).toContainText("delay");
   await expect(title).toHaveText(`v${live} → v${live + 1}`);
 
+  // A note in Turkish: sent as an RFC 8187 value, never a raw non-Latin-1 header.
+  await page.getByLabel("Note stored with the version (optional)").fill("kuralı güncelle");
   await page.getByRole("button", { name: `Apply v${live + 1}` }).click();
   await expect(page.getByRole("status").filter({ hasText: `v${live + 1} is live` })).toBeVisible();
   const applied = await page.request.get("/api/admin/rules");
@@ -44,6 +46,7 @@ test("a rule edit is validated, diffed, applied with If-Match and rolled back", 
     rules: { routes: { match: { path_prefix: string }; faults?: unknown[] }[] };
   };
   expect(doc.version).toBe(live + 1);
+  expect((doc as unknown as { note?: string }).note).toBe("UTF-8''kural%C4%B1%20g%C3%BCncelle");
   expect(doc.rules.routes.find((r) => r.match.path_prefix === "/orders")?.faults).toHaveLength(1);
 
   // Roll back to the version before the edit.
