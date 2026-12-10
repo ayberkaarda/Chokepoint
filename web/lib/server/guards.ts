@@ -204,6 +204,34 @@ export function checkSameOrigin(
   return { ok: false, status: 403, error: "Origin or Sec-Fetch-Site required" };
 }
 
+/** Loopback host names: localhost, 127.0.0.0/8 and ::1 (with or without brackets). */
+export function isLoopback(name: string): boolean {
+  const n = name.trim().toLowerCase();
+  return (
+    n === "localhost" || n === "::1" || n === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(n)
+  );
+}
+
+/**
+ * A read must not come from another site either: a cross-site page cannot
+ * read the answer, but it could time it or learn its size (for example
+ * /captures?q=text:"..." against unredacted bodies). Browsers say where a
+ * request comes from in Sec-Fetch-Site: the dashboard's own pages send
+ * same-origin, an address typed or bookmarked sends none. A client without
+ * the header (curl, a script) is not a browser page and is let through on a
+ * loopback Host only.
+ */
+export function checkReadSite(headers: Headers): GuardResult {
+  const site = headers.get("sec-fetch-site");
+  if (site !== null) {
+    if (site === "same-origin" || site === "none") return { ok: true };
+    return { ok: false, status: 403, error: "cross-site request refused" };
+  }
+  const host = headers.get("host");
+  if (host && isLoopback(hostName(host))) return { ok: true };
+  return { ok: false, status: 403, error: "Sec-Fetch-Site required" };
+}
+
 /** Mutating requests must declare a JSON body (a form cannot). */
 export function checkJsonContentType(headers: Headers): GuardResult {
   const ct = (headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();

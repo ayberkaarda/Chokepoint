@@ -4,6 +4,7 @@ import {
   allowedHosts,
   allowedOrigins,
   checkJsonContentType,
+  checkReadSite,
   checkSameOrigin,
   hostAllowed,
   hostName,
@@ -167,5 +168,28 @@ describe("host and origin configuration (W6, W7)", () => {
   it("refuses another port on the same host", () => {
     const headers = h({ origin: "http://localhost:5173", host: "localhost:3000" });
     expect(checkSameOrigin(headers, [], allowedHosts("")).ok).toBe(false);
+  });
+});
+
+describe("read check", () => {
+  it("accepts same-origin and typed-in reads, refuses other sites", () => {
+    expect(checkReadSite(h({ "sec-fetch-site": "same-origin", host: "dash.example" })).ok).toBe(
+      true,
+    );
+    expect(checkReadSite(h({ "sec-fetch-site": "none", host: "dash.example" })).ok).toBe(true);
+    expect(checkReadSite(h({ "sec-fetch-site": "cross-site", host: "localhost:3000" })).ok).toBe(
+      false,
+    );
+    expect(checkReadSite(h({ "sec-fetch-site": "same-site", host: "localhost:3000" })).ok).toBe(
+      false,
+    );
+  });
+
+  it("accepts a client without Sec-Fetch-Site on a loopback Host only", () => {
+    for (const host of ["localhost:3000", "127.0.0.1", "[::1]:3000"]) {
+      expect(checkReadSite(h({ host })).ok, host).toBe(true);
+    }
+    expect(checkReadSite(h({ host: "dash.example" })).ok).toBe(false);
+    expect(checkReadSite(h({})).ok).toBe(false);
   });
 });

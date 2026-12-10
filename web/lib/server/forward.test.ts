@@ -26,7 +26,10 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   delete process.env.CHOKEPOINT_ADMIN_TOKEN;
+  delete process.env.CHOKEPOINT_WEB_HOSTS;
+  delete process.env.CHOKEPOINT_WEB_ORIGINS;
 });
 
 const req = (method: string, url: string, headers: Record<string, string> = {}, body?: string) =>
@@ -219,5 +222,37 @@ describe("forwardAdmin", () => {
     // 1 MiB is 16 chunks of 64 KiB: reading stopped right after the cap.
     expect(pulled).toBeLessThan(25);
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe("relay reads from other sites", () => {
+  const get = (headers: Record<string, string>) =>
+    forwardAdmin(req("GET", 'http://localhost:3000/api/admin/captures?q=text:"secret"', headers), [
+      "captures",
+    ]);
+
+  it("refuses a cross-site or same-site read, so another page cannot time /captures?q=", async () => {
+    for (const site of ["cross-site", "same-site"]) {
+      const res = await get({ "sec-fetch-site": site });
+      expect(res.status).toBe(403);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("serves the dashboard's own reads and a typed-in address", async () => {
+    expect((await get({ "sec-fetch-site": "same-origin" })).status).toBe(200);
+    expect((await get({ "sec-fetch-site": "none" })).status).toBe(200);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("serves a client without Sec-Fetch-Site only on a loopback Host", async () => {
+    process.env.CHOKEPOINT_WEB_HOSTS = "dash.example.com";
+    expect((await get({})).status).toBe(200);
+    const remote = new Request("http://dash.example.com/api/admin/captures", {
+      headers: { host: "dash.example.com" },
+    });
+    const res = await forwardAdmin(remote, ["captures"]);
+    expect(res.status).toBe(403);
+    expect(calls).toHaveLength(1);
   });
 });

@@ -1,7 +1,7 @@
 import "server-only";
 import { adminFetch } from "./admin";
 import { headerCap, MAX_QUERY_VALUE, MUTATING, filterQuery, matchEndpoint } from "./allowlist";
-import { checkJsonContentType, checkSameOrigin, hostAllowed } from "./guards";
+import { checkJsonContentType, checkReadSite, checkSameOrigin, hostAllowed } from "./guards";
 
 const MAX_BODY = 1 << 20; // 1 MiB, the largest edit the admin API accepts
 
@@ -81,6 +81,9 @@ export async function forwardAdmin(req: Request, segments: string[]): Promise<Re
       body = text;
       headers.set("Content-Type", "application/json");
     }
+  } else {
+    const site = checkReadSite(req.headers);
+    if (!site.ok) return jsonError(site.status, site.error);
   }
   for (const name of endpoint.headers ?? []) {
     const v = req.headers.get(name);
