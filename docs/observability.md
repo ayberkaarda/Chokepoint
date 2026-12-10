@@ -23,7 +23,7 @@ One request through the proxy is one trace:
 
 | Span | Kind | Name | What it carries |
 |---|---|---|---|
-| Request | server | `GET /orders` (method and route) | `http.route`, `chokepoint.route`, `chokepoint.upstream`, `chokepoint.attempts`, `chokepoint.outcome`, `chokepoint.status`, `chokepoint.faults`; events for the limiter, breaker, fault, retry and hedge decisions |
+| Request | server | `GET /orders` (method and route) | `http.request.method`, `url.path`, `client.address`, `http.response.status_code`, `http.route`, `chokepoint.route`, `chokepoint.upstream`, `chokepoint.attempts`, `chokepoint.outcome`, `chokepoint.status`, `chokepoint.faults`; events for the limiter, breaker, fault, retry and hedge decisions |
 | Upstream attempt | client | `GET healthy` (method and upstream) | `chokepoint.attempt` (1 for the first), `chokepoint.hedge`, `chokepoint.attempt.outcome`, `server.address`, `server.port`, `url.full` (without the query, which may carry credentials), `http.response.status_code` |
 | Upstream | server | `upstream-healthy` | the demo upstream's own span, a child of the attempt |
 
@@ -79,7 +79,7 @@ Each capture entry records `trace_id` (in the summaries of `GET /captures` too),
 | `chokepoint_hedges_total` | counter | `route`, `outcome` | Hedged copies (`won`, `lost`, `cancelled`) |
 | `chokepoint_retry_budget_exhausted_total` | counter | `route`, `kind` | Retries and hedges refused by the budget |
 
-The `route` label is the route's path prefix (`unmatched` for requests no route matched). The proxy also exports the standard `http.server.*` metrics of the OpenTelemetry HTTP instrumentation. Captures and load runs have no metrics of their own: their counters are in the admin API (`GET /captures` reports the store's counters, `GET /loadgen/runs/{id}` the run's report).
+The `route` label is the route's path prefix (`unmatched` for requests no route matched). The proxy starts its server spans itself rather than through the generic OpenTelemetry HTTP instrumentation, which would wrap every request body and response writer and record a second set of `http.server.*` metrics; the demo upstreams use that instrumentation. Captures and load runs have no metrics of their own: their counters are in the admin API (`GET /captures` reports the store's counters, `GET /loadgen/runs/{id}` the run's report).
 
 Exemplars: a histogram sample recorded while a sampled span is active keeps that span's trace ID. The collector exposes them in the OpenMetrics format (`enable_open_metrics`), Prometheus stores them (`--enable-feature=exemplar-storage`), and the Prometheus data source in Grafana links their `trace_id` to Tempo.
 
