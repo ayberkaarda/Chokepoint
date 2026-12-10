@@ -444,3 +444,91 @@ func TestTraceCutByClientIsError(t *testing.T) {
 		t.Errorf("span status %v, want an error", srv.Status())
 	}
 }
+
+// Client-chosen strings are cut before they become span attributes, so one
+// request cannot make a span hold its whole head until export.
+func TestSpanAttributesBounded(t *testing.T) {
+	tp, rec := traced(t) // SDK defaults: no attribute length limit of its own
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	defer up.Close()
+	p := routeProxy(t, up.URL, config.Route{}, Options{Tracing: true, TracerProvider: tp})
+	front := httptest.NewServer(p.Handler())
+	defer front.Close()
+	big := strings.Repeat("A", 100<<10)
+	req, err := http.NewRequest(http.MethodGet, front.URL+"/"+big, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("User-Agent", big)
+	req.Host = "h" + strings.Repeat("x", 100<<10)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	total := 0
+	for _, s := range waitSpans(t, rec, 2) {
+		n := 0
+		for _, kv := range s.Attributes() {
+			v := kv.Value.Emit()
+			if len(v) > MaxSpanAttrLen {
+				t.Errorf("%s span: %s is %d bytes, want at most %d", s.SpanKind(), kv.Key, len(v), MaxSpanAttrLen)
+			}
+			n += len(v)
+		}
+		total += n
+	}
+	t.Logf("one request with a %d-byte path, Host and User-Agent: %d bytes of span attributes", len(big), total)
+	if total > 16<<10 {
+		t.Errorf("spans of one request hold %d attribute bytes, want at most 16 KiB", total)
+	}
+
+	// An upstream error quoting the long URL is cut too (the exception
+	// event and the status description).
+	tp2, rec2 := traced(t)
+	down := httptest.NewServer(http.NotFoundHandler())
+	downURL := down.URL
+	down.Close()
+	p2 := routeProxy(t, downURL, config.Route{}, Options{Tracing: true, TracerProvider: tp2})
+	front2 := httptest.NewServer(p2.Handler())
+	defer front2.Close()
+	resp, err = http.Get(front2.URL + "/" + big)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	events := 0
+	for _, s := range waitSpans(t, rec2, 2) {
+		if len(s.Status().Description) > MaxSpanAttrLen {
+			t.Errorf("%s span: status description is %d bytes", s.SpanKind(), len(s.Status().Description))
+		}
+		for _, e := range s.Events() {
+			events++
+			for _, kv := range e.Attributes {
+				if n := len(kv.Value.Emit()); n > MaxSpanAttrLen {
+					t.Errorf("%s span: event %s attribute %s is %d bytes", s.SpanKind(), e.Name, kv.Key, n)
+				}
+			}
+		}
+	}
+	if events == 0 {
+		t.Error("no exception event recorded for the upstream error")
+	}
+}
+
+func TestTruncateAttr(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		max  int
+		want string
+	}{
+		{"abc", 3, "abc"},
+		{"abcd", 3, "abc"},
+		{"aé", 2, "a"}, // never cut inside a character
+		{"", 3, ""},
+	} {
+		if got := truncateAttr(c.in, c.max); got != c.want {
+			t.Errorf("truncateAttr(%q, %d) = %q, want %q", c.in, c.max, got, c.want)
+		}
+	}
+}

@@ -42,7 +42,9 @@ The server span continues the caller's trace when the request carries a W3C `tra
 | `fault_status`, `fault_drop` | A status fault answered, or a drop fault closed the connection (event `fault.injected` with `type`, also for delays) |
 | `upstream_error` | Forwarding failed: `502`, or `504` on a timeout; the error is recorded on the span |
 | `client_gone` | The client left before the answer (`499`) |
-| `no_route`, `invalid_path`, `refused` | `404` without a route, `400` for dot segments, or a refusal of the proxy's own (shutting down, a stalled or malformed request body) |
+| `no_route`, `invalid_path`, `refused` | `404` without a route, `400` for dot segments, or a refusal of the proxy's own (shutting down, `405` for `CONNECT`, a stalled or malformed request body) |
+
+Spans are bounded whatever the client sends: the proxy cuts `url.path`, `server.address`, `user_agent.original`, `url.full` and recorded error messages to 1 KiB, and the tracer provider limits every span to 32 attributes of at most 1 KiB, 24 events of at most 4 attributes and 4 links (`OTEL_SPAN_*` and `OTEL_ATTRIBUTE_*` variables do not lift these). Batches of at most 100 spans are exported, so a batch stays below the collector's default 20 MiB request limit and one large span cannot get other spans refused.
 
 Other events on the server span: `rate_limit.backend_error` (Redis could not answer, the replica-local fallback decided), `breaker.probe` (a half-open probe was let through), `retry` (with the attempt number and the reason), `retry.budget_exhausted`, `hedge` (a hedged copy was sent, with the delay) and `hedge.budget_exhausted`.
 
