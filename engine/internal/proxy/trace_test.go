@@ -420,6 +420,20 @@ func TestTraceCutResponse(t *testing.T) {
 }
 
 func TestTraceCutByClientIsError(t *testing.T) {
+	traceCutByClient(t)
+}
+
+// The stalled read fails inside net/http, which cancels the request context
+// before the error reaches the proxy's body reader. However long that takes,
+// the cut is still the client's stalled body (408), not a client that left.
+func TestTraceCutByClientSlowReadError(t *testing.T) {
+	testHookBodyReadError = func() { time.Sleep(100 * time.Millisecond) }
+	t.Cleanup(func() { testHookBodyReadError = nil })
+	traceCutByClient(t)
+}
+
+func traceCutByClient(t *testing.T) {
+	t.Helper()
 	// A cut caused by the client's body is recorded as 408, not a 5xx: the
 	// span is still marked failed.
 	tp, rec := traced(t)

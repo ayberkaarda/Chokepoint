@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -1210,5 +1211,34 @@ func TestConnectRefused(t *testing.T) {
 	case m := <-hits:
 		t.Errorf("upstream saw a %s request", m)
 	default:
+	}
+}
+
+// stallingReader stands in for net/http's body reader when the read deadline
+// fires: the server cancels the request context first, and only then does the
+// error come back from Read.
+type stallingReader struct {
+	cancel context.CancelFunc
+	delay  time.Duration
+}
+
+func (s stallingReader) Read([]byte) (int, error) {
+	s.cancel()
+	time.Sleep(s.delay)
+	return 0, os.ErrDeadlineExceeded
+}
+
+func (stallingReader) Close() error { return nil }
+
+// A caller that sees the request context cancelled must be able to tell a
+// stalled body from a client that left: settle waits for the read under way.
+func TestSettleWaitsForStalledRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	body := newClientBody(httptest.NewRecorder(), stallingReader{cancel: cancel, delay: 50 * time.Millisecond}, 0, func() {})
+	go func() { _, _ = body.Read(make([]byte, 1)) }()
+	<-ctx.Done()
+	body.settle()
+	if !body.timedOut.Load() {
+		t.Fatal("settle returned before the stalled read recorded its timeout")
 	}
 }
