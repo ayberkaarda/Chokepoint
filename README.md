@@ -200,15 +200,15 @@ The data plane on `:8080` routes by [`deploy/chokepoint/rules.yaml`](deploy/chok
 |---|---|---|
 | `proxy` data plane | 8080 | `GET /healthz` on the admin port |
 | `proxy` admin API ([reference](docs/api.md)), loopback only | 8081 | `GET /healthz` → 200 `{"status":"ok"}` |
-| `web` (dashboard) | 3000 | `GET /api/health` → 200 |
-| `grafana` | 3001 (container 3000) | `GET /api/health` |
+| `web` (dashboard), loopback only | 3000 | `GET /api/health` → 200 |
+| `grafana`, loopback only | 3001 (container 3000) | `GET /api/health` |
 | `prometheus` | 9090 | `GET /-/ready` |
 | `tempo` | 3200 | `GET /ready` |
 | `otel-collector` | 4317 (gRPC), 4318 (HTTP), 13133 (health) | `GET :13133/` |
 | `redis` | 6379 | `redis-cli ping` |
 | `upstream-healthy`, `-slow`, `-flaky`, `-degrading`, `-tail` | 9001 to 9005 | `GET /healthz` |
 
-Every port except the data plane, the dashboard and Grafana is published on loopback only.
+Every port except the data plane is published on loopback only. Grafana lets anonymous visitors in as Viewer for the local demo (a Viewer can read every trace and metric, including paths and client addresses); its admin password comes from `GRAFANA_ADMIN_PASSWORD` or is generated at random on every start. Before publishing Grafana or the dashboard beyond loopback, set `CHOKEPOINT_ADMIN_TOKEN`, `GF_AUTH_ANONYMOUS_ENABLED=false` and `GF_AUTH_DISABLE_LOGIN_FORM=false`, and put an authenticating proxy in front.
 
 ## Building from source
 
@@ -291,7 +291,7 @@ Recorded with the scripts in [`scripts/`](scripts) on one development machine: A
 | Proxy overhead, added latency (zero-latency upstream, 8 connections) | p50 **+0.250 ms**, p99 **+0.623 ms** | [P1 forwarding](docs/benchmarks/p1-forwarding.md) |
 | Throughput vs direct, 2 ms upstream, 64 connections (gate ≤ 15%) | **12.9%** lower (20,690 vs 23,752 req/s): PASS | [P1 forwarding](docs/benchmarks/p1-forwarding.md) |
 | Max throughput per core (proxy at `GOMAXPROCS=1`) | **14,451 req/s** | [P1 forwarding](docs/benchmarks/p1-forwarding.md) |
-| Tracing cost (P1 gate, every request traced and exported) | tracing off: no measurable cost (P1 gate 12.0% and 10.4%: PASS); every request traced: **6.2%** lower throughput than tracing off, p99 +1.1 ms | [P6 tracing overhead](docs/benchmarks/p6-tracing-overhead.md) |
+| Tracing cost (P1 gate, every request traced and exported) | tracing off: no measurable cost (P1 gate 12.0% and 10.4%: PASS); every request traced: **4 to 18 points** more throughput overhead (18.8% to 28.8% below direct), **20% to 27%** less per core, p99 +1.0 to +1.2 ms | [P6 tracing overhead](docs/benchmarks/p6-tracing-overhead.md) |
 | Limiter accuracy, two replicas sharing 100 req/s in Redis (gate ±5%) | **100.00 req/s** even arrivals, **99.97 req/s** Poisson: PASS | [P2 limiter accuracy](docs/benchmarks/p2-limiter-accuracy.md) |
 | Hot reload under 2000 req/s (gate: zero 5xx) | 80,000 of 80,000 answered 200 with 159 and with 1999 rule changes: PASS | [P3 hot reload](docs/benchmarks/p3-hot-reload.md) |
 | Capture overhead (P1 gate with every request captured) | **12.8%** in memory, 12.5% with SQLite, against 12.1% with capture off: PASS | [P4 capture overhead](docs/benchmarks/p4-capture-overhead.md) |

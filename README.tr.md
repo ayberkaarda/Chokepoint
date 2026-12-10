@@ -200,15 +200,15 @@ scripts/trace-check.sh   # Tempo'ya kadar izlenen bir istek, Grafana panosu, exe
 |---|---|---|
 | `proxy` veri düzlemi | 8080 | yönetim portunda `GET /healthz` |
 | `proxy` yönetim API'si ([başvuru](docs/api.md)), yalnızca loopback | 8081 | `GET /healthz` → 200 `{"status":"ok"}` |
-| `web` (pano) | 3000 | `GET /api/health` → 200 |
-| `grafana` | 3001 (konteynerde 3000) | `GET /api/health` |
+| `web` (pano), yalnızca loopback | 3000 | `GET /api/health` → 200 |
+| `grafana`, yalnızca loopback | 3001 (konteynerde 3000) | `GET /api/health` |
 | `prometheus` | 9090 | `GET /-/ready` |
 | `tempo` | 3200 | `GET /ready` |
 | `otel-collector` | 4317 (gRPC), 4318 (HTTP), 13133 (sağlık) | `GET :13133/` |
 | `redis` | 6379 | `redis-cli ping` |
 | `upstream-healthy`, `-slow`, `-flaky`, `-degrading`, `-tail` | 9001 ile 9005 arası | `GET /healthz` |
 
-Veri düzlemi, pano ve Grafana dışındaki her port yalnızca loopback üzerinde yayımlanır.
+Veri düzlemi dışındaki her port yalnızca loopback üzerinde yayımlanır. Grafana yerel demo için anonim ziyaretçileri Viewer olarak alır (bir Viewer yollar ve istemci adresleri dahil her izi ve metriği okuyabilir); yönetici parolası `GRAFANA_ADMIN_PASSWORD` değişkeninden gelir, yoksa her başlangıçta rastgele üretilir. Grafana'yı ya da panoyu loopback dışına açmadan önce `CHOKEPOINT_ADMIN_TOKEN`, `GF_AUTH_ANONYMOUS_ENABLED=false` ve `GF_AUTH_DISABLE_LOGIN_FORM=false` ayarlayın ve önüne kimlik doğrulayan bir vekil koyun.
 
 ## Kaynaktan derleme
 
@@ -291,7 +291,7 @@ Pull request'ler ve `main`'e gönderimler `ci.yml`'i çalıştırır: `engine` (
 | Vekil ek yükü, eklenen gecikme (gecikmesiz upstream, 8 bağlantı) | p50 **+0,250 ms**, p99 **+0,623 ms** | [P1 iletim](docs/benchmarks/p1-forwarding.md) |
 | Doğrudan çağrıya göre verim, 2 ms upstream, 64 bağlantı (kapı ≤ %15) | **%12,9** düşük (20.690'a karşı 23.752 istek/sn): GEÇTİ | [P1 iletim](docs/benchmarks/p1-forwarding.md) |
 | Çekirdek başına en yüksek verim (vekil `GOMAXPROCS=1`) | **14.451 istek/sn** | [P1 iletim](docs/benchmarks/p1-forwarding.md) |
-| İzleme maliyeti (P1 kapısı, her istek izlenip gönderilirken) | izleme kapalı: ölçülebilir maliyet yok (P1 kapısı %12,0 ve %10,4: GEÇTİ); her istek izlenirken izleme kapalıya göre **%6,2** düşük verim, p99 +1,1 ms | [P6 izleme ek yükü](docs/benchmarks/p6-tracing-overhead.md) |
+| İzleme maliyeti (P1 kapısı, her istek izlenip gönderilirken) | izleme kapalı: ölçülebilir maliyet yok (P1 kapısı %12,0 ve %10,4: GEÇTİ); her istek izlenirken **4 ile 18 puan** daha fazla verim kaybı (doğrudana göre %18,8 ile %28,8 düşük), çekirdek başına **%20 ile %27** daha az, p99 +1,0 ile +1,2 ms | [P6 izleme ek yükü](docs/benchmarks/p6-tracing-overhead.md) |
 | 100 istek/sn'yi Redis'te paylaşan iki kopyanın sınırlayıcı doğruluğu (kapı ±%5) | düzenli varışta **100,00 istek/sn**, Poisson'da **99,97 istek/sn**: GEÇTİ | [P2 sınırlayıcı doğruluğu](docs/benchmarks/p2-limiter-accuracy.md) |
 | 2000 istek/sn altında sıcak yenileme (kapı: sıfır 5xx) | 159 ve 1999 kural değişikliğiyle 80.000 isteğin 80.000'i 200: GEÇTİ | [P3 sıcak yenileme](docs/benchmarks/p3-hot-reload.md) |
 | Yakalama ek yükü (her istek yakalanırken P1 kapısı) | bellekte **%12,8**, SQLite ile %12,5; yakalama kapalıyken %12,1: GEÇTİ | [P4 yakalama ek yükü](docs/benchmarks/p4-capture-overhead.md) |
