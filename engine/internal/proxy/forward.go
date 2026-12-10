@@ -95,8 +95,21 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 	case r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0:
 		out.Body = nil
 	default:
+		// Full duplex: an upstream may answer before it has read the whole
+		// body. Without it, net/http drains and closes the client's body as
+		// soon as the response headers go out, under the transport that is
+		// still streaming it upstream: the upload is cut and the transport
+		// drops the upstream connection, cutting the response too.
+		//
+		// Full duplex also means net/http no longer drains the body before
+		// the response: a response that starts while the upload is still
+		// streaming closes the connection (keepsBody), or the rest of the
+		// body would be read as the next request, and the body is released
+		// before the handler returns.
+		_ = http.NewResponseController(w).EnableFullDuplex()
 		body = newClientBody(w, r.Body, rt.BodyTimeout, ht.restart)
 		out.Body = body
+		defer body.release(w)
 	}
 
 	span := p.startClientSpan(r.Context(), rt, out, 1, false)
@@ -109,8 +122,9 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 	}
 	if span != nil {
 		// The client span ends once the answer has been relayed (or the
-		// tunnel closed), so it covers the response body too.
-		defer endClientSpan(span, ctx, resp, err, "")
+		// tunnel closed), so it covers the response body too, and a body
+		// that broke off marks it failed.
+		defer func() { endClientSpan(span, ctx, resp, err, "") }()
 	}
 	if err != nil {
 		p.upstreamError(ctx, w, r, body, target.Host, err)
@@ -122,7 +136,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
-	p.writeResponse(w, r, resp, ex)
+	err = p.writeResponse(w, r, resp, ex, body)
 }
 
 // outboundHeader returns the header sent upstream: the client's header
@@ -177,8 +191,10 @@ func outbound(ctx context.Context, r *http.Request, target *url.URL, h http.Head
 
 // writeResponse relays the upstream response: headers without hop-by-hop
 // fields and the proxy's own markers, the status, the body (streamed) and
-// the trailers.
-func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, ex *exchange) {
+// the trailers. body is the client's request body while it is still being
+// streamed upstream (nil when there is none or it was read in advance). It
+// returns the error when the upstream's body broke off, for the client span.
+func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, ex *exchange, body *clientBody) error {
 	removeHopHeaders(resp.Header)
 	stripProxyMarkers(resp.Header)
 	h := w.Header()
@@ -189,12 +205,29 @@ func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http
 	for k := range resp.Trailer {
 		h.Add("Trailer", k)
 	}
+	body.keepsBody(h)
 	w.WriteHeader(resp.StatusCode)
 	if err := copyResponse(w, resp); err != nil {
 		ex.setError(err)
-		if r.Context().Err() != nil {
+		var cut cutError
+		switch {
+		// The status is already on its way: observe records the cut and
+		// aborts the client connection once the other stages are done. A
+		// failure of the client's own body (which makes the transport drop
+		// the upstream connection) is the client's fault, not the upstream's;
+		// a stalled body also cancels the request context, so it comes first.
+		case body != nil && body.timedOut.Load():
+			p.cutResponse(r, ex, err, http.StatusRequestTimeout)
+			return nil
+		case r.Context().Err() != nil:
 			ex.markClientGone()
-		} else {
+		case body != nil && body.failed.Load():
+			p.cutResponse(r, ex, err, http.StatusBadRequest)
+			return nil
+		case errors.As(err, &cut):
+			p.cutResponse(r, ex, err, http.StatusBadGateway)
+			return err // no trailers: the body did not end
+		default:
 			p.log.WarnContext(r.Context(), "copy response", "err", err)
 		}
 	}
@@ -203,10 +236,23 @@ func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http
 	for k, vs := range resp.Trailer {
 		h[k] = vs
 	}
+	return nil
+}
+
+// cutResponse records a response that broke off after its status was relayed:
+// status is what the request is recorded as (502 for the upstream's fault,
+// 408 or 400, marked local, for the client's body).
+func (p *Proxy) cutResponse(r *http.Request, ex *exchange, err error, status int) {
+	if status != http.StatusBadGateway {
+		ex.markLocal()
+	}
+	ex.markCut(status) // the server span records it (finishServerSpan)
+	p.log.WarnContext(r.Context(), "response cut", "err", err, "recorded_status", status)
 }
 
 func (p *Proxy) upstreamError(ctx context.Context, w http.ResponseWriter, r *http.Request, body *clientBody, host string, err error) {
 	exchangeFrom(r.Context()).setError(err)
+	body.keepsBody(w.Header())
 	// Failures of the client's own body come first: a stalled body also
 	// cancels the request context (the server treats the read deadline as a
 	// dead connection), and neither case is the upstream's fault.
@@ -278,7 +324,7 @@ func copyResponse(w http.ResponseWriter, resp *http.Response) error {
 	buf := *bp
 
 	if !isStreaming(resp) {
-		_, err := io.CopyBuffer(writerOnly{w}, resp.Body, buf)
+		_, err := io.CopyBuffer(writerOnly{w}, upstreamBody{resp.Body}, buf)
 		return err
 	}
 	rc := http.NewResponseController(w)
@@ -297,9 +343,27 @@ func copyResponse(w http.ResponseWriter, resp *http.Response) error {
 			return nil
 		}
 		if rerr != nil {
-			return rerr
+			return cutError{rerr}
 		}
 	}
+}
+
+// cutError is a failure to read the upstream body, as opposed to a failure to
+// write to the client.
+type cutError struct{ err error }
+
+func (e cutError) Error() string { return "upstream response cut: " + e.err.Error() }
+func (e cutError) Unwrap() error { return e.err }
+
+// upstreamBody marks read errors of the upstream body as cutError.
+type upstreamBody struct{ io.Reader }
+
+func (b upstreamBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		err = cutError{err}
+	}
+	return n, err
 }
 
 // writerOnly hides any io.ReaderFrom on the writer so io.CopyBuffer uses the
@@ -325,18 +389,28 @@ func isStreaming(resp *http.Response) bool {
 // body ends, so this is defence in depth. What matters is that nothing re-arms
 // it after EOF: a deadline left on the connection would cancel the request
 // while the response is still streaming.
+//
+// EOF is sticky: once the body has ended, later reads return io.EOF without
+// touching the client's body. The transport reads once more after a body of
+// declared length, and net/http closes the request body as soon as the proxy
+// writes the response headers; passing that read through would surface
+// http.ErrBodyReadAfterClose, which makes the transport drop the upstream
+// connection and cut the response short.
 type clientBody struct {
 	io.ReadCloser
 	rc       *http.ResponseController
 	idle     time.Duration
 	armedAt  time.Time
 	progress func()
-	timedOut atomic.Bool // the idle timeout expired
-	failed   atomic.Bool // any other read error (malformed framing, reset)
+	ended    atomic.Bool   // the body has been read to its end
+	timedOut atomic.Bool   // the idle timeout expired
+	failed   atomic.Bool   // any other read error (malformed framing, reset)
+	closed   chan struct{} // closed by Close: the transport is done with the body
+	once     sync.Once
 }
 
 func newClientBody(w http.ResponseWriter, body io.ReadCloser, idle time.Duration, progress func()) *clientBody {
-	b := &clientBody{ReadCloser: body, progress: progress}
+	b := &clientBody{ReadCloser: body, progress: progress, closed: make(chan struct{})}
 	if idle > 0 {
 		b.rc = http.NewResponseController(w)
 		if b.rc.SetReadDeadline(time.Now().Add(idle)) == nil {
@@ -346,10 +420,54 @@ func newClientBody(w http.ResponseWriter, body io.ReadCloser, idle time.Duration
 	return b
 }
 
+// Close closes the client's body and records that the transport let go.
+func (b *clientBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.once.Do(func() { close(b.closed) })
+	return err
+}
+
+// keepsBody sets Connection: close on a response that starts while the
+// upload is still streaming: the rest of the body must never be read as the
+// next request on the connection. A nil body is a no-op.
+func (b *clientBody) keepsBody(h http.Header) {
+	if b != nil && !b.ended.Load() {
+		h.Set("Connection", "close")
+	}
+}
+
+// releaseWait bounds how long the handler waits for the transport to let go
+// of an upload that has not ended.
+const releaseWait = time.Second
+
+// release runs when forwarding is done. An upload that has not ended is
+// still being read by the transport's writer: its pending read is cut by a
+// read deadline in the past, and the handler waits (bounded) until the
+// transport has closed the body, so that nothing reads the request after the
+// handler returns. The connection is closed after the response (keepsBody).
+func (b *clientBody) release(w http.ResponseWriter) {
+	if b.ended.Load() {
+		return
+	}
+	if http.NewResponseController(w).SetReadDeadline(time.Now()) != nil {
+		return // not an HTTP/1 connection: no pending read to cut
+	}
+	t := time.NewTimer(releaseWait)
+	defer t.Stop()
+	select {
+	case <-b.closed:
+	case <-t.C:
+	}
+}
+
 func (b *clientBody) Read(p []byte) (int, error) {
+	if b.ended.Load() {
+		return 0, io.EOF
+	}
 	n, err := b.ReadCloser.Read(p)
 	switch {
 	case err == io.EOF:
+		b.ended.Store(true)
 		if b.idle > 0 {
 			_ = b.rc.SetReadDeadline(time.Time{})
 		}

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -374,5 +376,71 @@ func TestCaptureRecordsFaults(t *testing.T) {
 	get(t, front, "/f")
 	if e := sink.first(t); e.Fault != "delay" {
 		t.Errorf("capture fault %q, want delay", e.Fault)
+	}
+}
+
+func TestTraceCutResponse(t *testing.T) {
+	for name, rule := range map[string]config.Route{"plain": {}, "retry": {Retry: retry503}} {
+		t.Run(name, func(t *testing.T) {
+			tp, rec := traced(t)
+			p := routeProxy(t, cutUpstream(t, cutChunked), rule, Options{Tracing: true, TracerProvider: tp})
+			watch := &abortWatch{h: p.Handler()}
+			front := httptest.NewServer(watch)
+			defer front.Close()
+			resp, err := front.Client().Get(front.URL + "/x")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err == nil {
+				t.Error("the cut response ended cleanly")
+			}
+			spans := waitSpans(t, rec, 2)
+			servers, clients := byKind(spans, trace.SpanKindServer), byKind(spans, trace.SpanKindClient)
+			if len(servers) != 1 || len(clients) != 1 {
+				t.Fatalf("want one server and one client span, got %d and %d", len(servers), len(clients))
+			}
+			srv, cli := servers[0], clients[0]
+			if v := attr(srv, AttrOutcome); v.AsString() != OutcomeCut {
+				t.Errorf("server outcome %q, want %q", v.AsString(), OutcomeCut)
+			}
+			if v := attr(srv, "http.response.status_code"); v.AsInt64() != http.StatusBadGateway {
+				t.Errorf("server status %d, want the recorded 502", v.AsInt64())
+			}
+			if srv.Status().Code != codes.Error || cli.Status().Code != codes.Error {
+				t.Errorf("span status server %v client %v, want both errors", srv.Status(), cli.Status())
+			}
+			// The tracing wrapper keeps Hijack: the connection is taken over.
+			if h, n := watch.hijacks.Load(), watch.panics.Load(); h != 1 || n != 0 {
+				t.Errorf("%d hijacks and %d panics, want one hijack and no panic", h, n)
+			}
+		})
+	}
+}
+
+func TestTraceCutByClientIsError(t *testing.T) {
+	// A cut caused by the client's body is recorded as 408, not a 5xx: the
+	// span is still marked failed.
+	tp, rec := traced(t)
+	p := routeProxy(t, earlyAnswer(t), config.Route{BodyTimeout: 100 * time.Millisecond}, Options{Tracing: true, TracerProvider: tp})
+	front := httptest.NewServer(p.Handler())
+	defer front.Close()
+	if _, _, err := stalledUpload(t, front.Listener.Addr().String()); err == nil {
+		t.Error("the cut response ended cleanly")
+	}
+	servers := byKind(waitSpans(t, rec, 2), trace.SpanKindServer)
+	if len(servers) != 1 {
+		t.Fatalf("want one server span, got %d", len(servers))
+	}
+	srv := servers[0]
+	if v := attr(srv, AttrOutcome); v.AsString() != OutcomeCut {
+		t.Errorf("outcome %q, want %q", v.AsString(), OutcomeCut)
+	}
+	if v := attr(srv, "http.response.status_code"); v.AsInt64() != http.StatusRequestTimeout {
+		t.Errorf("status %d, want the recorded 408", v.AsInt64())
+	}
+	if srv.Status().Code != codes.Error {
+		t.Errorf("span status %v, want an error", srv.Status())
 	}
 }

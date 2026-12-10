@@ -4,12 +4,16 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -133,6 +137,42 @@ func TestBodyDeadlineNotLeftAfterBody(t *testing.T) {
 	_ = resp.Body.Close()
 	if err != nil || string(body) != "payload" {
 		t.Errorf("body %q, err %v; want the full delayed response", body, err)
+	}
+}
+
+// closedAfterEOF behaves like a server request body that net/http closed
+// once the response headers were written: reads after the end fail.
+type closedAfterEOF struct {
+	io.Reader
+	ended bool
+}
+
+func (c *closedAfterEOF) Read(p []byte) (int, error) {
+	if c.ended {
+		return 0, http.ErrBodyReadAfterClose
+	}
+	n, err := c.Reader.Read(p)
+	if err == io.EOF {
+		c.ended = true
+	}
+	return n, err
+}
+
+func (c *closedAfterEOF) Close() error { return nil }
+
+func TestClientBodyEOFIsSticky(t *testing.T) {
+	// The transport reads once more after a body of declared length; by then
+	// the server may have closed the body. That read must report EOF, or the
+	// transport drops the upstream connection mid-response.
+	b := newClientBody(nil, &closedAfterEOF{Reader: strings.NewReader("payload")}, 0, func() {})
+	if got, err := io.ReadAll(b); err != nil || string(got) != "payload" {
+		t.Fatalf("read %q, %v", got, err)
+	}
+	if n, err := b.Read(make([]byte, 8)); n != 0 || !errors.Is(err, io.EOF) {
+		t.Errorf("read after the end = %d, %v; want 0, io.EOF", n, err)
+	}
+	if b.failed.Load() || b.timedOut.Load() {
+		t.Error("a read after the end was counted as a body failure")
 	}
 }
 
@@ -694,4 +734,422 @@ func durationSamples(t *testing.T, reader *sdkmetric.ManualReader) uint64 {
 		}
 	}
 	return n
+}
+
+const (
+	cutChunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+	cutLength  = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello"
+)
+
+// cutUpstream answers every request with raw (a head and part of a body) and
+// then closes the connection.
+func cutUpstream(t *testing.T, raw string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { _ = c.Close() }()
+				if _, err := http.ReadRequest(bufio.NewReader(c)); err == nil {
+					_, _ = io.WriteString(c, raw)
+				}
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
+	return "http://" + ln.Addr().String()
+}
+
+func TestCutResponseIsAbortedAndRecorded(t *testing.T) {
+	for name, raw := range map[string]string{"chunked": cutChunked, "content-length": cutLength} {
+		t.Run(name, func(t *testing.T) {
+			rec := &fakeRecorder{}
+			s := newSink()
+			p := routeProxy(t, cutUpstream(t, raw), config.Route{}, Options{Stats: rec, Stages: Stages{Capture: Capture(s, 1024)}})
+			watch := &abortWatch{h: p.Handler()}
+			front := httptest.NewServer(watch)
+			defer front.Close()
+
+			resp, err := front.Client().Get(front.URL + "/x")
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || string(body) != "hello" || !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("client got %d %q, %v; want 200 \"hello\" then an unexpected EOF", resp.StatusCode, body, err)
+			}
+			e := s.first(t)
+			if e.Status != http.StatusBadGateway || !strings.Contains(e.Error, "upstream response cut") || string(e.RespBody) != "hello" {
+				t.Errorf("captured %d %q, error %q; want 502 \"hello\" with the cut", e.Status, e.RespBody, e.Error)
+			}
+			rec.mu.Lock()
+			got := append([]recorded(nil), rec.got...)
+			rec.mu.Unlock()
+			if len(got) != 1 || got[0].code != http.StatusBadGateway {
+				t.Errorf("stats recorded %v, want one 502", got)
+			}
+			// HTTP/1 takes the connection over and closes it; the handler
+			// does not panic.
+			if h, n := watch.hijacks.Load(), watch.panics.Load(); h != 1 || n != 0 {
+				t.Errorf("%d hijacks and %d panics, want one hijack and no panic", h, n)
+			}
+		})
+	}
+}
+
+func TestCutResponseAbortsHandlerWithoutHijack(t *testing.T) {
+	// Where the connection cannot be taken over (HTTP/2), the handler is
+	// aborted so the server resets the stream.
+	p := routeProxy(t, cutUpstream(t, cutChunked), config.Route{}, Options{})
+	defer func() {
+		if v := recover(); v != http.ErrAbortHandler { //nolint:errorlint // the panic value itself
+			t.Errorf("recovered %v, want http.ErrAbortHandler", v)
+		}
+	}()
+	p.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/x", nil))
+	t.Error("the handler returned normally")
+}
+
+func TestCutReplayIsRecordedNotAborted(t *testing.T) {
+	s := newSink()
+	p := routeProxy(t, cutUpstream(t, cutLength), config.Route{}, Options{Stages: Stages{Capture: Capture(s, 1024)}})
+	ctx, rp := WithReplay(context.Background(), "orig")
+	p.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/x", nil).WithContext(ctx))
+	if e := s.first(t); e.Status != http.StatusBadGateway || e.ReplayOf != "orig" || rp.ID == "" {
+		t.Errorf("replay recorded %d of %q as %q; want a 502 replay of orig", e.Status, e.ReplayOf, rp.ID)
+	}
+}
+
+// abortWatch counts the hijacks and panics of the handler it wraps.
+type abortWatch struct {
+	h       http.Handler
+	hijacks atomic.Int32
+	panics  atomic.Int32
+}
+
+func (a *abortWatch) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	defer func() {
+		if v := recover(); v != nil {
+			a.panics.Add(1)
+			panic(v)
+		}
+	}()
+	a.h.ServeHTTP(hijackCounter{ResponseWriter: w, n: &a.hijacks}, r)
+}
+
+type hijackCounter struct {
+	http.ResponseWriter
+	n *atomic.Int32
+}
+
+func (h hijackCounter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h.n.Add(1)
+	return http.NewResponseController(h.ResponseWriter).Hijack()
+}
+
+func (h hijackCounter) Unwrap() http.ResponseWriter { return h.ResponseWriter }
+
+// earlyAnswer is an upstream that sends "hello" before it reads the request
+// body, then the size of the body it read.
+func earlyAnswer(t *testing.T) string {
+	t.Helper()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		_ = rc.EnableFullDuplex()
+		_, _ = io.WriteString(w, "hello")
+		_ = rc.Flush()
+		n, _ := io.Copy(io.Discard, r.Body)
+		_, _ = io.WriteString(w, " "+strconv.FormatInt(n, 10))
+	}))
+	t.Cleanup(up.Close)
+	return up.URL
+}
+
+func TestEarlyAnswerKeepsStreamingTheUpload(t *testing.T) {
+	// The upstream answers before it reads a body below net/http's 256 KiB
+	// drain limit: the proxy must keep streaming the upload (full duplex)
+	// instead of letting the server drain and close it under the transport.
+	rec := &fakeRecorder{}
+	p := routeProxy(t, earlyAnswer(t), config.Route{}, Options{Stats: rec})
+	front := httptest.NewServer(p.Handler())
+	defer front.Close()
+
+	resp, err := front.Client().Post(front.URL+"/up", "application/octet-stream", strings.NewReader(strings.Repeat("u", 200<<10)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if want := "hello " + strconv.Itoa(200<<10); err != nil || string(body) != want {
+		t.Errorf("client got %q, %v; want %q", body, err, want)
+	}
+	rec.mu.Lock()
+	got := append([]recorded(nil), rec.got...)
+	rec.mu.Unlock()
+	if len(got) != 1 || got[0].code != http.StatusOK {
+		t.Errorf("stats recorded %v, want one 200", got)
+	}
+}
+
+// stalledUpload sends a POST whose body stalls after three of ten bytes and
+// returns the status and body the client read, and the read error.
+func stalledUpload(t *testing.T, addr string) (int, string, error) {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(conn, "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc")
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	return resp.StatusCode, string(body), err
+}
+
+func TestCutByStalledUploadIsLocal(t *testing.T) {
+	// The upstream answered early; then the client's body stalls, the proxy's
+	// body idle timeout drops the upload and with it the upstream connection.
+	// The client must see the cut, but it is recorded as its own 408.
+	rec := &fakeRecorder{}
+	s := newSink()
+	p := routeProxy(t, earlyAnswer(t), config.Route{BodyTimeout: 100 * time.Millisecond},
+		Options{Stats: rec, Stages: Stages{Capture: Capture(s, 1024)}})
+	front := httptest.NewServer(p.Handler())
+	defer front.Close()
+
+	code, body, err := stalledUpload(t, front.Listener.Addr().String())
+	if code != http.StatusOK || body != "hello" || err == nil {
+		t.Errorf("client got %d %q, %v; want 200 \"hello\" then a read error", code, body, err)
+	}
+	if e := s.first(t); e.Status != http.StatusRequestTimeout {
+		t.Errorf("captured %d, want 408", e.Status)
+	}
+	rec.mu.Lock()
+	got := append([]recorded(nil), rec.got...)
+	rec.mu.Unlock()
+	if len(got) != 1 || got[0].code != http.StatusRequestTimeout {
+		t.Errorf("stats recorded %v, want one 408", got)
+	}
+}
+
+func TestCutResponseDoesNotCreditRetryBudget(t *testing.T) {
+	whole := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "hello")
+	}))
+	defer whole.Close()
+	for name, tc := range map[string]struct {
+		up   string
+		want int64
+	}{
+		"whole": {whole.URL, 1},
+		"cut":   {cutUpstream(t, cutChunked), 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSink()
+			p := routeProxy(t, tc.up, config.Route{Retry: retry503}, Options{Stages: Stages{Capture: Capture(s, 64)}})
+			front := httptest.NewServer(p.Handler())
+			defer front.Close()
+			resp, err := front.Client().Get(front.URL + "/x")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			s.first(t) // recorded once forwarding, and any deposit, is done
+			if d, _ := p.Table().Routes()[0].res.retryBudget.Balance(); d != tc.want {
+				t.Errorf("retry budget deposits = %d, want %d", d, tc.want)
+			}
+		})
+	}
+}
+
+// pipelined writes raw on a new connection and reads the first response and,
+// if the server answers again on the same connection, the second one. It
+// returns the first status and the second body ("" when the connection was
+// closed instead).
+func pipelined(t *testing.T, addr, raw string) (int, string) {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = io.WriteString(conn, raw) // fails once the server closes: fine
+	}()
+	defer wg.Wait()
+	defer func() { _ = conn.Close() }()
+	br := bufio.NewReader(conn)
+	first, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, first.Body)
+	_ = first.Body.Close()
+	second, err := http.ReadResponse(br, nil)
+	if err != nil {
+		return first.StatusCode, ""
+	}
+	b, _ := io.ReadAll(second.Body)
+	_ = second.Body.Close()
+	return first.StatusCode, fmt.Sprintf("%d %s", second.StatusCode, b)
+}
+
+func TestEarlyAnswerDoesNotSmuggleTheUpload(t *testing.T) {
+	// The upstream refuses an upload without reading it. The rest of the
+	// body is still on the client connection when the answer is relayed: it
+	// must never be read as the next request, whatever it contains.
+	var smuggled atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/smuggled":
+			smuggled.Add(1)
+		case "/up":
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, "second")
+	}))
+	defer up.Close()
+	p := routeProxy(t, up.URL, config.Route{}, Options{})
+	front := httptest.NewServer(p.Handler())
+	defer front.Close()
+
+	inner := "GET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n"
+	payload := func(n int) string { return strings.Repeat(inner, n/len(inner)) }
+	for name, req := range map[string]string{
+		"content-length": func() string {
+			b := payload(400 << 10)
+			return "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: " + strconv.Itoa(len(b)) + "\r\n\r\n" + b
+		}(),
+		"chunked": func() string {
+			b := payload(100 << 10)
+			return "POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" +
+				strconv.FormatInt(int64(len(b)), 16) + "\r\n" + b + "\r\n0\r\n\r\n"
+		}(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			for i := 0; i < 10; i++ {
+				status, second := pipelined(t, front.Listener.Addr().String(), req+"GET /second HTTP/1.1\r\nHost: x\r\n\r\n")
+				if status != http.StatusUnauthorized {
+					t.Fatalf("run %d: first answer %d, want the upstream's 401", i, status)
+				}
+				if second != "" && second != "200 second" {
+					t.Fatalf("run %d: second answer %q, want the connection closed or GET /second", i, second)
+				}
+			}
+		})
+	}
+	if n := smuggled.Load(); n != 0 {
+		t.Errorf("the upstream received %d smuggled requests", n)
+	}
+}
+
+func TestCutByMalformedUploadIsLocal(t *testing.T) {
+	// The upstream answered early; then the client's chunked framing breaks.
+	// The client sees the cut, recorded as its own 400.
+	rec := &fakeRecorder{}
+	s := newSink()
+	p := routeProxy(t, earlyAnswer(t), config.Route{}, Options{Stats: rec, Stages: Stages{Capture: Capture(s, 1024)}})
+	front := httptest.NewServer(p.Handler())
+	defer front.Close()
+
+	conn, err := net.Dial("tcp", front.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(conn, "POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.WriteString(conn, "zz\r\n") // not a chunk size
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "hello" || err == nil {
+		t.Errorf("client got %d %q, %v; want 200 \"hello\" then a read error", resp.StatusCode, body, err)
+	}
+	if e := s.first(t); e.Status != http.StatusBadRequest {
+		t.Errorf("captured %d, want 400", e.Status)
+	}
+	rec.mu.Lock()
+	got := append([]recorded(nil), rec.got...)
+	rec.mu.Unlock()
+	if len(got) != 1 || got[0].code != http.StatusBadRequest {
+		t.Errorf("stats recorded %v, want one 400", got)
+	}
+}
+
+func TestUpstreamErrorDoesNotSmuggleTheUpload(t *testing.T) {
+	// The upstream reads the request headers and hangs up: the proxy answers
+	// 502 while most of the upload is still unread on the client connection.
+	// The rest must never be read as the next request.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var smuggled atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if req, err := http.ReadRequest(bufio.NewReader(c)); err == nil && req.URL.Path == "/smuggled" {
+				smuggled.Add(1)
+			}
+			_ = c.Close()
+		}
+	}()
+	defer wg.Wait()
+	defer func() { _ = ln.Close() }()
+	p := routeProxy(t, "http://"+ln.Addr().String(), config.Route{}, Options{})
+	front := httptest.NewServer(p.Handler())
+	defer front.Close()
+
+	inner := "GET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n"
+	b := strings.Repeat(inner, (260<<10)/len(inner))
+	req := "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: " + strconv.Itoa(len(b)) + "\r\n\r\n" + b +
+		"GET /second HTTP/1.1\r\nHost: x\r\n\r\n"
+	for i := 0; i < 10; i++ {
+		status, second := pipelined(t, front.Listener.Addr().String(), req)
+		if status != http.StatusBadGateway {
+			t.Fatalf("run %d: first answer %d, want 502", i, status)
+		}
+		if second != "" && !strings.HasPrefix(second, "502 ") {
+			t.Fatalf("run %d: second answer %q, want the connection closed or GET /second", i, second)
+		}
+	}
+	if n := smuggled.Load(); n != 0 {
+		t.Errorf("%d smuggled requests reached the upstream", n)
+	}
 }

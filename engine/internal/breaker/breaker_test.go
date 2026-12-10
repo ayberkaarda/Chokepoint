@@ -605,3 +605,150 @@ func TestStaleClosedFailureDoesNotExtendOpen(t *testing.T) {
 		t.Fatal("stale failure extended the open period")
 	}
 }
+
+func TestLateFailureAmendsSuccess(t *testing.T) {
+	b, _, _ := newTest(t)
+	for range 3 {
+		call(b, false)
+	}
+	d, _ := b.Allow()
+	d(Success)
+	d(LateFailure)
+	d(LateFailure) // amends once only
+	// 3 successes + 1 failure = 1/4; a second amend would make it 2/4 and trip.
+	if b.State() != Closed {
+		t.Fatal("the request was amended twice")
+	}
+	call(b, true) // 2/5
+	if b.State() != Closed {
+		t.Fatal("tripped at 2/5")
+	}
+	// 3/6 trips. Counting the amended request twice (3/7) would not.
+	call(b, true)
+	if b.State() != Open {
+		t.Fatalf("state = %v, want open", b.State())
+	}
+}
+
+func TestLateFailureConvertsItsOwnBucket(t *testing.T) {
+	b, c, _ := newTest(t)
+	d, _ := b.Allow()
+	d(Success)
+	c.Advance(2 * time.Second)
+	call(b, true)
+	// The success two buckets back becomes the failure: 2 requests, 2
+	// failures. Adding a new failed request instead would leave 3 requests.
+	d(LateFailure)
+	call(b, false)
+	if b.State() != Closed { // 3 requests: below MinRequests
+		t.Fatal("the late failure was counted as a request of its own")
+	}
+
+	// Once its bucket has left the window, the late failure counts as a
+	// failed request; no other request's success is converted.
+	b, c, _ = newTest(t)
+	d, _ = b.Allow()
+	d(Success)
+	c.Advance(11 * time.Second)
+	for range 3 {
+		call(b, false)
+	}
+	d(LateFailure) // 3 successes + 1 failure
+	call(b, true)  // 2/5; converting another success would make it 2/4
+	if b.State() != Closed {
+		t.Fatal("a late failure converted another request's success")
+	}
+}
+
+func TestLateFailureFromEarlierGenerationIgnored(t *testing.T) {
+	b, c, _ := newTest(t, WithProbes(1))
+	d, _ := b.Allow()
+	d(Success)
+	trip(t, b)
+	c.Advance(10 * time.Second)
+	call(b, false) // the probe closes the breaker
+	for range 3 {
+		call(b, false)
+	}
+	d(LateFailure) // admitted two generations ago
+	call(b, true)
+	call(b, true)
+	// 3 successes + 2 failures = 2/5. Counting the stale late failure in the
+	// new window would make it 3/6 and trip.
+	if b.State() != Closed {
+		t.Fatal("a late failure from an earlier closed period changed the new window")
+	}
+}
+
+func TestLateFailureLongAfterCloseIsAClosedFailure(t *testing.T) {
+	b, c, _ := newTest(t, WithProbes(1))
+	trip(t, b)
+	c.Advance(10 * time.Second)
+	d, ok := b.Allow()
+	if !ok {
+		t.Fatal("probe rejected")
+	}
+	d(Success) // a long stream's headers close the breaker
+	for range 3600 {
+		c.Advance(time.Second)
+		call(b, false)
+	}
+	d(LateFailure) // the stream breaks off an hour later
+	if b.State() != Closed {
+		t.Fatalf("state = %v: an hour-old probe reopened a healthy breaker", b.State())
+	}
+}
+
+func TestLateFailureAfterOtherOutcomes(t *testing.T) {
+	b, _, _ := newTest(t)
+	for _, first := range []Outcome{Failure, Ignore} {
+		d, _ := b.Allow()
+		d(first)
+		d(LateFailure) // ignored: only a success can be amended
+	}
+	d, _ := b.Allow()
+	d(LateFailure) // reported first: a plain failure
+	call(b, false)
+	call(b, false)
+	// Recorded: 2 failures + 2 successes = 2/4, the Ignore counts nothing.
+	if b.State() != Open {
+		t.Fatalf("state = %v, want open", b.State())
+	}
+}
+
+func TestLateFailureReopensHalfOpen(t *testing.T) {
+	for _, probes := range []int{1, 2} {
+		b, c, _ := newTest(t, WithProbes(probes))
+		trip(t, b)
+		c.Advance(10 * time.Second)
+		d, ok := b.Allow()
+		if !ok {
+			t.Fatal("probe rejected")
+		}
+		d(Success) // with one probe this closes the breaker
+		d(LateFailure)
+		if b.State() != Open {
+			t.Fatalf("probes %d: state = %v, want open", probes, b.State())
+		}
+	}
+}
+
+func TestLateFailureAgedOutKeepsTheSlotsLiveCounts(t *testing.T) {
+	b, c, _ := newTest(t)
+	d, _ := b.Allow()
+	d(Success)
+	c.Advance(10 * time.Second) // one full window: the same slot, a new bucket
+	for range 3 {
+		call(b, false)
+	}
+	// The success has left the window: a failed request of its own, and the
+	// three live successes sharing its slot must survive (3 + 1 failure).
+	d(LateFailure)
+	call(b, true)
+	call(b, false)
+	call(b, false)
+	// 5 successes + 2 failures = 2/7. Wiping the slot would leave 2/4 and trip.
+	if b.State() != Closed {
+		t.Fatal("the late failure wiped the live bucket in its old slot")
+	}
+}

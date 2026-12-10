@@ -123,6 +123,8 @@ func Capture(sink CaptureSink, bodyLimit int) Middleware {
 				status = StatusDropped
 			case ex.clientGone, status == 0 && errors.Is(r.Context().Err(), context.Canceled):
 				status = StatusClientClosedRequest
+			case ex.cut != 0: // the response broke off mid-stream
+				status = ex.cut
 			case status == 0:
 				status = http.StatusOK
 			}
