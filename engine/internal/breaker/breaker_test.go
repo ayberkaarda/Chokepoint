@@ -784,3 +784,46 @@ func TestAllowProbeEligibility(t *testing.T) {
 		t.Fatalf("state = %v after a slow successful probe, want closed", b.State())
 	}
 }
+
+// A streamed request is a half-open probe only after open_for without an
+// eligible probe, one at a time, and loses its slot (outcome ignored) after
+// its hold time.
+func TestAllowStreamedLastResort(t *testing.T) {
+	b, c, _ := newTest(t, WithProbes(2))
+	trip(t, b)
+	c.Advance(testCfg.OpenFor)
+	if _, ok := b.AllowStreamed(time.Second); ok {
+		t.Fatal("streamed request admitted as soon as the breaker went half-open")
+	}
+	c.Advance(testCfg.OpenFor - time.Millisecond)
+	if _, ok := b.AllowStreamed(time.Second); ok {
+		t.Fatal("streamed request admitted before open_for without eligible probes")
+	}
+	c.Advance(time.Millisecond)
+	stalled, ok := b.AllowStreamed(time.Second)
+	if !ok {
+		t.Fatal("streamed request refused after open_for without eligible probes")
+	}
+	if _, ok := b.AllowStreamed(time.Second); ok {
+		t.Fatal("a second streamed probe was admitted while one holds a slot")
+	}
+	// The hold is at least open_for (10s here).
+	c.Advance(testCfg.OpenFor)
+	next, ok := b.AllowStreamed(time.Second)
+	if !ok {
+		t.Fatal("expired streamed probe still holds its slot")
+	}
+	stalled(Failure)
+	if b.State() != HalfOpen {
+		t.Fatalf("late outcome of an expired streamed probe changed the state to %v", b.State())
+	}
+	next(Success)
+	last, ok := b.AllowStreamed(time.Second)
+	if !ok {
+		t.Fatal("settled streamed probe did not free the streamed slot")
+	}
+	last(Success)
+	if b.State() != Closed {
+		t.Fatalf("state = %v after two successful streamed probes, want closed", b.State())
+	}
+}

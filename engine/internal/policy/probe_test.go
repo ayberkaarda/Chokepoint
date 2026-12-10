@@ -310,3 +310,151 @@ func TestSmallBodiesAreProbes(t *testing.T) {
 		t.Fatalf("breaker %s after three successful POST probes, want closed", state)
 	}
 }
+
+// routesFixture serves the given routes (prefix -> upstream handler), each
+// with its own breaker (open_for 300ms), and trips every breaker.
+func routesFixture(t *testing.T, prefixes []string, handler http.HandlerFunc) (*httptest.Server, *Builder) {
+	t.Helper()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/fail") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		handler(w, r)
+	}))
+	t.Cleanup(up.Close)
+	var b strings.Builder
+	b.WriteString("routes:\n")
+	for _, p := range prefixes {
+		fmt.Fprintf(&b, "  - match: { path_prefix: %s }\n    upstream: %q\n    timeout: 2s\n    body_timeout: 2s\n    breaker: { error_rate: 0.5, min_requests: 2, open_for: 300ms }\n", p, up.URL)
+	}
+	cfg, err := config.Parse(strings.NewReader(b.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := New(Options{})
+	p := proxy.New(cfg, proxy.Options{Policies: pol, Stages: pol.Stages()})
+	srv := httptest.NewServer(p)
+	t.Cleanup(func() {
+		srv.Close()
+		p.CloseIdleConnections()
+	})
+	for _, pre := range prefixes {
+		for range 2 {
+			resp, err := http.Get(srv.URL + pre + "/fail")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+		}
+		if state, _, _ := pol.BreakerState(pre); state != "open" {
+			t.Fatalf("%s: breaker %s after two failures, want open", pre, state)
+		}
+	}
+	return srv, pol
+}
+
+// postUntilClosed sends one upload every 50 ms for up to limit and reports
+// whether the route's breaker closed.
+func postUntilClosed(t *testing.T, srv *httptest.Server, pol *Builder, prefix string, body func() *http.Request, limit time.Duration) (string, int, int) {
+	t.Helper()
+	start := time.Now()
+	ok, shed := 0, 0
+	for time.Since(start) < limit {
+		resp, err := http.DefaultClient.Do(body())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			ok++
+		} else {
+			shed++
+		}
+		if state, _, _ := pol.BreakerState(prefix); state == "closed" {
+			return state, ok, shed
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	state, _, _ := pol.BreakerState(prefix)
+	return state, ok, shed
+}
+
+// A route whose requests all stream their body (chunked, or longer than the
+// read-ahead limit) must still leave half-open: once no eligible probe came
+// for open_for, a streamed request is admitted as a probe, one at a time.
+func TestUploadOnlyRouteLeavesHalfOpen(t *testing.T) {
+	srv, pol := routesFixture(t, []string{"/chunked", "/large"}, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	})
+	chunked := func() *http.Request {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/chunked/up", io.NopCloser(strings.NewReader(strings.Repeat("c", 1024))))
+		req.ContentLength = -1
+		return req
+	}
+	large := func() *http.Request {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/large/up", strings.NewReader(strings.Repeat("l", 100<<10)))
+		return req
+	}
+	for prefix, mk := range map[string]func() *http.Request{"/chunked": chunked, "/large": large} {
+		state, ok, shed := postUntilClosed(t, srv, pol, prefix, mk, 4*time.Second)
+		t.Logf("%s only: ok=%d shed=%d breaker=%s", prefix, ok, shed, state)
+		if state != "closed" {
+			t.Errorf("%s: breaker %s with only streamed uploads, want closed", prefix, state)
+		}
+	}
+}
+
+// Trickled uploads that announce 64 KiB but send almost nothing must not use
+// up the read-ahead budget: it counts the bytes received, per route.
+func TestProbeBudgetNotStarvedByTrickles(t *testing.T) {
+	srv, pol := routesFixture(t, []string{"/a", "/b"}, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	})
+	time.Sleep(350 * time.Millisecond) // open_for elapsed
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	defer func() {
+		close(stop)
+		wg.Wait()
+	}()
+	for range 256 {
+		conn, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.WriteString(conn, "POST /a/up HTTP/1.1\r\nHost: x\r\nContent-Length: 65536\r\n\r\nx")
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { _ = conn.Close() }()
+			tk := time.NewTicker(200 * time.Millisecond)
+			defer tk.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-tk.C:
+					if _, err := conn.Write([]byte("x")); err != nil {
+						return
+					}
+				}
+			}
+		}()
+	}
+	time.Sleep(200 * time.Millisecond)
+	for _, prefix := range []string{"/a", "/b"} {
+		state, ok, shed := postUntilClosed(t, srv, pol, prefix, func() *http.Request {
+			req, _ := http.NewRequest(http.MethodPost, srv.URL+prefix+"/up", strings.NewReader(strings.Repeat("p", 1024)))
+			return req
+		}, 3*time.Second)
+		t.Logf("%s with 256 trickled 64 KiB uploads on /a: ok=%d shed=%d breaker=%s", prefix, ok, shed, state)
+		if state != "closed" {
+			t.Errorf("%s: breaker %s, want closed", prefix, state)
+		}
+	}
+}
