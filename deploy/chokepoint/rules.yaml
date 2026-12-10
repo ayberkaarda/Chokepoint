@@ -5,6 +5,7 @@ upstreams:
   slow:      { url: "http://upstream-slow:9002" }
   flaky:     { url: "http://upstream-flaky:9003" }
   degrading: { url: "http://upstream-degrading:9004" }
+  tail:      { url: "http://upstream-tail:9005" }
 
 # Policies enforced since P2:
 #   rate_limit  429 + Retry-After when exceeded. sliding_window is shared by all
@@ -20,6 +21,15 @@ upstreams:
 #               answered by the proxy, the upstream is not contacted
 #   drop        { type: drop, probability: 0.01 } closes the connection
 #               without an answer (recorded as 444)
+# Retries and hedging (since M7) act inside forwarding: the stages above see
+# one request and its final answer.
+#   retry       { attempts: 3, budget_ratio: 0.1, min_per_second: 5,
+#                 on: [connect_error, 502, 503, 504], backoff: 25ms }
+#               retries capped at 10% of successful requests (plus 5/s) over
+#               10s; non-idempotent requests only after connect_error
+#   hedge       { after: p95, max_extra: 1, budget_ratio: 0.05 }
+#               one extra copy of a GET/HEAD/... without a body when no
+#               headers arrived after the route's p95; first answer wins
 routes:
   # Demo step 2: inject 300 ms on 10% of /orders with PUT /rules, for example
   #   faults: [{ type: delay, ms: 300, probability: 0.1 }]
@@ -56,6 +66,16 @@ routes:
   - match: { path_prefix: /reports }
     upstream: degrading
     breaker: { error_rate: 0.6, min_requests: 50, open_for: 15s }
+
+  # Hedging demo: the tail upstream answers in 10 ms except 2% of requests
+  # that take 300 ms. Hedged after the route's p95, those requests are
+  # answered by their copy, so p99 drops from about 300 ms to about 25 ms
+  # for a few percent of extra upstream load (docs/benchmarks/m7-hedging.md).
+  # Failed attempts are retried within a budget.
+  - match: { path_prefix: /catalog, method: [GET, HEAD] }
+    upstream: tail
+    hedge: { after: p95, max_extra: 1, budget_ratio: 0.05 }
+    retry: { attempts: 2, budget_ratio: 0.1, min_per_second: 5, on: [connect_error, 502, 503, 504] }
 
   # Fallback: anything else goes to the healthy upstream.
   - match: { path_prefix: / }

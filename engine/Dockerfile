@@ -34,6 +34,6 @@ RUN addgroup -S chokepoint && adduser -S -G chokepoint -H -s /sbin/nologin choke
     install -d -o chokepoint -g chokepoint -m 0750 /var/lib/chokepoint
 COPY --from=build /out/chokepoint /out/upstream /usr/local/bin/
 USER chokepoint
-EXPOSE 8080 8081 9001 9002 9003 9004
+EXPOSE 8080 8081 9001 9002 9003 9004 9005
 ENTRYPOINT []
 CMD ["/usr/local/bin/chokepoint"]
