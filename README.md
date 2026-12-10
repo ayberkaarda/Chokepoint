@@ -205,10 +205,10 @@ The data plane on `:8080` routes by [`deploy/chokepoint/rules.yaml`](deploy/chok
 | `prometheus` | 9090 | `GET /-/ready` |
 | `tempo` | 3200 | `GET /ready` |
 | `otel-collector` | 4317 (gRPC), 4318 (HTTP), 13133 (health) | `GET :13133/` |
-| `redis` | 6379 | `redis-cli ping` |
+| `redis`, password required | 6379 | `redis-cli ping` (with `REDISCLI_AUTH`) |
 | `upstream-healthy`, `-slow`, `-flaky`, `-degrading`, `-tail` | 9001 to 9005 | `GET /healthz` |
 
-Every port except the data plane is published on loopback only. Grafana lets anonymous visitors in as Viewer for the local demo (a Viewer can read every trace and metric, including paths and client addresses); its admin password comes from `GRAFANA_ADMIN_PASSWORD` or is generated at random on every start. Before publishing Grafana or the dashboard beyond loopback, set `CHOKEPOINT_ADMIN_TOKEN`, `GF_AUTH_ANONYMOUS_ENABLED=false` and `GF_AUTH_DISABLE_LOGIN_FORM=false`, and put an authenticating proxy in front.
+Every port except the data plane is published on loopback only. Grafana lets anonymous visitors in as Viewer for the local demo (a Viewer can read every trace and metric, including paths and client addresses); its admin password comes from `GRAFANA_ADMIN_PASSWORD` or is generated at random on every start. Redis requires a password: `REDIS_PASSWORD` when set, otherwise a random one generated on the first start and kept in the `redis-auth` volume, which only Redis and the proxy mount (`docker compose -f deploy/docker-compose.yml exec redis cat /run/redis-auth/password` shows it; `down -v` discards it). Before publishing Grafana or the dashboard beyond loopback, set `CHOKEPOINT_ADMIN_TOKEN`, `GF_AUTH_ANONYMOUS_ENABLED=false` and `GF_AUTH_DISABLE_LOGIN_FORM=false`, and put an authenticating proxy in front.
 
 ## Building from source
 

@@ -205,10 +205,10 @@ scripts/trace-check.sh   # Tempo'ya kadar izlenen bir istek, Grafana panosu, exe
 | `prometheus` | 9090 | `GET /-/ready` |
 | `tempo` | 3200 | `GET /ready` |
 | `otel-collector` | 4317 (gRPC), 4318 (HTTP), 13133 (sağlık) | `GET :13133/` |
-| `redis` | 6379 | `redis-cli ping` |
+| `redis`, parola gerekir | 6379 | `redis-cli ping` (`REDISCLI_AUTH` ile) |
 | `upstream-healthy`, `-slow`, `-flaky`, `-degrading`, `-tail` | 9001 ile 9005 arası | `GET /healthz` |
 
-Veri düzlemi dışındaki her port yalnızca loopback üzerinde yayımlanır. Grafana yerel demo için anonim ziyaretçileri Viewer olarak alır (bir Viewer yollar ve istemci adresleri dahil her izi ve metriği okuyabilir); yönetici parolası `GRAFANA_ADMIN_PASSWORD` değişkeninden gelir, yoksa her başlangıçta rastgele üretilir. Grafana'yı ya da panoyu loopback dışına açmadan önce `CHOKEPOINT_ADMIN_TOKEN`, `GF_AUTH_ANONYMOUS_ENABLED=false` ve `GF_AUTH_DISABLE_LOGIN_FORM=false` ayarlayın ve önüne kimlik doğrulayan bir vekil koyun.
+Veri düzlemi dışındaki her port yalnızca loopback üzerinde yayımlanır. Grafana yerel demo için anonim ziyaretçileri Viewer olarak alır (bir Viewer yollar ve istemci adresleri dahil her izi ve metriği okuyabilir); yönetici parolası `GRAFANA_ADMIN_PASSWORD` değişkeninden gelir, yoksa her başlangıçta rastgele üretilir. Redis parola ister: ayarlıysa `REDIS_PASSWORD`, değilse ilk başlangıçta rastgele üretilip yalnızca Redis ile vekilin bağladığı `redis-auth` biriminde tutulan bir parola (`docker compose -f deploy/docker-compose.yml exec redis cat /run/redis-auth/password` gösterir; `down -v` siler). Grafana'yı ya da panoyu loopback dışına açmadan önce `CHOKEPOINT_ADMIN_TOKEN`, `GF_AUTH_ANONYMOUS_ENABLED=false` ve `GF_AUTH_DISABLE_LOGIN_FORM=false` ayarlayın ve önüne kimlik doğrulayan bir vekil koyun.
 
 ## Kaynaktan derleme
 
