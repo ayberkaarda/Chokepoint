@@ -231,9 +231,9 @@ func (a *attempt) finish(state string, withResult bool) {
 	}
 	a.ended.Do(func() {
 		if withResult {
-			endClientSpan(a.span, a.resp, a.err, state)
+			endClientSpan(a.span, a.ctx, a.resp, a.err, state)
 		} else {
-			endClientSpan(a.span, nil, nil, state)
+			endClientSpan(a.span, a.ctx, nil, nil, state)
 		}
 	})
 }

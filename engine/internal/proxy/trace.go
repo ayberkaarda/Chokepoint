@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -52,6 +53,40 @@ const (
 	AttemptLost      = "lost"      // it finished, but another attempt's answer was used
 	AttemptCancelled = "cancelled" // still in flight when another attempt won
 )
+
+// standardMethods are the methods used verbatim in span names; any other
+// token becomes OTHER, so a client cannot mint a span name per request.
+var standardMethods = map[string]bool{
+	"GET": true, "HEAD": true, "POST": true, "PUT": true, "DELETE": true,
+	"CONNECT": true, "OPTIONS": true, "TRACE": true, "PATCH": true,
+}
+
+// spanMethod is the method as used in a span name.
+func spanMethod(m string) string {
+	if standardMethods[m] {
+		return m
+	}
+	return "OTHER"
+}
+
+// methodAttrs are the method attributes of a span (OpenTelemetry semantic
+// conventions: _OTHER plus the original for a non-standard method).
+func methodAttrs(m string) []attribute.KeyValue {
+	if standardMethods[m] {
+		return []attribute.KeyValue{attribute.String("http.request.method", m)}
+	}
+	return []attribute.KeyValue{
+		attribute.String("http.request.method", "_OTHER"),
+		attribute.String("http.request.method_original", m),
+	}
+}
+
+func cancelReason(ctx context.Context) string {
+	if errors.Is(context.Cause(ctx), errDiscarded) {
+		return "discarded"
+	}
+	return "client_gone"
+}
 
 // propagator injects the W3C traceparent of each upstream attempt.
 var propagator propagation.TextMapPropagator = propagation.TraceContext{}
@@ -123,9 +158,8 @@ func NoteFault(ctx context.Context, kind string) {
 func (p *Proxy) traced(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := propagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
-		kv := make([]attribute.KeyValue, 0, 7)
+		kv := append(make([]attribute.KeyValue, 0, 8), methodAttrs(r.Method)...)
 		kv = append(kv,
-			attribute.String("http.request.method", r.Method),
 			attribute.String("url.path", r.URL.EscapedPath()),
 			attribute.String("server.address", r.Host),
 			attribute.String("network.protocol.version", protoVersion(r)),
@@ -141,7 +175,7 @@ func (p *Proxy) traced(next http.Handler) http.Handler {
 		if ua := r.UserAgent(); ua != "" {
 			kv = append(kv, attribute.String("user_agent.original", ua))
 		}
-		ctx, span := p.tracer.Start(ctx, r.Method+" proxy", trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(kv...))
+		ctx, span := p.tracer.Start(ctx, spanMethod(r.Method)+" proxy", trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(kv...))
 		defer span.End()
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
@@ -167,7 +201,7 @@ func finishServerSpan(r *http.Request, ex *exchange, route string, code int) {
 	if !s.IsRecording() {
 		return
 	}
-	s.SetName(r.Method + " " + route)
+	s.SetName(spanMethod(r.Method) + " " + route)
 	kv := []attribute.KeyValue{
 		attribute.String("http.route", route),
 		AttrRoute.String(route),
@@ -227,19 +261,19 @@ func (p *Proxy) startClientSpan(ctx context.Context, rt *Route, out *http.Reques
 	if p.tracer == nil {
 		return nil
 	}
-	name := out.Method
-	if rt != nil && rt.Pool != nil {
-		if up := rt.Pool.Name(); up != "" {
-			name += " " + up
-		}
+	name := spanMethod(out.Method)
+	// The upstream's name from the rules, or for an inline URL its scheme
+	// and host: never the raw URL, which may carry credentials.
+	if up := upstreamLabel(&exchange{route: rt, target: out.URL}); up != "" {
+		name += " " + up
 	}
-	kv := []attribute.KeyValue{
-		attribute.String("http.request.method", out.Method),
+	kv := append(make([]attribute.KeyValue, 0, 8), methodAttrs(out.Method)...)
+	kv = append(kv,
 		attribute.String("server.address", out.URL.Hostname()),
 		// The query is left out: it may carry credentials.
 		attribute.String("url.full", (&url.URL{Scheme: out.URL.Scheme, Host: out.URL.Host, Path: out.URL.Path, RawPath: out.URL.RawPath}).String()),
 		AttrAttempt.Int(n),
-	}
+	)
 	if _, port, err := net.SplitHostPort(out.URL.Host); err == nil {
 		if v, err := strconv.Atoi(port); err == nil {
 			kv = append(kv, attribute.Int("server.port", v))
@@ -249,22 +283,34 @@ func (p *Proxy) startClientSpan(ctx context.Context, rt *Route, out *http.Reques
 		kv = append(kv, AttrHedge.Bool(true))
 	}
 	sctx, span := p.tracer.Start(ctx, name, trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(kv...))
+	// The client's tracestate goes upstream only as part of a trace context
+	// the proxy accepted: Inject writes it back from the span context, which
+	// holds it only when the inbound traceparent was valid.
+	out.Header.Del("Tracestate")
 	propagator.Inject(sctx, propagation.HeaderCarrier(out.Header))
 	return span
 }
 
 // endClientSpan records an attempt's result on its span (nil when tracing
-// is off) and ends it. state is an attempt outcome or "".
-func endClientSpan(span trace.Span, resp *http.Response, err error, state string) {
+// is off) and ends it. ctx is the attempt's context, whose cause tells a
+// route timeout from a cancellation; state is an attempt outcome or "".
+func endClientSpan(span trace.Span, ctx context.Context, resp *http.Response, err error, state string) {
 	if span == nil {
 		return
 	}
 	if state != "" {
 		span.SetAttributes(AttrAttemptState.String(state))
 	}
+	if err != nil && errors.Is(context.Cause(ctx), errUpstreamTimeout) {
+		err = errUpstreamTimeout
+	}
 	switch {
 	case state == AttemptCancelled:
 		// Cancelled on purpose: not an error of the upstream.
+	case errors.Is(err, context.Canceled):
+		// The client left (or the attempt was discarded): not an error of
+		// the upstream either; the span says so with an event.
+		span.AddEvent("cancelled", trace.WithAttributes(attribute.String("reason", cancelReason(ctx))))
 	case err != nil:
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())

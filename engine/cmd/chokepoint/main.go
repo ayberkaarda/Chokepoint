@@ -404,7 +404,7 @@ func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Durati
 	api := admin.New(store, st, admin.Options{
 		Token: ac.token, Hosts: ac.hosts, MaxClients: ac.wsClients, OriginPatterns: ac.origins,
 		Unmatched: proxy.UnmatchedRoute, Log: log,
-		Captures: captures, Replay: p, ReplayBodyLimit: cc.bodyLimit,
+		Captures: captures, Replay: p.Handler(), ReplayBodyLimit: cc.bodyLimit,
 		Loadgen: lg, Breakers: pol.BreakerState,
 	})
 	return server.Run(ctx, log, grace,

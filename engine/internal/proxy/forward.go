@@ -110,7 +110,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 	if span != nil {
 		// The client span ends once the answer has been relayed (or the
 		// tunnel closed), so it covers the response body too.
-		defer endClientSpan(span, resp, err, "")
+		defer endClientSpan(span, ctx, resp, err, "")
 	}
 	if err != nil {
 		p.upstreamError(ctx, w, r, body, target.Host, err)

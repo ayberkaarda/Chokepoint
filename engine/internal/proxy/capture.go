@@ -92,8 +92,11 @@ func Capture(sink CaptureSink, bodyLimit int) Middleware {
 				if len(ex.faults) > 0 {
 					e.Fault = strings.Join(ex.faults, ",")
 				}
-				if sc := trace.SpanContextFromContext(r.Context()); sc.IsValid() {
-					e.TraceID = sc.TraceID().String()
+				// Only a trace that is recorded: an unsampled one (the client
+				// may send any trace ID with the sampled flag off) exists
+				// nowhere to link to.
+				if s := trace.SpanFromContext(r.Context()); s.IsRecording() {
+					e.TraceID = s.SpanContext().TraceID().String()
 				}
 				if rp != nil {
 					e.ReplayOf = rp.Of
