@@ -263,6 +263,21 @@ The proxy reads flags or the environment (`chokepoint -h` lists every flag):
 
 With capture on and no admin token, as in the Compose demo, anything that can reach the admin address can read the captures: set `CHOKEPOINT_ADMIN_TOKEN` when the traffic matters. The dashboard reaches the admin API through `CHOKEPOINT_ADMIN_URL` and the same token.
 
+The dashboard (`web`) reads its own environment:
+
+| Variable | Meaning |
+|---|---|
+| `CHOKEPOINT_ADMIN_URL` | Admin API address (`http://127.0.0.1:8081`; `http://proxy:8081` in the image) |
+| `CHOKEPOINT_ADMIN_TOKEN` | Added server-side to every admin call, never sent to the browser. Withheld, with an error in the log, while the server listens beyond loopback and neither `CHOKEPOINT_WEB_HOSTS` nor `CHOKEPOINT_WEB_ORIGINS` is set: the dashboard's own checks stop browsers, not programs that send `Host: localhost` |
+| `HOSTNAME`, `PORT` | Listen address and port. `pnpm start` and `pnpm dev` listen on `127.0.0.1` unless `-H` names another address; the standalone server and the image listen on `0.0.0.0` |
+| `CHOKEPOINT_WEB_HOSTS` | Host names answered besides `localhost`, `127.0.0.1` and `::1` (`*.example.com` patterns allowed; `*`, single-label and public-suffix wildcards are refused) |
+| `CHOKEPOINT_WEB_ORIGINS` | Public origins browsers use behind a reverse proxy that rewrites `Host` |
+| `CHOKEPOINT_WEB_IN_CONTAINER` | Set to `1` by the image: in a container the port mapping decides who can reach the server, so the loopback condition above does not apply. Compose publishes `127.0.0.1:3000` only |
+| `CHOKEPOINT_PROMETHEUS_URL` | Optional: limiter, fault, breaker, retry and hedge figures on the flow canvas |
+| `CHOKEPOINT_PROXY_URL` | The data-plane address "Copy as curl" targets (never the captured `Host`) |
+
+Relayed admin reads need `Sec-Fetch-Site: same-origin` or `none`; a client that sends no `Sec-Fetch-Site` is served on a loopback `Host` only. Writes need a same-origin request with a JSON body. "Copy as curl" offers a bash command (sh, bash, zsh) and a PowerShell command (`curl.exe`); neither is meant for cmd.exe.
+
 ## Testing and quality gates
 
 | Gate | Command | What it runs |
