@@ -302,7 +302,11 @@ func TestAttemptsBound(t *testing.T) {
 		Hedge: &config.Hedge{After: "5ms", MaxExtra: 2, BudgetRatio: 1},
 	}
 	p, _ := resProxy(t, []string{up.URL}, rule, Options{})
-	p.Table().Routes()[0].res.hedgeBudget.Deposit() // the request deposits one token: room for both hedges
+	// A warm hedge budget, so that only the first-round rule limits hedges
+	// (each retry round would otherwise add max_extra more).
+	for range 50 {
+		p.Table().Routes()[0].res.hedgeBudget.Deposit()
+	}
 	front := httptest.NewServer(p.Handler())
 	defer front.Close()
 	resp, _ := get(t, front, "/")
@@ -338,5 +342,45 @@ func TestHedgeDelaySourceIsUpstreamAnswers(t *testing.T) {
 	q, count := p.upstreamLatency.Quantile(id, hedgeWindow, 0.5)
 	if count != up.hits.Load() || count != 10 || q < 14*time.Millisecond {
 		t.Errorf("source: %d samples (upstream answered %d), p50 %v; want 10 samples of about 15ms", count, up.hits.Load(), q)
+	}
+}
+
+// TestCancelledLoserFeedsHedgeDelay: a loser cancelled in flight is recorded
+// with the time it had waited, so slow answers stay in the percentile.
+func TestCancelledLoserFeedsHedgeDelay(t *testing.T) {
+	up := countedUpstream(t, func(n int64, _ http.ResponseWriter, r *http.Request) {
+		if n == 1 {
+			<-r.Context().Done()
+		}
+	})
+	p, _ := resProxy(t, []string{up.URL}, config.Route{Hedge: &config.Hedge{After: "40ms", BudgetRatio: 1}}, Options{})
+	front := httptest.NewServer(p.Handler())
+	defer front.Close()
+	if resp, _ := get(t, front, "/"); resp.Header.Get(AttemptsHeader) != "2" {
+		t.Fatalf("attempts %q, want a hedged race", resp.Header.Get(AttemptsHeader))
+	}
+	time.Sleep(1100 * time.Millisecond) // the engine answers complete seconds
+	q, n := p.upstreamLatency.Quantile(p.Table().Routes()[0].ID(), hedgeWindow, 1)
+	if n != 2 || q < 35*time.Millisecond {
+		t.Errorf("source: %d samples, max %v; want 2 (winner and cancelled loser), the loser at >= 40ms", n, q)
+	}
+}
+
+// TestNoLatencyRecordedForRemovedRoute: an attempt that finishes after a
+// reload removed its route does not bring the forgotten entry back.
+func TestNoLatencyRecordedForRemovedRoute(t *testing.T) {
+	cfg := func(prefix string) *config.Config {
+		return &config.Config{Routes: []config.Route{{Match: config.Match{PathPrefix: prefix}, Upstream: "http://a:1",
+			Hedge: &config.Hedge{After: "p95"}}}}
+	}
+	p := New(cfg("/a"), Options{})
+	old := p.Table().Routes()[0]
+	p.recordLatency(old, 200, time.Millisecond)
+	p.SetConfig(cfg("/b"))
+	p.recordLatency(old, 200, time.Millisecond) // a late attempt of the removed route
+	for _, r := range p.upstreamLatency.Routes() {
+		if r == old.ID() {
+			t.Errorf("removed route %q is back in the hedge latency source", r)
+		}
 	}
 }
