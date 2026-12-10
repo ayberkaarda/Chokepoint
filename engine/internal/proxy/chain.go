@@ -41,7 +41,7 @@ type exchange struct {
 	route      *Route
 	upgraded   bool // the connection was hijacked for a protocol switch (101)
 	clientGone bool // forwarding failed because the client went away
-	cut        bool // the upstream body failed after the response headers were relayed
+	cut        int  // the status recorded for a response that broke off after its headers were relayed (0: none)
 	local      bool // the proxy refused the request itself (shutting down, no hijack)
 	dropped    bool // a fault closed the client connection without an answer
 	// Filled by forward for the capture stage.
@@ -89,11 +89,12 @@ func MarkDropped(ctx context.Context) {
 }
 
 // ResponseCut reports whether the response for the request carrying ctx was
-// cut short: the upstream body failed after the status had been relayed. The
-// request is recorded as a 502 and the client connection is aborted.
+// cut short after its status had been relayed. The client connection is
+// aborted; the request is recorded as a 502 when the upstream body failed,
+// or as a local 408 or 400 (see LocalRefusal) when the client's body did.
 func ResponseCut(ctx context.Context) bool {
 	if ex := exchangeFrom(ctx); ex != nil {
-		return ex.cut
+		return ex.cut != 0
 	}
 	return false
 }
@@ -107,9 +108,10 @@ func Dropped(ctx context.Context) bool {
 }
 
 // observe is the outermost stage: it records the status, duration and route of
-// every request once the rest of the chain is done. A response whose upstream
-// body failed mid-stream is recorded as a 502, and only then is the client
-// connection aborted, so the client sees the failure instead of a clean end.
+// every request once the rest of the chain is done. A response cut mid-stream
+// is recorded with the status of its cause (502, or 408 or 400 for the
+// client's body), and only then is the client connection aborted, so the
+// client sees the failure instead of a clean end.
 func (p *Proxy) observe(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -129,8 +131,8 @@ func (p *Proxy) observe(next http.Handler) http.Handler {
 			// written before it did. A response that was delivered in full keeps
 			// its status even if the client closed right after it.
 			code = StatusClientClosedRequest
-		case ex.cut:
-			code = http.StatusBadGateway
+		case ex.cut != 0:
+			code = ex.cut
 		}
 		name := UnmatchedRoute
 		if ex.route != nil {
@@ -155,7 +157,7 @@ func (p *Proxy) observe(next http.Handler) http.Handler {
 			p.log.DebugContext(r.Context(), "request", "method", r.Method, "path", r.URL.Path,
 				"route", name, "code", code, "duration_ms", elapsed.Milliseconds())
 		}
-		if ex.cut && replayFrom(r.Context()) == nil {
+		if ex.cut != 0 && replayFrom(r.Context()) == nil {
 			abortResponse(w)
 		}
 	})
@@ -242,11 +244,11 @@ func (ex *exchange) setError(err error) {
 	}
 }
 
-// markCut records that the upstream body failed after the response headers
-// were relayed.
-func (ex *exchange) markCut() {
+// markCut records that the response broke off after its headers were
+// relayed, and the status to record for it.
+func (ex *exchange) markCut(status int) {
 	if ex != nil {
-		ex.cut = true
+		ex.cut = status
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -98,6 +99,12 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 	case r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0:
 		out.Body = nil
 	default:
+		// Full duplex: an upstream may answer before it has read the whole
+		// body. Without it, net/http drains and closes the client's body as
+		// soon as the response headers go out, under the transport that is
+		// still streaming it upstream: the upload is cut and the transport
+		// drops the upstream connection, cutting the response too.
+		_ = http.NewResponseController(w).EnableFullDuplex()
 		body = newClientBody(w, r.Body, rt.BodyTimeout, ht.restart)
 		out.Body = body
 	}
@@ -119,7 +126,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
-	p.writeResponse(w, r, resp, ex)
+	p.writeResponse(w, r, resp, ex, body)
 }
 
 // outboundHeader returns the header sent upstream: the client's header
@@ -174,8 +181,9 @@ func outbound(ctx context.Context, r *http.Request, target *url.URL, h http.Head
 
 // writeResponse relays the upstream response: headers without hop-by-hop
 // fields and the proxy's own markers, the status, the body (streamed) and
-// the trailers.
-func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, ex *exchange) {
+// the trailers. body is the client's request body while it is still being
+// streamed upstream (nil when there is none or it was read in advance).
+func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, ex *exchange, body *clientBody) {
 	removeHopHeaders(resp.Header)
 	stripProxyMarkers(resp.Header)
 	h := w.Header()
@@ -191,16 +199,21 @@ func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http
 		ex.setError(err)
 		var cut cutError
 		switch {
+		// The status is already on its way: observe records the cut and
+		// aborts the client connection once the other stages are done. A
+		// failure of the client's own body (which makes the transport drop
+		// the upstream connection) is the client's fault, not the upstream's;
+		// a stalled body also cancels the request context, so it comes first.
+		case body != nil && body.timedOut.Load():
+			p.cutResponse(r, ex, err, http.StatusRequestTimeout)
+			return
 		case r.Context().Err() != nil:
 			ex.markClientGone()
+		case body != nil && body.failed.Load():
+			p.cutResponse(r, ex, err, http.StatusBadRequest)
+			return
 		case errors.As(err, &cut):
-			// The status is already on its way: observe records a 502 and
-			// aborts the client connection once the other stages are done.
-			ex.markCut()
-			span := trace.SpanFromContext(r.Context())
-			span.RecordError(err)
-			span.SetStatus(codes.Error, "upstream response cut")
-			p.log.WarnContext(r.Context(), "upstream response cut", "err", err)
+			p.cutResponse(r, ex, err, http.StatusBadGateway)
 			return // no trailers: the body did not end
 		default:
 			p.log.WarnContext(r.Context(), "copy response", "err", err)
@@ -211,6 +224,22 @@ func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http
 	for k, vs := range resp.Trailer {
 		h[k] = vs
 	}
+}
+
+// cutResponse records a response that broke off after its status was relayed:
+// status is what the request is recorded as (502 for the upstream's fault,
+// 408 or 400, marked local, for the client's body).
+func (p *Proxy) cutResponse(r *http.Request, ex *exchange, err error, status int) {
+	if status != http.StatusBadGateway {
+		ex.markLocal()
+	}
+	ex.markCut(status)
+	span := trace.SpanFromContext(r.Context())
+	span.RecordError(err)
+	span.SetStatus(codes.Error, "response cut")
+	// The span's HTTP status is the one relayed; this is the one recorded.
+	span.SetAttributes(attribute.Int("chokepoint.recorded_status", status))
+	p.log.WarnContext(r.Context(), "response cut", "err", err, "recorded_status", status)
 }
 
 func (p *Proxy) upstreamError(ctx context.Context, w http.ResponseWriter, r *http.Request, body *clientBody, host string, err error) {
