@@ -44,8 +44,9 @@
 // Every report carries a breaking point: the knee of goodput over offered
 // rate (the first second whose goodput, smoothed over 3 s, falls below 90 %
 // of the offered rate shifted by the unloaded latency and stays there for
-// 5 s of the same stage, after at least 3 s that kept up) with a confidence, and with an SLO the highest offered rate held for
-// sustain_s seconds within it. No knee is claimed on too little data (see
+// 5 consecutive seconds, after at least 3 s that kept up) with a
+// confidence, and with an SLO the highest offered rate held for sustain_s
+// seconds within it. No knee is claimed on too little data (see
 // docs/adr/0007-breaking-point-detection.md). The JSON shape is documented
 // in docs/api.md.
 package loadgen

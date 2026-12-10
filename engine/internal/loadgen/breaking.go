@@ -36,6 +36,9 @@ const (
 	bpMinLag = 0.1
 	// bpMaxLag caps the compensated latency, in seconds.
 	bpMaxLag = 30.0
+	// bpMinLagSeconds is the fewest seconds that kept up the lag is
+	// estimated from.
+	bpMinLagSeconds = 3
 )
 
 // Confidence levels of a breaking point.
@@ -123,6 +126,7 @@ type bpSecond struct {
 	good           float64
 	p50            float64 // median latency, ms
 	hasP50         bool
+	errRate        float64
 	value          float64 // the SLO percentile, ms
 	hasValue       bool
 	expected       float64 // offered shifted by the lag
@@ -149,6 +153,7 @@ func bpSeconds(rep *Report, value func(i int) (float64, bool)) []bpSecond {
 		if p.Responses > 0 {
 			s.p50, s.hasP50 = p.Latency.P50, true
 		}
+		s.errRate = p.ErrorRate
 		if value != nil {
 			s.value, s.hasValue = value(i)
 		}
@@ -202,24 +207,33 @@ func round1(v float64) float64 { return math.Round(v*10) / 10 }
 func round3(v float64) float64 { return math.Round(v*1000) / 1000 }
 
 // unloadedLag estimates the latency at low load, in seconds: the 10th
-// percentile of the per-second median latencies of open-model seconds.
-// Below bpMinLag it is 0.
+// percentile of the per-second median latencies of the open-model seconds
+// that kept up (at most 1 % errors and at least half the offered count
+// answered well; a lagged ramp delivers less than its own second's offered
+// count, an overloaded target far less). With fewer than bpMinLagSeconds
+// such seconds, or below bpMinLag, it is 0. The shift never drops more
+// than a quarter of the open seconds.
 func unloadedLag(secs []bpSecond) float64 {
 	var p50 []float64
+	open := 0
 	for _, s := range secs {
-		if s.open && s.hasP50 {
+		if !s.open {
+			continue
+		}
+		open++
+		if s.hasP50 && s.errRate <= 0.01 && s.good >= 0.5*s.offered {
 			p50 = append(p50, s.p50)
 		}
 	}
-	if len(p50) == 0 {
+	if len(p50) < bpMinLagSeconds {
 		return 0
 	}
 	slices.Sort(p50)
-	lag := p50[len(p50)/10] / 1000
+	lag := min(p50[len(p50)/10]/1000, bpMaxLag, float64(open)/4)
 	if lag < bpMinLag {
 		return 0
 	}
-	return math.Round(min(lag, bpMaxLag)*1000) / 1000
+	return math.Round(lag*1000) / 1000
 }
 
 // shift sets each second's expected goodput: the offered requests whose
@@ -290,14 +304,15 @@ func detectBreakingPoint(secs []bpSecond, slo *SLO) *BreakingPoint {
 		bp.PeakGoodputRPS = max(bp.PeakGoodputRPS, round1(smoothGood[i]))
 	}
 
-	// confirmed: bpConfirmS consecutive seconds of the same stage from i on,
-	// all short.
+	// confirmed: bpConfirmS consecutive elapsed seconds from i on, all
+	// short (a gap, such as a closed stage between two open ones, breaks
+	// the run).
 	confirmed := func(i int) bool {
 		if i+bpConfirmS > len(open) {
 			return false
 		}
 		for j := i; j < i+bpConfirmS; j++ {
-			if ratio[j] >= bpThreshold || open[j].t-open[i].t != j-i || open[j].stage != open[i].stage {
+			if ratio[j] >= bpThreshold || open[j].t-open[i].t != j-i {
 				return false
 			}
 		}
@@ -312,7 +327,7 @@ func detectBreakingPoint(secs []bpSecond, slo *SLO) *BreakingPoint {
 			continue
 		}
 		if !confirmed(i) {
-			if i+bpConfirmS > len(open) && allBelow(ratio[i:]) && healthy >= bpMinBaseline {
+			if i+bpConfirmS > len(open) && allBelow(ratio[i:]) && healthy >= bpMinBaseline && open[len(open)-1].t-open[i].t == len(open)-1-i {
 				bp.Reason = fmt.Sprintf("goodput fell short of the offered rate only in the last %d s of the run; %d s are needed to confirm a knee", len(open)-i, bpConfirmS)
 				return bp
 			}
@@ -327,7 +342,17 @@ func detectBreakingPoint(secs []bpSecond, slo *SLO) *BreakingPoint {
 			warmup, healthy, lastOK, from = open[i].t, 0, 0, i+1
 			continue
 		}
-		bp.setKnee(open, ratio, smoothGood, i, healthy, lastOK, warmup)
+		// The smoothed window reaches one second ahead, so the run can start
+		// on the last second that still kept up (the end of a step before a
+		// higher one). The knee is the run's first second that was short by
+		// itself; the seconds before it kept up.
+		k := i
+		for k < i+bpConfirmS-1 && open[k].good >= bpThreshold*open[k].expected {
+			healthy++
+			lastOK = max(lastOK, open[k].expected)
+			k++
+		}
+		bp.setKnee(open, ratio, smoothGood, k, healthy, lastOK, warmup)
 		return bp
 	}
 	if healthy < bpMinBaseline {
