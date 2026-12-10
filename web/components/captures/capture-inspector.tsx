@@ -10,7 +10,7 @@ import {
   Skeleton,
 } from "@/components/ui/ui";
 import type { CaptureDetail, HeaderMap, RulesVersion } from "@/lib/api/types";
-import { toCurl } from "@/lib/captures/curl";
+import { toCurl, type CurlShell } from "@/lib/captures/curl";
 import { parseJson } from "@/lib/captures/jsonlines";
 import { header, statusText } from "@/lib/captures/stream";
 import { bytes, clockMs, msText, statusTone } from "@/lib/format";
@@ -154,10 +154,10 @@ export function CaptureInspector({
   const redactedCount = Object.values(c.req_header ?? {})
     .flat()
     .filter((v) => v === REDACTED).length;
-  const copy = async () => {
+  const copy = async (shell: CurlShell) => {
     try {
-      await navigator.clipboard.writeText(toCurl(c, proxyUrl));
-      setCopied(c.id);
+      await navigator.clipboard.writeText(toCurl(c, proxyUrl, shell));
+      setCopied(`${c.id}:${shell}`);
     } catch {
       setCopied(undefined);
     }
@@ -231,13 +231,18 @@ export function CaptureInspector({
         <ButtonLink href={`/captures/${c.id}`} variant="primary">
           Edit and replay
         </ButtonLink>
-        <Button onClick={copy}>Copy as curl</Button>
+        <Button onClick={() => copy("posix")} title="For sh, bash and zsh">
+          Copy as curl (bash)
+        </Button>
+        <Button onClick={() => copy("powershell")} title="For PowerShell on Windows, with curl.exe">
+          Copy as curl (PowerShell)
+        </Button>
         <Button onClick={onPick} aria-pressed={picking}>
           {picking ? "Cancel diff" : "Diff with…"}
         </Button>
-        {copied === c.id && (
+        {copied?.startsWith(`${c.id}:`) && (
           <span className={s.copied} role="status">
-            Copied
+            Copied for {copied.endsWith(":powershell") ? "PowerShell" : "bash"}
           </span>
         )}
       </div>
