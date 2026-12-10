@@ -40,7 +40,7 @@ func get(t *testing.T, h http.Handler, path string) (*httptest.ResponseRecorder,
 }
 
 func TestHealthzEveryMode(t *testing.T) {
-	for _, mode := range []string{ModeHealthy, ModeSlow, ModeFlaky, ModeDegrading} {
+	for _, mode := range []string{ModeHealthy, ModeSlow, ModeFlaky, ModeDegrading, ModeTail} {
 		s := newService(t, DefaultOptions(mode))
 		rec, _ := get(t, s.Handler(), "/healthz")
 		if rec.Code != http.StatusOK {
@@ -234,5 +234,49 @@ func TestEchoesJSONBody(t *testing.T) {
 		if string(rep.Echo) != tc.want {
 			t.Errorf("%s %s: echo %q, want %q", tc.ct, tc.body, rep.Echo, tc.want)
 		}
+	}
+}
+
+func TestTailMode(t *testing.T) {
+	opts := DefaultOptions(ModeTail)
+	opts.Latency = 10 * time.Millisecond
+	opts.TailRate = 0.1
+	s := newService(t, opts)
+	rng := rand.New(rand.NewPCG(1, 2))
+	s.uniform = rng.Float64
+	slow := 0
+	const n = 20000
+	for range n {
+		switch d := s.latency(1); d {
+		case opts.TailLatency:
+			slow++
+		case opts.Latency:
+		default:
+			t.Fatalf("latency %v", d)
+		}
+	}
+	if got := float64(slow) / n; got < 0.09 || got > 0.11 {
+		t.Errorf("tail share %.3f, want about 0.1", got)
+	}
+}
+
+func TestFlakyErrorCodeAndServedCount(t *testing.T) {
+	opts := DefaultOptions(ModeFlaky)
+	opts.ErrorRate, opts.ErrorCode = 1, http.StatusServiceUnavailable
+	s := newService(t, opts)
+	h := s.Handler()
+	for range 3 {
+		if rec, _ := get(t, h, "/x"); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status %d", rec.Code)
+		}
+	}
+	rec, _ := get(t, h, "/healthz")
+	var hz struct{ Served int64 }
+	if err := json.Unmarshal(rec.Body.Bytes(), &hz); err != nil || hz.Served != 3 {
+		t.Errorf("healthz served = %d (%v), want 3", hz.Served, err)
+	}
+	opts.ErrorCode = 200
+	if opts.Validate() == nil {
+		t.Error("error code 200 accepted")
 	}
 }
