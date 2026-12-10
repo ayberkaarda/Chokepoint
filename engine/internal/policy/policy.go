@@ -306,7 +306,9 @@ func (b *Builder) backendError(ctx context.Context, route string, err error) {
 // end without a status (the client went away, 499, or the handler panicked)
 // and answers the proxy produced for reasons of its own (503 shutting down,
 // 500 connection cannot be upgraded, 408 stalled or 400 malformed request
-// body) are ignored: they free their slot but are not counted.
+// body) are ignored: they free their slot but are not counted. A response
+// whose upstream body fails after the status was relayed (proxy.ResponseCut)
+// turns its success into a failure once the handler returns.
 func (b *Builder) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		st := stateFrom(r)
@@ -329,6 +331,9 @@ func (b *Builder) guard(next http.Handler) http.Handler {
 				bw.settle(breaker.Failure)
 			}
 			bw.settle(breaker.Ignore)
+			if proxy.ResponseCut(r.Context()) {
+				bw.done(breaker.LateFailure) // amends a success; ignored otherwise
+			}
 		}()
 		next.ServeHTTP(bw, r)
 	})

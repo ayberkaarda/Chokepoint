@@ -901,3 +901,67 @@ func TestBreakerIgnoresClientBodyErrors(t *testing.T) {
 		t.Fatalf("state %v after client body errors, want half_open", br.State())
 	}
 }
+
+// cutUpstream answers every request with a 200 whose body breaks off: the
+// connection closes after five of the announced hundred bytes.
+func cutUpstream(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { _ = c.Close() }()
+				if _, err := http.ReadRequest(bufio.NewReader(c)); err == nil {
+					_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello")
+				}
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
+	return "http://" + ln.Addr().String()
+}
+
+// A response that breaks off after its status was relayed is an upstream
+// failure, although the breaker counted it a success at header time.
+func TestBreakerCountsCutResponses(t *testing.T) {
+	f := newFixture(t, &config.Config{Routes: []config.Route{
+		route("/b", cutUpstream(t), nil, &config.Breaker{ErrorRate: 0.5, MinRequests: 2, OpenFor: 10 * time.Second}),
+	}}, Options{})
+	srv := httptest.NewServer(f.proxy)
+	defer srv.Close()
+	client := srv.Client()
+	for i := 0; i < 2; i++ {
+		resp, err := client.Get(srv.URL + "/b")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || err == nil {
+			t.Fatalf("request %d: %d, %v; want 200 then a read error", i, resp.StatusCode, err)
+		}
+	}
+	resp, err := client.Get(srv.URL + "/b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("after two cut responses: %d, want 503", resp.StatusCode)
+	}
+}
