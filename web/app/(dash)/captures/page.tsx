@@ -1,12 +1,12 @@
-import { Page } from "@/components/shell/page";
-import { PageHeader } from "@/components/ui/ui";
+import { Suspense } from "react";
+import { CaptureExplorer } from "@/components/captures/explorer";
 
 export const metadata = { title: "Captures" };
 
 export default function CapturesPage() {
   return (
-    <Page>
-      <PageHeader title="Captures" context="Coming up." />
-    </Page>
+    <Suspense>
+      <CaptureExplorer />
+    </Suspense>
   );
 }
