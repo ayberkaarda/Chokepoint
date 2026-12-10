@@ -20,6 +20,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/ayberkaarda/chokepoint/engine/internal/config"
+	"github.com/ayberkaarda/chokepoint/engine/internal/stats"
 	"github.com/ayberkaarda/chokepoint/engine/internal/telemetry"
 )
 
@@ -61,12 +62,16 @@ type Proxy struct {
 	idle      interface{ CloseIdleConnections() }
 	metrics   *telemetry.RequestMetrics
 	stats     Recorder
-	latency   LatencySource
+	// upstreamLatency holds, per hedged route ID, the time to response
+	// headers of upstream attempts: the source of percentile hedge delays.
+	upstreamLatency *stats.Engine
 	resMet    *telemetry.ResilienceMetrics
 	log       *slog.Logger
 	tracing   bool
 	chain     http.Handler
 	tunnels   tunnels
+	// replayBytes counts request bytes buffered for retries right now.
+	replayBytes atomic.Int64
 }
 
 // Options configure a Proxy.
@@ -80,10 +85,6 @@ type Options struct {
 	// connections, whose lifetime is not a latency) under the same route
 	// label as Metrics.
 	Stats Recorder
-	// Latency, when set, supplies the route latency percentiles that hedge
-	// rules with a percentile delay (after: p95) follow; without it they use
-	// their max_delay.
-	Latency LatencySource
 	// Resilience records retries, hedges and budget refusals.
 	Resilience *telemetry.ResilienceMetrics
 	Log        *slog.Logger
@@ -111,8 +112,8 @@ type Recorder interface {
 }
 
 // LatencySource reports a latency quantile of a route over a trailing
-// window and the number of samples it is based on; the stats engine
-// implements it.
+// window and the number of samples it is based on; stats.Engine implements
+// it.
 type LatencySource interface {
 	Quantile(route string, window time.Duration, q float64) (time.Duration, int64)
 }
@@ -134,7 +135,7 @@ func New(cfg *config.Config, opts Options) *Proxy {
 		transport: opts.Transport,
 		metrics:   opts.Metrics,
 		stats:     opts.Stats,
-		latency:   opts.Latency,
+		upstreamLatency: stats.New(stats.WithHistory(hedgeWindow)),
 		resMet:    opts.Resilience,
 		log:       opts.Log,
 		tracing:   opts.Tracing,
@@ -180,7 +181,19 @@ func (p *Proxy) Table() *Table { return p.table.Load() }
 func (p *Proxy) SetConfig(cfg *config.Config) {
 	p.reload.Lock()
 	defer p.reload.Unlock()
-	p.table.Store(compile(cfg, p.fallback, p.defaults, p.policies, p.table.Load()))
+	prev := p.table.Load()
+	next := compile(cfg, p.fallback, p.defaults, p.policies, prev)
+	p.table.Store(next)
+	// Forget the hedge latency of routes that are gone.
+	live := make(map[string]bool, len(next.routes))
+	for _, rt := range next.routes {
+		live[rt.ID()] = true
+	}
+	for _, rt := range prev.routes {
+		if !live[rt.ID()] {
+			p.upstreamLatency.Forget(rt.ID())
+		}
+	}
 }
 
 // Handler returns the data-plane handler, traced when Options.Tracing is set.

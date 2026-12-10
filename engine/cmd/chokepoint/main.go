@@ -345,9 +345,7 @@ func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Durati
 		opts.Stages.Capture = proxy.Capture(captures, cc.bodyLimit)
 	}
 	opts.Fallback, opts.Metrics, opts.Log, opts.Tracing, opts.Stats = fallbackURL, metrics, log, enabled, st
-	// Hedge rules with a percentile delay follow the route's latency as the
-	// stats engine sees it.
-	opts.Latency, opts.Resilience = st, resMetrics
+	opts.Resilience = resMetrics
 	p := proxy.New(nil, opts)
 	defer p.CloseIdleConnections()
 

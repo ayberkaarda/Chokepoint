@@ -26,6 +26,10 @@ const (
 	// body (with a known length) is read in full before the first attempt.
 	// Larger or chunked bodies are streamed and never retried.
 	MaxReplayBody = 64 << 10
+	// MaxReplayBuffered caps the request bytes buffered for retries across
+	// all requests in flight; a body that does not fit is streamed instead
+	// (and not retried).
+	MaxReplayBuffered = 32 << 20
 	// hedgeWindow is the trailing window of the latency percentile a hedge
 	// delay follows; hedgeMinSamples the samples it needs before it is
 	// trusted (max_delay is used until then); hedgeRefresh how often the
@@ -121,25 +125,34 @@ type plan struct {
 	hedge       bool // a hedged copy may be sent
 }
 
-// plan applies the safety rules. Never retried or hedged: upgrades, and
-// bodies of unknown length or above MaxReplayBody (they are streamed).
-// Retried: requests without a body or with a body of at most MaxReplayBody;
-// a request that is not idempotent (see idempotent) only after a connect
-// error, when the upstream cannot have seen it. Hedged: idempotent requests
-// without a body.
+// plan applies the safety rules. Never retried or hedged: upgrades, bodies
+// of unknown length or above MaxReplayBody (they are streamed), and bodies
+// sent with Expect (the upstream must be able to refuse them before the
+// upload, so the proxy does not read them first). Retried: requests without
+// a body or with a body of at most MaxReplayBody; a request that is not
+// idempotent (see idempotent) only after a connect error, when the upstream
+// cannot have seen it. Hedged: safe requests (GET, HEAD, OPTIONS) without a
+// body only: a hedged DELETE or PUT could hand the client the second copy's
+// answer (404 after the first copy deleted) instead of the effective one.
 func (rs *resilience) plan(r *http.Request) plan {
 	var pl plan
 	if headerHasToken(r.Header, "Connection", "upgrade") {
 		return pl
 	}
 	noBody := r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0
+	replayable := noBody || (r.ContentLength > 0 && r.ContentLength <= MaxReplayBody && r.Header.Get("Expect") == "")
 	idem := idempotent(r)
-	if rs.retryBudget != nil && (noBody || (r.ContentLength > 0 && r.ContentLength <= MaxReplayBody)) &&
-		(idem || rs.connect) {
+	if rs.retryBudget != nil && replayable && (idem || rs.connect) {
 		pl.retry, pl.connectOnly, pl.body = true, !idem, !noBody
 	}
-	pl.hedge = rs.hedgeBudget != nil && noBody && idem
+	pl.hedge = rs.hedgeBudget != nil && noBody && safeMethod(r.Method)
 	return pl
+}
+
+// safeMethod reports the methods a hedge may duplicate: safe ones (RFC 9110
+// section 9.2.1) whose answer does not depend on which copy ran first.
+func safeMethod(m string) bool {
+	return m == http.MethodGet || m == http.MethodHead || m == http.MethodOptions
 }
 
 // idempotent reports whether r may be sent twice: an idempotent method
@@ -164,11 +177,13 @@ type attempt struct {
 	out    *http.Request
 	resp   *http.Response
 	err    error
-	done   bool // its result reached the race (main goroutine only)
+	start  time.Time
+	took   time.Duration // time to headers (or to the error)
+	done   bool          // its result reached the race (main goroutine only)
 }
 
 func (p *Proxy) newAttempt(r *http.Request, target *url.URL, h http.Header, payload []byte, hedge bool) *attempt {
-	a := &attempt{target: target, hedge: hedge}
+	a := &attempt{target: target, hedge: hedge, start: time.Now()}
 	a.ctx, a.cancel = context.WithCancelCause(r.Context())
 	a.out = outbound(a.ctx, r, target, h)
 	if payload == nil {
@@ -186,6 +201,7 @@ func (a *attempt) run(rt http.RoundTripper, timeout time.Duration) {
 	ht := newHeaderTimer(timeout, func() { a.cancel(errUpstreamTimeout) })
 	ht.start()
 	resp, err := rt.RoundTrip(a.out)
+	a.took = time.Since(a.start)
 	if fired := ht.stop(); fired && err == nil {
 		_ = resp.Body.Close()
 		resp, err = nil, errUpstreamTimeout
@@ -224,11 +240,17 @@ func (p *Proxy) forwardResilient(w http.ResponseWriter, r *http.Request, rt *Rou
 	if pl.body {
 		// The body is read in full first, under the body idle timeout, so
 		// that every attempt can resend it.
+		// net/http enforces the announced length (a short body is
+		// ErrUnexpectedEOF); the read after it reaches EOF, which clears the
+		// idle deadline.
 		body := newClientBody(w, r.Body, rt.BodyTimeout, func() {})
-		b, err := io.ReadAll(io.LimitReader(body, r.ContentLength+1))
-		if err == nil && int64(len(b)) != r.ContentLength {
-			err = io.ErrUnexpectedEOF
-			body.failed.Store(true)
+		b := make([]byte, r.ContentLength)
+		_, err := io.ReadFull(body, b)
+		if err == nil {
+			var one [1]byte
+			if _, rerr := body.Read(one[:]); rerr != io.EOF {
+				err = rerr
+			}
 		}
 		if err != nil {
 			p.upstreamError(ctx, w, r, body, rt.Pool.Endpoints()[0].Host, err) // a host, never credentials
@@ -245,7 +267,10 @@ func (p *Proxy) forwardResilient(w http.ResponseWriter, r *http.Request, rt *Rou
 	sent := 0
 	var a *attempt
 	for n := 1; ; n++ {
-		a = p.race(r, rt, hdr, payload, pl.hedge, &tried, &sent)
+		// Only the first round is hedged: a hedged retry would multiply the
+		// attempts per request (attempts × (1 + max_extra)); this way a
+		// request sends at most attempts + max_extra.
+		a = p.race(r, rt, hdr, payload, pl.hedge && n == 1, &tried, &sent)
 		reason := rs.retryReason(a)
 		if reason == "" || !pl.retry || n >= rs.attempts || ctx.Err() != nil ||
 			(pl.connectOnly && reason != config.RetryConnectError) {
@@ -301,6 +326,7 @@ func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte
 	first := start(false)
 	if !hedge {
 		first.run(p.transport, rt.Timeout)
+		p.observeAttempt(rt, first, first.took)
 		return first
 	}
 
@@ -323,7 +349,7 @@ func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte
 	all := []*attempt{first}
 	launch(first)
 	inflight := 1
-	delay := rs.hedgeDelay(p.latency, rt.Name)
+	delay := rs.hedgeDelay(p.upstreamLatency, rt.ID())
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	timerC := timer.C
@@ -350,6 +376,10 @@ func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte
 		case a := <-results:
 			inflight--
 			a.done = true
+			p.observeAttempt(rt, a, a.took)
+			if testHookRaceResult != nil {
+				testHookRaceResult(func() int { return len(results) })
+			}
 			if !rs.answered(a) && inflight > 0 {
 				if fallback != nil {
 					fallback.discard(false)
@@ -374,6 +404,7 @@ func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte
 				select {
 				case x := <-results:
 					x.done = true
+					p.observeAttempt(rt, x, x.took)
 					x.discard(false)
 				default:
 					drained = true
@@ -385,6 +416,10 @@ func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte
 				}
 				if !x.done {
 					x.cancel(errDiscarded)
+					// Still waiting when another answer won: it took at
+					// least this long, which keeps slow answers in the
+					// percentile the hedge delay follows.
+					p.observeCancelled(rt, x)
 				}
 				if x.hedge {
 					outcome := telemetry.HedgeLost
@@ -399,6 +434,32 @@ func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte
 			}
 			return winner
 		}
+	}
+}
+
+// testHookRaceResult, when set by a test, runs after the race received a
+// result and before it decides, with the number of results still buffered.
+var testHookRaceResult func(buffered func() int)
+
+// observeAttempt feeds the hedge delay of a hedged route with an attempt's
+// time to response headers. Only attempts that got headers count (and
+// cancelled losers, with the time they waited): the percentile then tracks
+// the upstream's answers on this route, not 429s, breaker refusals, fault
+// delays or sibling routes that share the path prefix.
+// a must have finished (its result was received); a transport error says
+// nothing about answer latency and is skipped.
+func (p *Proxy) observeAttempt(rt *Route, a *attempt, d time.Duration) {
+	if rt.res.hedgeBudget != nil && p.upstreamLatency != nil && a.err == nil {
+		p.upstreamLatency.Record(rt.ID(), a.resp.StatusCode, d)
+	}
+}
+
+// observeCancelled records an attempt still in flight when another won,
+// with the time it had waited (a lower bound of its latency). It does not
+// touch the attempt's result, which its goroutine may be writing.
+func (p *Proxy) observeCancelled(rt *Route, a *attempt) {
+	if rt.res.hedgeBudget != nil && p.upstreamLatency != nil {
+		p.upstreamLatency.Record(rt.ID(), 0, time.Since(a.start))
 	}
 }
 
@@ -454,7 +515,8 @@ func (rs *resilience) backoffFor(n int) time.Duration {
 }
 
 // hedgeDelay returns the wait before a hedged copy: the fixed delay, or the
-// route's latency percentile over the last hedgeWindow clamped to
+// percentile of the route's upstream time to headers (see observeAttempt)
+// over the last hedgeWindow clamped to
 // [min_delay, max_delay], re-read at most once per hedgeRefresh. max_delay
 // stands in while there are fewer than hedgeMinSamples samples or no source.
 func (rs *resilience) hedgeDelay(src LatencySource, route string) time.Duration {

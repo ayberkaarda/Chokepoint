@@ -59,8 +59,11 @@ var copyBufPool = sync.Pool{New: func() any { b := make([]byte, 32<<10); return 
 func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 	rt := RouteFrom(r.Context())
 	if rt != nil && rt.res != nil && rt.Pool != nil {
-		if plan := rt.res.plan(r); plan.retry || plan.hedge {
-			p.forwardResilient(w, r, rt, plan)
+		if pl := rt.res.plan(r); (pl.retry || pl.hedge) && (!pl.body || p.reserveReplay(r.ContentLength)) {
+			if pl.body {
+				defer p.replayBytes.Add(-r.ContentLength)
+			}
+			p.forwardResilient(w, r, rt, pl)
 			return
 		}
 	}
@@ -171,10 +174,7 @@ func outbound(ctx context.Context, r *http.Request, target *url.URL, h http.Head
 // the trailers.
 func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, ex *exchange) {
 	removeHopHeaders(resp.Header)
-	// The fault and attempt markers are the proxy's own: an upstream's copy
-	// would make its answer look like an injected fault or a retried request.
-	resp.Header.Del(FaultHeader)
-	resp.Header.Del(AttemptsHeader)
+	stripProxyMarkers(resp.Header)
 	h := w.Header()
 	for k, vs := range resp.Header {
 		h[k] = append(h[k], vs...)
@@ -227,6 +227,25 @@ func (p *Proxy) upstreamError(ctx context.Context, w http.ResponseWriter, r *htt
 	status := upstreamStatus(ctx, err)
 	p.log.WarnContext(r.Context(), "upstream error", "upstream", host, "status", status, "err", err)
 	http.Error(w, http.StatusText(status), status)
+}
+
+// stripProxyMarkers removes the fault and attempt markers from an upstream
+// response: they are the proxy's own, and an upstream's copy would make its
+// answer look like an injected fault or a retried request.
+func stripProxyMarkers(h http.Header) {
+	h.Del(FaultHeader)
+	h.Del(AttemptsHeader)
+}
+
+// reserveReplay accounts n bytes of request body to be buffered for
+// retries, within MaxReplayBuffered; false means it does not fit and the
+// body must be streamed. The caller gives the bytes back when done.
+func (p *Proxy) reserveReplay(n int64) bool {
+	if p.replayBytes.Add(n) > MaxReplayBuffered {
+		p.replayBytes.Add(-n)
+		return false
+	}
+	return true
 }
 
 // upstreamStatus is the status the proxy answers with for a failed
