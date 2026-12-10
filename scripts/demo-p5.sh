@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # P5 demo (step 5 of the 60-second demo): start an open-model load ramp
 # against the degrading upstream through the admin API, follow it, and show
-# where p99 latency (measured from the intended send time) crosses the SLO.
+# where p99 latency (measured from the intended send time) crosses the SLO
+# and where the report puts the breaking point.
 #
 #   scripts/demo-p5.sh             against a running stack (admin :8081)
 #   scripts/demo-p5.sh --compose   start redis, upstream-degrading and the proxy in a
@@ -129,3 +130,38 @@ if (( GAP < 100 )); then
   exit 1
 fi
 echo "ok   p99 crossed ${SLO_MS} ms at second ${SECOND} of the ramp: offered ${OFFERED} req/s, p99 ${VALUE} ms (last second within the SLO: ${LASTOK} req/s); latency p99 exceeded service-time p99 by up to ${GAP} ms after it"
+
+# Breaking point (M3): the knee of goodput over offered rate and the highest
+# offered rate held within the SLO must both sit near the upstream's limit.
+BP="$(echo "$REPORT" | grep -o '"breaking_point":{.*')"
+DETECTED="$(echo "$BP" | field detected)"
+CONFIDENCE="$(echo "$BP" | field confidence)"
+KNEE="$(echo "$BP" | grep -o '"knee":{[^}]*}' || true)"
+SUST="$(echo "$BP" | grep -o '"sustainable":{[^}]*}' || true)"
+if [[ "$DETECTED" != "true" || -z "$KNEE" ]]; then
+  echo "FAIL: no breaking point detected: $(echo "$BP" | field reason)" >&2
+  exit 1
+fi
+if [[ "$CONFIDENCE" != "high" && "$CONFIDENCE" != "medium" ]]; then
+  echo "FAIL: breaking point confidence is '$CONFIDENCE'" >&2
+  exit 1
+fi
+KNEE_RPS="$(echo "$KNEE" | field offered_rps)"
+KNEE_OK="$(echo "$KNEE" | field last_ok_offered_rps)"
+KNEE_SEC="$(echo "$KNEE" | field second)"
+PEAK="$(echo "$BP" | field peak_goodput_rps)"
+MAX_SUST="$(echo "$SUST" | field max_rps)"
+if [[ "$(echo "$SUST" | field found)" != "true" || -z "$MAX_SUST" ]]; then
+  echo "FAIL: no sustainable rate within the SLO in $SUST" >&2
+  exit 1
+fi
+KNEE_INT="${KNEE_RPS%%.*}" SUST_INT="${MAX_SUST%%.*}"
+if (( KNEE_INT < 250 || KNEE_INT > 500 )); then
+  echo "FAIL: the knee at ${KNEE_RPS} req/s offered is outside 250-500 req/s" >&2
+  exit 1
+fi
+if (( SUST_INT < 200 || SUST_INT > 450 || SUST_INT > KNEE_INT )); then
+  echo "FAIL: the sustainable rate ${MAX_SUST} req/s is outside 200-450 req/s or above the knee" >&2
+  exit 1
+fi
+echo "ok   breaking point ($CONFIDENCE confidence): goodput fell short of the offered rate at second ${KNEE_SEC}, ${KNEE_RPS} req/s offered (last ok ${KNEE_OK} req/s, peak goodput ${PEAK} req/s); max sustainable rate with p99 <= ${SLO_MS} ms: ${MAX_SUST} req/s"
