@@ -47,6 +47,9 @@ jobs:
           fi
       - name: go vet
         run: go vet ./...
+      # Known advisories reachable from the engine's code (stdlib and modules).
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
