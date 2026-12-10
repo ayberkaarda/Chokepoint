@@ -17,7 +17,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/trace"
 
@@ -224,11 +223,7 @@ func (p *Proxy) SetConfig(cfg *config.Config) {
 func (p *Proxy) Handler() http.Handler {
 	var h http.Handler = p
 	if p.tracing {
-		// The server span is renamed after the matched route by observe.
-		h = otelhttp.NewHandler(p, "proxy",
-			otelhttp.WithTracerProvider(p.tracerProvider),
-			otelhttp.WithPropagators(propagator),
-			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return r.Method + " proxy" }))
+		h = p.traced(p)
 	}
 	return drainHandler{Handler: h, p: p}
 }

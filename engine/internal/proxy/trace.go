@@ -92,6 +92,51 @@ func NoteFault(ctx context.Context, kind string) {
 	SpanEvent(ctx, "fault.injected", attribute.String("type", kind))
 }
 
+// traced starts the server span of every request, continuing the caller's
+// W3C trace when the request carries a traceparent. The span is named and
+// completed by observe (finishServerSpan), which knows the route and how
+// the request ended. It is a lighter replacement for the generic HTTP
+// instrumentation: no wrapped body or writer and no metrics of its own (the
+// proxy records its own request metrics).
+func (p *Proxy) traced(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := propagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
+		kv := make([]attribute.KeyValue, 0, 7)
+		kv = append(kv,
+			attribute.String("http.request.method", r.Method),
+			attribute.String("url.path", r.URL.EscapedPath()),
+			attribute.String("server.address", r.Host),
+			attribute.String("network.protocol.version", protoVersion(r)),
+		)
+		if r.TLS != nil {
+			kv = append(kv, attribute.String("url.scheme", "https"))
+		} else {
+			kv = append(kv, attribute.String("url.scheme", "http"))
+		}
+		if ip, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+			kv = append(kv, attribute.String("client.address", ip))
+		}
+		if ua := r.UserAgent(); ua != "" {
+			kv = append(kv, attribute.String("user_agent.original", ua))
+		}
+		ctx, span := p.tracer.Start(ctx, r.Method+" proxy", trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(kv...))
+		defer span.End()
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func protoVersion(r *http.Request) string {
+	switch {
+	case r.ProtoMajor == 1 && r.ProtoMinor == 1:
+		return "1.1"
+	case r.ProtoMajor == 2:
+		return "2"
+	case r.ProtoMajor == 1 && r.ProtoMinor == 0:
+		return "1.0"
+	}
+	return strconv.Itoa(r.ProtoMajor) + "." + strconv.Itoa(r.ProtoMinor)
+}
+
 // finishServerSpan names the server span after the matched route and
 // records how the request ended. Called by observe; a no-op when the span
 // is not recording (tracing off or not sampled).
@@ -119,9 +164,16 @@ func finishServerSpan(r *http.Request, ex *exchange, route string, code int) {
 	if len(ex.faults) > 0 {
 		kv = append(kv, AttrFaults.StringSlice(ex.faults))
 	}
+	if code != StatusClientClosedRequest && code != StatusDropped {
+		// 499 and 444 are recorded, never sent.
+		kv = append(kv, attribute.Int("http.response.status_code", code))
+	}
 	s.SetAttributes(kv...)
 	if ex.err != nil && !ex.clientGone {
 		s.RecordError(ex.err)
+	}
+	if code >= 500 && code < 600 {
+		s.SetStatus(codes.Error, "")
 	}
 }
 
