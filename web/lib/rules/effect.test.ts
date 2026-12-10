@@ -55,3 +55,16 @@ describe("expectedEffects", () => {
     expect(expectedEffects(live, structuredClone(live), {})).toEqual([]);
   });
 });
+
+describe("expectedEffects key order", () => {
+  it("does not count a different key order as a change", () => {
+    const reordered = JSON.parse(
+      JSON.stringify(live, (_k, v) =>
+        v && typeof v === "object" && !Array.isArray(v)
+          ? Object.fromEntries(Object.entries(v).reverse())
+          : v,
+      ),
+    ) as RuleSet;
+    expect(expectedEffects(live, reordered, {})).toEqual([]);
+  });
+});

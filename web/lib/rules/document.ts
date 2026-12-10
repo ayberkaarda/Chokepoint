@@ -7,8 +7,9 @@ import {
   isScalar,
   isSeq,
   LineCounter,
+  Document as YamlDocument,
   parseDocument,
-  stringify,
+  visit,
   type Document,
   type Node as YamlNode,
 } from "yaml";
@@ -153,10 +154,111 @@ export function findKey(p: ParsedDoc, name: string): Range | undefined {
   return found;
 }
 
+/** Finds the first scalar value equal to `text` anywhere in the document. */
+export function findScalar(p: ParsedDoc, text: string): Range | undefined {
+  let found: Range | undefined;
+  const walk = (n: unknown) => {
+    if (found || !n) return;
+    if (isScalar(n)) {
+      if (String(n.value) === text && n.range)
+        found = rangeOf(p.lines, p.text, n.range[0], n.range[1]);
+    } else if (isMap(n)) {
+      for (const it of n.items) if (isPair(it)) walk(it.value);
+    } else if (isSeq(n)) {
+      for (const it of n.items) walk(it);
+    }
+  };
+  walk(p.doc.contents);
+  return found;
+}
+
+// Key order the engine documents, so a rendered rule set reads like the docs
+// (the API answers with alphabetically sorted keys).
+const ORDER: Record<string, string[]> = {
+  root: ["version", "upstreams", "routes"],
+  route: [
+    "match",
+    "upstream",
+    "rate_limit",
+    "breaker",
+    "faults",
+    "retry",
+    "hedge",
+    "timeout",
+    "body_timeout",
+  ],
+  match: ["path_prefix", "method"],
+  rate_limit: ["algo", "limit", "window", "key"],
+  breaker: ["error_rate", "min_requests", "open_for"],
+  fault: ["type", "ms", "jitter_ms", "code", "body", "probability"],
+  retry: ["attempts", "budget_ratio", "min_per_second", "on", "backoff"],
+  hedge: ["after", "max_extra", "budget_ratio", "min_delay", "max_delay"],
+  upstream: ["url", "endpoints"],
+};
+
+function ordered(obj: unknown, kind: string): unknown {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
+  const o = obj as Record<string, unknown>;
+  const keys = ORDER[kind] ?? [];
+  const out: Record<string, unknown> = {};
+  for (const k of keys) if (k in o) out[k] = o[k];
+  for (const k of Object.keys(o)) if (!(k in out)) out[k] = o[k];
+  return out;
+}
+
+/** Puts every object of a rule set in the documented key order. */
+export function canonicalize(value: unknown): unknown {
+  const root = ordered(value, "root") as Record<string, unknown>;
+  if (!root || typeof root !== "object") return value;
+  if (root.upstreams && typeof root.upstreams === "object") {
+    const ups = root.upstreams as Record<string, unknown>;
+    root.upstreams = Object.fromEntries(
+      Object.keys(ups).map((k) => [k, ordered(ups[k], "upstream")]),
+    );
+  }
+  if (Array.isArray(root.routes)) {
+    root.routes = root.routes.map((r) => {
+      const route = ordered(r, "route") as Record<string, unknown>;
+      if (!route || typeof route !== "object") return r;
+      for (const k of ["match", "rate_limit", "breaker", "retry", "hedge"]) {
+        if (k in route) route[k] = ordered(route[k], k);
+      }
+      if (Array.isArray(route.faults)) route.faults = route.faults.map((f) => ordered(f, "fault"));
+      return route;
+    });
+  }
+  return root;
+}
+
+/**
+ * Renders YAML in the compact style of the docs: block structure for the
+ * rule set, flow style for leaf mappings and scalar lists
+ * (`rate_limit: { algo: sliding_window, limit: 100, window: 1s }`).
+ */
+export function toYaml(value: unknown): string {
+  const doc = new YamlDocument(value);
+  visit(doc, {
+    Map(_, node) {
+      if (
+        node.items.every(
+          (it) => isScalar(it.value) || (isSeq(it.value) && it.value.items.every(isScalar)),
+        )
+      ) {
+        node.flow = true;
+      }
+    },
+    Seq(_, node) {
+      if (node.items.every(isScalar)) node.flow = true;
+    },
+  });
+  return doc.toString({ indent: 2, lineWidth: 0, flowCollectionPadding: true });
+}
+
 /** Converts between formats; the result is the engine's canonical shape. */
 export function convert(value: unknown, to: Format): string {
-  if (to === "json") return JSON.stringify(value, null, 2) + "\n";
-  return stringify(value, { indent: 2, lineWidth: 0 });
+  const v = canonicalize(structuredClone(value));
+  if (to === "json") return JSON.stringify(v, null, 2) + "\n";
+  return toYaml(v);
 }
 
 /** "routes[0].faults[1].probability" from a path. */

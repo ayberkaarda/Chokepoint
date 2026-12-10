@@ -143,3 +143,45 @@ describe("document helpers", () => {
     expect(parseRules(convert(p.value, "yaml")).value).toEqual(p.value);
   });
 });
+
+describe("toYaml", () => {
+  it("renders leaf mappings in flow style in the documented key order", () => {
+    const yaml = convert(
+      {
+        routes: [
+          {
+            upstream: "healthy",
+            match: { method: ["GET", "POST"], path_prefix: "/orders" },
+            rate_limit: { window: "1s", algo: "sliding_window", limit: 100 },
+            faults: [{ probability: 0.1, type: "delay", ms: 300 }],
+          },
+        ],
+        version: 3,
+      },
+      "yaml",
+    );
+    expect(yaml).toBe(
+      [
+        "version: 3",
+        "routes:",
+        "  - match: { path_prefix: /orders, method: [ GET, POST ] }",
+        "    upstream: healthy",
+        "    rate_limit: { algo: sliding_window, limit: 100, window: 1s }",
+        "    faults:",
+        "      - { type: delay, ms: 300, probability: 0.1 }",
+        "",
+      ].join("\n"),
+    );
+  });
+});
+
+describe("serverProblems decode errors", () => {
+  it("points a value the engine cannot decode at that value", () => {
+    const p = parseRules(VALID.replace("window: 1s", "window: soon"));
+    const [x] = serverProblems(p, [
+      "decode rules: yaml: unmarshal errors:\n  line 1: cannot unmarshal !!str `soon` into time.Duration",
+    ]);
+    expect(x!.message).toBe("soon is not a duration such as 250ms or 10s");
+    expect(x!.range.startLine).toBe(10);
+  });
+});

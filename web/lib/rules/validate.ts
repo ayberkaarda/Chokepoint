@@ -5,6 +5,7 @@
 import { Validator, type OutputUnit } from "@cfworker/json-schema";
 import {
   findKey,
+  findScalar,
   locate,
   parsePathText,
   parseRules,
@@ -92,12 +93,12 @@ function describe(unit: OutputUnit, path: PathSeg[], value: unknown): string | u
     }
     case "type": {
       const m = /Expected "([^"]+)"/.exec(unit.error);
-      return m ? `expected ${m[1].replace(/","/g, " or ").replace(/"/g, "")}` : err;
+      return m?.[1] ? `expected ${m[1].replace(/","/g, " or ").replace(/"/g, "")}` : err;
     }
     case "enum":
     case "const": {
       const m = /\[(.*)\]/.exec(unit.error);
-      return m ? `want one of ${m[1].replace(/"/g, "")}` : err;
+      return m?.[1] ? `want one of ${m[1].replace(/"/g, "")}` : err;
     }
     case "pattern": {
       if (typeof key === "string" && DURATION_KEYS.has(key))
@@ -205,6 +206,17 @@ export function serverProblems(p: ParsedDoc, details: string[]): Problem[] {
       };
     }
     const field = /field (\S+) not found in type/.exec(d);
+    const scalar = /cannot unmarshal !!\w+ `([^`]*)` into ([\w.]+)/.exec(d);
+    if (scalar) {
+      const r = findScalar(p, scalar[1]!);
+      const into = scalar[2] === "time.Duration" ? "a duration such as 250ms or 10s" : scalar[2];
+      return {
+        source: "server" as const,
+        severity: "error" as const,
+        message: `${scalar[1]} is not ${into}`,
+        range: r ?? wholeLine(1, p.text),
+      };
+    }
     const msg = d.replace(/^decode rules: /, "").replace(/\s*\n\s*/g, " ");
     if (field) {
       const r = findKey(p, field[1]!);
