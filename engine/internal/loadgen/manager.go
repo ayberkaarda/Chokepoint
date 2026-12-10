@@ -55,6 +55,9 @@ func NewManager(opts Options) (*Manager, error) {
 	if _, _, err := net.SplitHostPort(opts.Self); err != nil {
 		return nil, fmt.Errorf("loadgen: self address %q: %w", opts.Self, err)
 	}
+	if opts.Limits.MaxDuration > MaxDurationCeiling {
+		return nil, fmt.Errorf("loadgen: the maximum run duration %s is above the ceiling of %s", opts.Limits.MaxDuration, MaxDurationCeiling)
+	}
 	targets, err := NormalizeTargets(opts.Targets)
 	if err != nil {
 		return nil, err

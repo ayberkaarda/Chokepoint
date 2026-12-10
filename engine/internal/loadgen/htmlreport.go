@@ -42,7 +42,7 @@ svg text{fill:var(--ink2);font-size:11px}
 .ln.a{stroke:var(--a)}.ln.b{stroke:var(--b)}
 .ln.off{stroke-width:1.5;stroke-dasharray:5 4;opacity:.75}
 .dot.a{fill:var(--a)}.dot.b{fill:var(--b)}.dot{stroke:var(--surface);stroke-width:2}
-.ref{stroke:var(--ref);stroke-width:1.5;stroke-dasharray:3 3;fill:none}
+.ref{stroke:var(--ref);stroke-width:1.5;stroke-dasharray:3 3;fill:none}.ref.a{stroke:var(--a)}.ref.b{stroke:var(--b)}
 .mark.a{stroke:var(--a)}.mark.b{stroke:var(--b)}.mark{stroke-width:1.5;stroke-dasharray:2 3}
 .lbl.a{fill:var(--a)}.lbl.b{fill:var(--b)}
 .legend{display:flex;gap:16px;flex-wrap:wrap;margin:4px 0 6px;color:var(--ink2);font-size:13px}
@@ -64,9 +64,7 @@ func cssHash() string {
 	return "sha256-" + base64.StdEncoding.EncodeToString(sum[:])
 }
 
-var reportTmpl = template.Must(template.New("report").Funcs(template.FuncMap{
-	"lower": strings.ToLower,
-}).Parse(`<!DOCTYPE html>
+var reportTmpl = template.Must(template.New("report").Parse(`<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -126,7 +124,7 @@ var reportTmpl = template.Must(template.New("report").Funcs(template.FuncMap{
 {{range .YTicks}}<line class="grid" x1="{{.X1}}" x2="{{.X2}}" y1="{{.Y}}" y2="{{.Y}}"/><text x="{{.LX}}" y="{{.LY}}" text-anchor="end">{{.Label}}</text>
 {{end}}{{range .XTicks}}<text x="{{.X}}" y="{{.LY}}" text-anchor="middle">{{.Label}}</text>
 {{end}}<line class="axis" x1="{{.X0}}" x2="{{.X1}}" y1="{{.Y0}}" y2="{{.Y0}}"/>
-{{range .Refs}}<path class="ref" d="{{.D}}"/>{{if .Label}}<text x="{{.LX}}" y="{{.LY}}" text-anchor="end">{{.Label}}</text>{{end}}
+{{range .Refs}}<path class="ref {{.Class}}" d="{{.D}}"/>{{if .Label}}<text x="{{.LX}}" y="{{.LY}}" text-anchor="end">{{.Label}}</text>{{end}}
 {{end}}{{range .Marks}}<line class="mark {{.Class}}" x1="{{.X}}" x2="{{.X}}" y1="{{.Y1}}" y2="{{.Y2}}"/><text class="lbl {{.Class}}" x="{{.LX}}" y="{{.LY}}">{{.Label}}</text>
 {{end}}{{range .Lines}}<polyline class="ln {{.Class}}" points="{{.Points}}"/>
 {{end}}{{range .Dots}}<circle class="dot {{.Class}}" cx="{{.X}}" cy="{{.Y}}" r="4"><title>{{.Tip}}</title></circle>
@@ -136,7 +134,7 @@ var reportTmpl = template.Must(template.New("report").Funcs(template.FuncMap{
 </figure>
 {{end}}
 <h2>Series</h2>
-<div class="card"><details><summary>Per-second data ({{len .Series}} seconds)</summary>
+<div class="card"><details><summary>Per-second data ({{if .SeriesStride}}one second in {{.SeriesStride}} of {{.SeriesTotal}}; the JSON report has them all{{else}}{{len .Series}} seconds{{end}})</summary>
 <table>
 <thead><tr><th>t (s)</th>{{range .Runs}}<th>{{.Label}} offered</th><th>{{.Label}} goodput</th><th>{{.Label}} err %</th><th>{{.Label}} p99 ms</th>{{end}}</tr></thead>
 <tbody>{{range .Series}}<tr><td>{{.T}}</td>{{range .Cells}}<td>{{.}}</td>{{end}}</tr>{{end}}</tbody>
@@ -180,7 +178,51 @@ type htmlView struct {
 	Stages                []htmlStageRow
 	Charts                []svgChart
 	Series                []htmlSeriesRow
+	// SeriesStride is k when only every k-th second is listed.
+	SeriesStride, SeriesTotal int
 }
+
+// Bounds of an HTML report, whatever the run length: points per chart line,
+// dots per run and rows of the series table. Longer runs are downsampled.
+const (
+	maxChartPoints = 600
+	maxDots        = 600
+	maxTableRows   = 600
+)
+
+// stride is the step that keeps n items within limit.
+func stride(n, limit int) int {
+	return max(1, (n+limit-1)/limit)
+}
+
+// downsample merges runs of consecutive points so that at most limit
+// remain: x is the first of each run, y the aggregate of its values.
+func downsample(pts [][2]float64, limit int, agg func([]float64) float64) [][2]float64 {
+	k := stride(len(pts), limit)
+	if k == 1 {
+		return pts
+	}
+	out := make([][2]float64, 0, limit)
+	for i := 0; i < len(pts); i += k {
+		end := min(i+k, len(pts))
+		ys := make([]float64, 0, k)
+		for _, p := range pts[i:end] {
+			ys = append(ys, p[1])
+		}
+		out = append(out, [2]float64{pts[i][0], agg(ys)})
+	}
+	return out
+}
+
+func mean(v []float64) float64 {
+	t := 0.0
+	for _, x := range v {
+		t += x
+	}
+	return t / float64(len(v))
+}
+
+func maxOf(v []float64) float64 { return slices.Max(v) }
 
 // WriteHTML renders the report of one run (b nil) or the comparison of b
 // with a as a self-contained HTML document. Serve it with ReportCSP.
@@ -256,7 +298,7 @@ func WriteHTML(w io.Writer, a, b *Report, now time.Time) error {
 			switch {
 			case s == nil:
 				return "no SLO"
-			case !s.Crossed:
+			case !s.Crossed || s.OfferedRPS == nil || s.Second == nil || s.ValueMs == nil:
 				return "not crossed"
 			}
 			return fmt.Sprintf("%g req/s (s %d, %g ms)", *s.OfferedRPS, *s.Second, *s.ValueMs)
@@ -316,7 +358,14 @@ func WriteHTML(w io.Writer, a, b *Report, now time.Time) error {
 		other = b
 	}
 	aligned := alignSeries(a, orEmpty(other))
-	for _, p := range aligned {
+	k := stride(len(aligned), maxTableRows)
+	if k > 1 {
+		v.SeriesStride, v.SeriesTotal = k, len(aligned)
+	}
+	for n, p := range aligned {
+		if n%k != 0 {
+			continue
+		}
 		row := htmlSeriesRow{T: p.T}
 		for _, sp := range []*SidePoint{p.A, p.B}[:len(reps)] {
 			if sp == nil {
@@ -432,6 +481,7 @@ type svgDot struct {
 }
 
 type svgRef struct {
+	Class    string
 	D, Label string
 	LX, LY   float64
 }
@@ -510,7 +560,7 @@ func points(xs, ys scale, pts [][2]float64) string {
 
 func charts(reps []*Report, labels, classes []string, bps []*BreakingPoint) []svgChart {
 	maxT, maxRate, maxLat, minLat := 1.0, 1.0, 1.0, math.Inf(1)
-	var slo *SLOResult
+	var slo *SLOResult // the highest objective, for the scale
 	for _, r := range reps {
 		for _, p := range r.Series {
 			maxT = max(maxT, float64(p.T))
@@ -520,7 +570,7 @@ func charts(reps []*Report, labels, classes []string, bps []*BreakingPoint) []sv
 				minLat = min(minLat, p.Latency.P99)
 			}
 		}
-		if r.SLO != nil && slo == nil {
+		if r.SLO != nil && (slo == nil || r.SLO.LatencyMs > slo.LatencyMs) {
 			slo = r.SLO
 		}
 	}
@@ -543,6 +593,7 @@ func charts(reps []*Report, labels, classes []string, bps []*BreakingPoint) []sv
 			}
 			good = append(good, [2]float64{float64(p.T), p.GoodputRPS})
 		}
+		off, good = downsample(off, maxChartPoints, mean), downsample(good, maxChartPoints, mean)
 		c1.Lines = append(c1.Lines, svgLine{Class: classes[i] + " off", Points: points(xsT, ysRate, off)}, svgLine{Class: classes[i], Points: points(xsT, ysRate, good)})
 		c1.Legend = append(c1.Legend, legendItem{Class: classes[i], Text: labels[i] + " goodput (dashed: offered)"})
 		if k := bps[i].Knee; k != nil {
@@ -569,15 +620,30 @@ func charts(reps []*Report, labels, classes []string, bps []*BreakingPoint) []sv
 	}
 	c2.yTicks(ysLat, latTicks, " ms")
 	c2.xTicks(xsT, tTicks)
-	if slo != nil {
-		y := ysLat.at(slo.LatencyMs)
-		c2.Refs = append(c2.Refs, svgRef{D: fmt.Sprintf("M%g %gH%g", plotX0, y, plotX1), Label: fmt.Sprintf("SLO p%g %g ms", slo.Percentile, slo.LatencyMs), LX: plotX1 - 4, LY: y - 4})
+	// One objective line, gray, when the runs share it; one per run, in its
+	// color, when they differ.
+	same := len(reps) == 1 || reps[0].SLO != nil && reps[1].SLO != nil &&
+		reps[0].SLO.LatencyMs == reps[1].SLO.LatencyMs && reps[0].SLO.Percentile == reps[1].SLO.Percentile
+	for i, r := range reps {
+		o := r.SLO
+		if o == nil || same && i > 0 {
+			continue
+		}
+		y := ysLat.at(o.LatencyMs)
+		ref := svgRef{D: fmt.Sprintf("M%g %gH%g", plotX0, y, plotX1), Label: fmt.Sprintf("SLO p%g %g ms", o.Percentile, o.LatencyMs), LX: plotX1 - 4, LY: y - 4}
+		if !same {
+			ref.Class, ref.Label = classes[i], labels[i]+" "+ref.Label
+		}
+		c2.Refs = append(c2.Refs, ref)
+	}
+	if len(c2.Refs) > 0 {
 		c2.Legend = append(c2.Legend, legendItem{Text: "SLO"})
 	}
 	for i, r := range reps {
 		var seg [][2]float64
 		flush := func() {
 			if len(seg) > 0 {
+				seg = downsample(seg, maxChartPoints, maxOf)
 				c2.Lines = append(c2.Lines, svgLine{Class: classes[i], Points: points(xsT, ysLat, seg)})
 			}
 			seg = nil
@@ -596,14 +662,21 @@ func charts(reps []*Report, labels, classes []string, bps []*BreakingPoint) []sv
 	// 3. Goodput against offered rate.
 	xsRate := scale{lo: 0, hi: rateTop, from: plotX0, to: plotX1}
 	c3 := newChart("Goodput against offered rate",
-		"One dot per open-model second (hover for values). Dashed diagonal: goodput equal to the offered rate.", "offered requests per second")
+		"One dot per open-model second (every k-th second past 600 seconds; hover for values). Dashed diagonal: goodput equal to the offered rate.", "offered requests per second")
 	c3.yTicks(ysRate, rateTicks, "")
 	c3.xTicks(xsRate, rateTicks)
 	c3.Refs = append(c3.Refs, svgRef{D: fmt.Sprintf("M%g %gL%g %g", xsRate.at(0), ysRate.at(0), xsRate.at(rateTop), ysRate.at(rateTop))})
 	c3.Legend = append(c3.Legend, legendItem{Text: "goodput = offered"})
 	for i, r := range reps {
+		var open []bpSecond
 		for _, s := range bpSeconds(r, nil) {
-			if !s.open {
+			if s.open {
+				open = append(open, s)
+			}
+		}
+		k := stride(len(open), maxDots)
+		for n, s := range open {
+			if n%k != 0 {
 				continue
 			}
 			c3.Dots = append(c3.Dots, svgDot{Class: classes[i], X: xsRate.at(s.offered), Y: ysRate.at(s.good),

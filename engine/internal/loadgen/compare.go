@@ -174,7 +174,9 @@ type BinSide struct {
 	MaxP99Ms   float64 `json:"max_p99_ms"`
 }
 
-// MaxBins bounds the offered-rate bins of a comparison.
+// MaxBins sets the bin width of a comparison: the offered range divided by
+// MaxBins, rounded up to a round number, so there are at most MaxBins+1
+// bins.
 const MaxBins = 25
 
 // Compare compares report b with report a.
@@ -209,7 +211,7 @@ func Compare(a, b *Report) *Comparison {
 		if sa.Percentile != sb.Percentile || sa.LatencyMs != sb.LatencyMs {
 			c.Notes = append(c.Notes, "the runs have different SLOs")
 		}
-		if sa.Crossed && sb.Crossed {
+		if sa.Crossed && sb.Crossed && sa.OfferedRPS != nil && sb.OfferedRPS != nil {
 			d := delta(*sa.OfferedRPS, *sb.OfferedRPS)
 			c.SLO.CrossingOfferedRPS = &d
 		}
@@ -310,8 +312,8 @@ func alignSeries(a, b *Report) []AlignedPoint {
 	return out
 }
 
-// binByOffered aggregates both runs' open-model seconds into at most MaxBins
-// bins of a round width over the offered rate.
+// binByOffered aggregates both runs' open-model seconds into at most
+// MaxBins+1 bins of a round width over the offered rate.
 func binByOffered(a, b *Report) []OfferedBin {
 	sa, sb := bpSeconds(a, nil), bpSeconds(b, nil)
 	hi := 0.0

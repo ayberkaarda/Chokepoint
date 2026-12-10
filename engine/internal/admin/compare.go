@@ -78,6 +78,7 @@ func writeReportHTML(w http.ResponseWriter, r *http.Request, file string, ra, rb
 	}
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("Cache-Control", "no-store")
 	h.Set("Content-Security-Policy", loadgen.ReportCSP)
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Referrer-Policy", "no-referrer")
