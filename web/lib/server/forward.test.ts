@@ -1,0 +1,146 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { forwardAdmin } from "./forward";
+
+const calls: { url: string; init: RequestInit }[] = [];
+
+beforeEach(() => {
+  calls.length = 0;
+  process.env.CHOKEPOINT_ADMIN_URL = "http://admin.test:8081";
+  process.env.CHOKEPOINT_ADMIN_TOKEN = "s3cret";
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init: RequestInit) => {
+      calls.push({ url, init });
+      return new Response('{"ok":true}', {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          ETag: '"4"',
+          "Set-Cookie": "x=1",
+          Server: "go",
+        },
+      });
+    }),
+  );
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  delete process.env.CHOKEPOINT_ADMIN_TOKEN;
+});
+
+const req = (method: string, url: string, headers: Record<string, string> = {}, body?: string) =>
+  new Request(url, { method, headers: { host: "localhost:3000", ...headers }, body });
+
+describe("forwardAdmin", () => {
+  it("adds the token server-side and passes allowed query parameters only", async () => {
+    const res = await forwardAdmin(
+      req("GET", "http://localhost:3000/api/admin/captures?q=status:5xx&evil=1"),
+      ["captures"],
+    );
+    expect(res.status).toBe(200);
+    expect(calls[0]!.url).toBe("http://admin.test:8081/captures?q=status%3A5xx");
+    expect(new Headers(calls[0]!.init.headers).get("authorization")).toBe("Bearer s3cret");
+    expect(res.headers.get("etag")).toBe('"4"');
+    expect(res.headers.get("set-cookie")).toBeNull();
+    expect(res.headers.get("server")).toBeNull();
+  });
+
+  it("never forwards the browser's own Authorization or cookies", async () => {
+    await forwardAdmin(
+      req("GET", "http://localhost:3000/api/admin/rules", {
+        authorization: "Bearer mine",
+        cookie: "a=b",
+      }),
+      ["rules"],
+    );
+    const sent = new Headers(calls[0]!.init.headers);
+    expect(sent.get("authorization")).toBe("Bearer s3cret");
+    expect(sent.get("cookie")).toBeNull();
+  });
+
+  it("re-encodes a route label segment", async () => {
+    await forwardAdmin(req("GET", "http://localhost:3000/api/admin/stats/routes/x/series"), [
+      "stats",
+      "routes",
+      "/orders",
+      "series",
+    ]);
+    expect(calls[0]!.url).toBe("http://admin.test:8081/stats/routes/%2Forders/series");
+  });
+
+  it("refuses endpoints outside the allowlist", async () => {
+    const res = await forwardAdmin(req("GET", "http://localhost:3000/api/admin/ws"), ["ws"]);
+    expect(res.status).toBe(404);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses a mutating request from another site", async () => {
+    const res = await forwardAdmin(
+      req(
+        "PUT",
+        "http://localhost:3000/api/admin/rules",
+        { origin: "http://evil.example", "content-type": "application/json" },
+        "{}",
+      ),
+      ["rules"],
+    );
+    expect(res.status).toBe(403);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses a mutating request that is not JSON", async () => {
+    const res = await forwardAdmin(
+      req(
+        "POST",
+        "http://localhost:3000/api/admin/loadgen/runs",
+        { "sec-fetch-site": "same-origin", "content-type": "text/plain" },
+        "{}",
+      ),
+      ["loadgen", "runs"],
+    );
+    expect(res.status).toBe(415);
+  });
+
+  it("forwards a same-origin JSON write with If-Match", async () => {
+    const res = await forwardAdmin(
+      req(
+        "PUT",
+        "http://localhost:3000/api/admin/rules",
+        {
+          "sec-fetch-site": "same-origin",
+          "content-type": "application/json",
+          "if-match": '"3"',
+          "x-other": "nope",
+        },
+        '{"routes":[]}',
+      ),
+      ["rules"],
+    );
+    expect(res.status).toBe(200);
+    const sent = new Headers(calls[0]!.init.headers);
+    expect(sent.get("if-match")).toBe('"3"');
+    expect(sent.get("x-other")).toBeNull();
+    expect(calls[0]!.init.body).toBe('{"routes":[]}');
+  });
+
+  it("does not forward a body to endpoints that take none", async () => {
+    await forwardAdmin(
+      req(
+        "POST",
+        "http://localhost:3000/api/admin/loadgen/runs/045b3793f5a3a8d0/stop",
+        { "sec-fetch-site": "same-origin", "content-type": "application/json" },
+        '{"x":1}',
+      ),
+      ["loadgen", "runs", "045b3793f5a3a8d0", "stop"],
+    );
+    expect(calls[0]!.init.body).toBeUndefined();
+  });
+
+  it("refuses unknown hosts (DNS rebinding)", async () => {
+    const r = new Request("http://evil.example/api/admin/rules", {
+      headers: { host: "evil.example" },
+    });
+    expect((await forwardAdmin(r, ["rules"])).status).toBe(403);
+  });
+});
