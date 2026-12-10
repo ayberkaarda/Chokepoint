@@ -36,6 +36,9 @@ const (
 // counts HTTP answers that finished during this wall-clock second
 // (throughput) and good those of them with a status below 400 (goodput).
 type second struct {
+	// peakInFlight and peakQueue are the most requests in flight and
+	// intended sends waiting for a slot seen by the sampler this second.
+	peakInFlight, peakQueue              int64
 	offered, sent, missed, late, expired int64
 	done, good                           int64
 	codes                                [6]int64 // status classes of requests scheduled this second
@@ -58,6 +61,10 @@ type Run struct {
 	client  *http.Client
 	created time.Time
 	tr      *runTracer // nil when tracing is off
+	// inFlight counts requests sent and not yet answered; queue is the
+	// open-model queue of intended sends (nil before it exists).
+	inFlight atomic.Int64
+	queue    atomic.Pointer[chan job]
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -122,7 +129,9 @@ func (r *Run) execute(onEnd func(*Run)) {
 
 	var wg sync.WaitGroup
 	queue := make(chan job, r.c.queueSize)
+	r.queue.Store(&queue)
 	pool := &openPool{run: r, queue: queue, max: r.c.maxInFlight, wg: &wg}
+	stopSampler := r.sampleLoad()
 	for i := range r.c.phases {
 		if r.ctx.Err() != nil {
 			break
@@ -140,6 +149,7 @@ func (r *Run) execute(onEnd func(*Run)) {
 	}
 	close(queue)
 	wg.Wait()
+	stopSampler()
 	r.client.CloseIdleConnections()
 
 	r.mu.Lock()
@@ -334,6 +344,8 @@ func (r *Run) send(phase int, intended time.Time) {
 	sendOnce(req)
 	span := r.tr.start(req, intended)
 	start := time.Now()
+	r.inFlight.Add(1)
+	defer r.inFlight.Add(-1)
 	resp, err := r.client.Do(req)
 	status, kind := 0, ""
 	if err == nil {
@@ -355,6 +367,40 @@ func (r *Run) send(phase int, intended time.Time) {
 	}
 	finishSpan(span, status, kind)
 	r.recordOutcome(phase, intended, start, end, status, kind)
+}
+
+// loadSampleEvery is how often the in-flight count and the queue depth are
+// sampled; each second keeps the highest sample.
+const loadSampleEvery = 100 * time.Millisecond
+
+// sampleLoad starts sampling the requests in flight and the queue depth
+// into the per-second series; the returned function stops it and waits.
+func (r *Run) sampleLoad() (stop func()) {
+	done, exited := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(exited)
+		t := time.NewTicker(loadSampleEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case now := <-t.C:
+				n := r.inFlight.Load()
+				var q int64
+				if p := r.queue.Load(); p != nil {
+					q = int64(len(*p))
+				}
+				r.mu.Lock()
+				if s := r.sec(now); s != nil && r.final == nil {
+					s.peakInFlight = max(s.peakInFlight, n)
+					s.peakQueue = max(s.peakQueue, q)
+				}
+				r.mu.Unlock()
+			}
+		}
+	}()
+	return func() { close(done); <-exited }
 }
 
 // sec returns the second at offset t from the start, growing the series as
