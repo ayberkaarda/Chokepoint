@@ -97,3 +97,17 @@ func (m *PolicyMetrics) option(route string) metric.MeasurementOption {
 	o, _ := m.attrs.LoadOrStore(route, metric.WithAttributeSet(attribute.NewSet(attribute.String("route", route))))
 	return o.(metric.MeasurementOption)
 }
+
+// Prune drops the cached attribute options of every route for which keep
+// returns false; see RequestMetrics.Prune.
+func (m *PolicyMetrics) Prune(keep func(route string) bool) {
+	if m == nil {
+		return
+	}
+	m.attrs.Range(func(k, _ any) bool {
+		if !keep(k.(string)) {
+			m.attrs.Delete(k)
+		}
+		return true
+	})
+}
