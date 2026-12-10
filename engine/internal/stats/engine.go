@@ -340,7 +340,7 @@ func (e *Engine) Quantile(name string, window time.Duration, q float64) (time.Du
 	for sec := cur - secs; sec < cur; sec++ {
 		r.add(a, sec, e.ringLen, tmp)
 	}
-	return a.quantile(q), int64(a.histTotal)
+	return a.quantile(q), a.count
 }
 
 // Series returns one point per second for the trailing seconds (capped at the
