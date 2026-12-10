@@ -137,25 +137,17 @@ func TestTraceInFlightLoserEndsAtCancel(t *testing.T) {
 }
 
 // An inline upstream URL with credentials never names a span.
-func TestClientSpanNameHasNoCredentials(t *testing.T) {
+// A literal upstream URL names the client span by scheme and host only
+// (validation refuses user information in upstream URLs).
+func TestClientSpanNameIsSchemeAndHost(t *testing.T) {
 	tp, rec := traced(t)
 	up := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	t.Cleanup(up.Close)
-	target := strings.Replace(up.URL, "http://", "http://svc:s3cr3t@", 1)
-	p := routeProxy(t, target, config.Route{}, Options{Tracing: true, TracerProvider: tp})
+	p := routeProxy(t, up.URL+"/base", config.Route{}, Options{Tracing: true, TracerProvider: tp})
 	front := httptest.NewServer(p.Handler())
 	t.Cleanup(front.Close)
 	get(t, front, "/x")
-	for _, s := range waitSpans(t, rec, 2) {
-		if strings.Contains(s.Name(), "s3cr3t") || strings.Contains(s.Name(), "svc:") {
-			t.Errorf("span name %q carries credentials", s.Name())
-		}
-		for _, kv := range s.Attributes() {
-			if strings.Contains(kv.Value.Emit(), "s3cr3t") {
-				t.Errorf("attribute %s carries credentials", kv.Key)
-			}
-		}
-	}
+	waitSpans(t, rec, 2)
 	if c := byKind(rec.Ended(), trace.SpanKindClient); len(c) != 1 || c[0].Name() != "GET "+up.URL {
 		t.Errorf("client span %v", c)
 	}
