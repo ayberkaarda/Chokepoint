@@ -15,13 +15,16 @@
 #   2. fetch that trace from Tempo's API (GET /api/traces/<id>) and check it holds
 #      the proxy's server span (route, outcome), its client span to the upstream
 #      and the upstream's own server span, parented in that order
-#   3. check the capture entry of the request carries the same trace_id
+#   3. check the capture entry of the request carries the same trace_id (fails
+#      when capture is off, unless TRACE_CHECK_SKIP_CAPTURE=1)
 #   4. search Tempo with TraceQL for proxy spans by route
-#   5. check Grafana provisioned the dashboard and both data sources are healthy
+#   5. check Grafana provisioned the dashboard without errors, every panel query
+#      runs through it and the Prometheus data source is healthy
 #   6. check Prometheus has the proxy's request metrics and exemplars
 #
 # Env: PROXY_URL, ADMIN_URL, TEMPO_URL, GRAFANA_URL, PROM_URL,
-#      CHOKEPOINT_ADMIN_TOKEN, TRACE_PROJECT (compose project name)
+#      CHOKEPOINT_ADMIN_TOKEN, TRACE_PROJECT (compose project name),
+#      TRACE_CHECK_SKIP_CAPTURE=1 (skip step 3 on a proxy without capture)
 # Needs curl and python3.
 set -euo pipefail
 
@@ -91,14 +94,14 @@ for _ in $(seq 1 40); do
 done
 TRACE_ID="$("$PY" -c 'import secrets; print(secrets.token_hex(16))')"
 PARENT_ID="$("$PY" -c 'import secrets; print(secrets.token_hex(8))')"
-code="$(curl -s -o /dev/null -w '%{http_code}' -H "traceparent: 00-$TRACE_ID-$PARENT_ID-01" "$PROXY_URL/orders/42")"
+code="$(curl --max-time 10 -s -o /dev/null -w '%{http_code}' -H "traceparent: 00-$TRACE_ID-$PARENT_ID-01" "$PROXY_URL/orders/42")"
 [ "$code" = 200 ] || fail "GET /orders/42 answered $code"
 echo "   trace $TRACE_ID" >&2
 
 echo "2. the trace in Tempo" >&2
 # Each service exports in its own batches: wait until both have arrived.
 fetch_trace() {
-  curl -fsS -o "$1" "$TEMPO_URL/api/traces/$TRACE_ID" 2>/dev/null &&
+  curl --max-time 10 -fsS -o "$1" "$TEMPO_URL/api/traces/$TRACE_ID" 2>/dev/null &&
     grep -q chokepoint-upstream "$1" && grep -q '"GET /orders"' "$1" && grep -q '"GET healthy"' "$1"
 }
 TRACE_JSON="$(mktemp)"
@@ -150,15 +153,18 @@ print("   ok: caller -> proxy server span -> upstream attempt -> upstream server
 PY
 
 echo "3. the capture entry carries the trace id" >&2
-if curl -fsS "${AUTH[@]}" "$ADMIN_URL/captures?limit=200" 2>/dev/null | grep -q "\"trace_id\":\"$TRACE_ID\""; then
-  echo "   ok: capture entry with trace_id $TRACE_ID" >&2
+if [ "${TRACE_CHECK_SKIP_CAPTURE:-}" = 1 ]; then
+  echo "   skipped on request (TRACE_CHECK_SKIP_CAPTURE=1)" >&2
 else
-  echo "   skipped: capture is off or the entry was not found" >&2
+  caps="$(curl --max-time 10 -sS -w '\n%{http_code}' "${AUTH[@]}" "$ADMIN_URL/captures?limit=200")" || fail "GET /captures failed"
+  [ "$(echo "$caps" | tail -n1)" = 200 ] || fail "GET /captures answered $(echo "$caps" | tail -n1); capture must be on (or set TRACE_CHECK_SKIP_CAPTURE=1)"
+  echo "$caps" | grep -q "\"trace_id\":\"$TRACE_ID\"" || fail "no capture entry with trace_id $TRACE_ID"
+  echo "   ok: capture entry with trace_id $TRACE_ID" >&2
 fi
 
 echo "4. TraceQL search" >&2
 search() {
-  curl -fsS -G "$TEMPO_URL/api/search" --data-urlencode 'q={ resource.service.name = "chokepoint-proxy" && span.chokepoint.route = "/catalog" }' \
+  curl --max-time 10 -fsS -G "$TEMPO_URL/api/search" --data-urlencode 'q={ resource.service.name = "chokepoint-proxy" && span.chokepoint.route = "/catalog" }' \
     --data-urlencode "start=$(($(date +%s) - 600))" --data-urlencode "end=$(($(date +%s) + 60))" --data-urlencode limit=5 2>/dev/null |
     grep -q '"traceID"'
 }
@@ -166,7 +172,7 @@ poll 60 search || fail "TraceQL search found no /catalog traces"
 echo "   ok: traces found by span.chokepoint.route" >&2
 
 echo "5. Grafana provisioning" >&2
-dash() { curl -fsS "$GRAFANA_URL/api/dashboards/uid/chokepoint-overview" 2>/dev/null; }
+dash() { curl --max-time 10 -fsS "$GRAFANA_URL/api/dashboards/uid/chokepoint-overview" 2>/dev/null; }
 poll 60 dash >/dev/null || fail "dashboard chokepoint-overview not provisioned"
 dash | "$PY" -c '
 import json, sys
@@ -205,17 +211,17 @@ if [ "$COMPOSE" = 1 ]; then
 fi
 # The Tempo data source has no health endpoint in this Grafana version; its
 # TraceQL panels above went through it.
-out="$(curl -fsS "$GRAFANA_URL/api/datasources/uid/prometheus/health" 2>&1)" || fail "Prometheus data source health: $out"
+out="$(curl --max-time 10 -fsS "$GRAFANA_URL/api/datasources/uid/prometheus/health" 2>&1)" || fail "Prometheus data source health: $out"
 echo "$out" | grep -q '"status":"OK"' || fail "Prometheus data source: $out"
 echo "   ok: Prometheus data source healthy, Tempo answered the dashboard's TraceQL queries" >&2
 
 echo "6. Prometheus metrics and exemplars" >&2
 series() {
-  curl -fsS -G "$PROM_URL/api/v1/query" --data-urlencode 'query=sum(chokepoint_requests_total)' 2>/dev/null | grep -q '"value"'
+  curl --max-time 10 -fsS -G "$PROM_URL/api/v1/query" --data-urlencode 'query=sum(chokepoint_requests_total)' 2>/dev/null | grep -q '"value"'
 }
 poll 60 series || fail "no chokepoint_requests_total in Prometheus"
 exemplars() {
-  curl -fsS -G "$PROM_URL/api/v1/query_exemplars" --data-urlencode 'query=chokepoint_request_duration_seconds_bucket' \
+  curl --max-time 10 -fsS -G "$PROM_URL/api/v1/query_exemplars" --data-urlencode 'query=chokepoint_request_duration_seconds_bucket' \
     --data-urlencode "start=$(($(date +%s) - 600))" --data-urlencode "end=$(($(date +%s) + 60))" 2>/dev/null | grep -q '"trace_id"'
 }
 poll 60 exemplars || fail "no exemplars with trace_id on chokepoint_request_duration_seconds_bucket"
