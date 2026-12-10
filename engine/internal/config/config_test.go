@@ -333,6 +333,11 @@ func TestUnparseableUpstreamWithCredentialsNotEchoed(t *testing.T) {
 }
 
 func TestCheckUpstreamURL(t *testing.T) {
+	for _, raw := range []string{"svc:s3cret@h:1", "//svc:s3cret@h:1", "ftp://svc:s3cret@h:1"} {
+		if err := CheckUpstreamURL(raw); err == nil || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s: %v, want a refusal without the secret", raw, err)
+		}
+	}
 	if err := CheckUpstreamURL("http://svc:s3cret@h:1"); err == nil || strings.Contains(err.Error(), "s3cret") {
 		t.Errorf("credentials: %v", err)
 	}

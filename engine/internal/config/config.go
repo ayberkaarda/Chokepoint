@@ -430,13 +430,15 @@ func validateURL(raw string) error {
 		return errUpstreamCredentials
 	}
 	u, err := url.Parse(raw)
-	if err != nil {
-		return err
+	if err == nil && (u.Scheme != "http" && u.Scheme != "https" || u.Host == "") {
+		err = fmt.Errorf("want an absolute http(s) URL, got %q", raw)
 	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("want an absolute http(s) URL, got %q", raw)
+	if err != nil && strings.Contains(raw, "@") {
+		// It may carry credentials in a form no parser reads as such
+		// ("user:pass@host" without a scheme): do not quote it.
+		return errors.New(`want an absolute http(s) URL without user information (the value, which contains "@", is not shown)`)
 	}
-	return nil
+	return err
 }
 
 // hasUserinfo reports whether raw is a URL with user information. A URL that
