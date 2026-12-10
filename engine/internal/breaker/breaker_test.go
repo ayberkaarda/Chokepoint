@@ -732,3 +732,23 @@ func TestLateFailureReopensHalfOpen(t *testing.T) {
 		}
 	}
 }
+
+func TestLateFailureAgedOutKeepsTheSlotsLiveCounts(t *testing.T) {
+	b, c, _ := newTest(t)
+	d, _ := b.Allow()
+	d(Success)
+	c.Advance(10 * time.Second) // one full window: the same slot, a new bucket
+	for range 3 {
+		call(b, false)
+	}
+	// The success has left the window: a failed request of its own, and the
+	// three live successes sharing its slot must survive (3 + 1 failure).
+	d(LateFailure)
+	call(b, true)
+	call(b, false)
+	call(b, false)
+	// 5 successes + 2 failures = 2/7. Wiping the slot would leave 2/4 and trip.
+	if b.State() != Closed {
+		t.Fatal("the late failure wiped the live bucket in its old slot")
+	}
+}

@@ -418,3 +418,29 @@ func TestTraceCutResponse(t *testing.T) {
 		})
 	}
 }
+
+func TestTraceCutByClientIsError(t *testing.T) {
+	// A cut caused by the client's body is recorded as 408, not a 5xx: the
+	// span is still marked failed.
+	tp, rec := traced(t)
+	p := routeProxy(t, earlyAnswer(t), config.Route{BodyTimeout: 100 * time.Millisecond}, Options{Tracing: true, TracerProvider: tp})
+	front := httptest.NewServer(p.Handler())
+	defer front.Close()
+	if _, _, err := stalledUpload(t, front.Listener.Addr().String()); err == nil {
+		t.Error("the cut response ended cleanly")
+	}
+	servers := byKind(waitSpans(t, rec, 2), trace.SpanKindServer)
+	if len(servers) != 1 {
+		t.Fatalf("want one server span, got %d", len(servers))
+	}
+	srv := servers[0]
+	if v := attr(srv, AttrOutcome); v.AsString() != OutcomeCut {
+		t.Errorf("outcome %q, want %q", v.AsString(), OutcomeCut)
+	}
+	if v := attr(srv, "http.response.status_code"); v.AsInt64() != http.StatusRequestTimeout {
+		t.Errorf("status %d, want the recorded 408", v.AsInt64())
+	}
+	if srv.Status().Code != codes.Error {
+		t.Errorf("span status %v, want an error", srv.Status())
+	}
+}

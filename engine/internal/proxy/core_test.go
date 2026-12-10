@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -980,5 +981,127 @@ func TestCutResponseDoesNotCreditRetryBudget(t *testing.T) {
 				t.Errorf("retry budget deposits = %d, want %d", d, tc.want)
 			}
 		})
+	}
+}
+
+// pipelined writes raw on a new connection and reads the first response and,
+// if the server answers again on the same connection, the second one. It
+// returns the first status and the second body ("" when the connection was
+// closed instead).
+func pipelined(t *testing.T, addr, raw string) (int, string) {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = io.WriteString(conn, raw) // fails once the server closes: fine
+	}()
+	defer wg.Wait()
+	defer func() { _ = conn.Close() }()
+	br := bufio.NewReader(conn)
+	first, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, first.Body)
+	_ = first.Body.Close()
+	second, err := http.ReadResponse(br, nil)
+	if err != nil {
+		return first.StatusCode, ""
+	}
+	b, _ := io.ReadAll(second.Body)
+	_ = second.Body.Close()
+	return first.StatusCode, fmt.Sprintf("%d %s", second.StatusCode, b)
+}
+
+func TestEarlyAnswerDoesNotSmuggleTheUpload(t *testing.T) {
+	// The upstream refuses an upload without reading it. The rest of the
+	// body is still on the client connection when the answer is relayed: it
+	// must never be read as the next request, whatever it contains.
+	var smuggled atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/smuggled":
+			smuggled.Add(1)
+		case "/up":
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, "second")
+	}))
+	defer up.Close()
+	p := routeProxy(t, up.URL, config.Route{}, Options{})
+	front := httptest.NewServer(p.Handler())
+	defer front.Close()
+
+	inner := "GET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n"
+	payload := func(n int) string { return strings.Repeat(inner, n/len(inner)) }
+	for name, req := range map[string]string{
+		"content-length": func() string {
+			b := payload(400 << 10)
+			return "POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: " + strconv.Itoa(len(b)) + "\r\n\r\n" + b
+		}(),
+		"chunked": func() string {
+			b := payload(100 << 10)
+			return "POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" +
+				strconv.FormatInt(int64(len(b)), 16) + "\r\n" + b + "\r\n0\r\n\r\n"
+		}(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			for i := 0; i < 10; i++ {
+				status, second := pipelined(t, front.Listener.Addr().String(), req+"GET /second HTTP/1.1\r\nHost: x\r\n\r\n")
+				if status != http.StatusUnauthorized {
+					t.Fatalf("run %d: first answer %d, want the upstream's 401", i, status)
+				}
+				if second != "" && second != "200 second" {
+					t.Fatalf("run %d: second answer %q, want the connection closed or GET /second", i, second)
+				}
+			}
+		})
+	}
+	if n := smuggled.Load(); n != 0 {
+		t.Errorf("the upstream received %d smuggled requests", n)
+	}
+}
+
+func TestCutByMalformedUploadIsLocal(t *testing.T) {
+	// The upstream answered early; then the client's chunked framing breaks.
+	// The client sees the cut, recorded as its own 400.
+	rec := &fakeRecorder{}
+	s := newSink()
+	p := routeProxy(t, earlyAnswer(t), config.Route{}, Options{Stats: rec, Stages: Stages{Capture: Capture(s, 1024)}})
+	front := httptest.NewServer(p.Handler())
+	defer front.Close()
+
+	conn, err := net.Dial("tcp", front.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(conn, "POST /up HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.WriteString(conn, "zz\r\n") // not a chunk size
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "hello" || err == nil {
+		t.Errorf("client got %d %q, %v; want 200 \"hello\" then a read error", resp.StatusCode, body, err)
+	}
+	if e := s.first(t); e.Status != http.StatusBadRequest {
+		t.Errorf("captured %d, want 400", e.Status)
+	}
+	rec.mu.Lock()
+	got := append([]recorded(nil), rec.got...)
+	rec.mu.Unlock()
+	if len(got) != 1 || got[0].code != http.StatusBadRequest {
+		t.Errorf("stats recorded %v, want one 400", got)
 	}
 }
