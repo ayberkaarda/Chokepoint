@@ -64,7 +64,7 @@ Design: [ADR-0007](../adr/0007-breaking-point-detection.md). The same ramp was r
 
 ```json
 {"method": "goodput-ratio", "detected": true, "confidence": "high", "points": 40,
- "threshold": 0.9, "smoothing_s": 3, "confirm_s": 5, "peak_goodput_rps": 339.3,
+ "threshold": 0.9, "smoothing_s": 3, "confirm_s": 5, "lag_s": 0, "peak_goodput_rps": 339.3,
  "knee": {"second": 17, "offered_rps": 378, "goodput_rps": 249, "ratio": 0.659,
           "last_ok_offered_rps": 359, "baseline_s": 17},
  "sustainable": {"percentile": 99, "latency_ms": 250, "sustain_s": 2, "found": true,
