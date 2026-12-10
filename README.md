@@ -13,7 +13,7 @@ English | [Türkçe](README.tr.md)
 
 </div>
 
-> **Pre-release.** Phases P0 (skeleton) and P1 (forwarding core) are done: the Go module, the Next.js dashboard shell, the Docker Compose stack with demo upstreams and observability, CI, and the proxy's own forwarding loop with routing, upstream pools, timeouts, streaming, WebSocket passthrough and graceful shutdown. Everything else described below as a mode or a feature is planned per phase and is not built yet. The images are design mockups. See [Project status](#project-status).
+> **Pre-release.** Phases P0 (skeleton), P1 (forwarding core) and P2 (limiters and breaker) are done: the Go module, the Next.js dashboard shell, the Docker Compose stack with demo upstreams and observability, CI, the proxy's own forwarding loop with routing, upstream pools, timeouts, streaming, WebSocket passthrough and graceful shutdown, and per-route rate limiting and circuit breaking. Everything else described below as a mode or a feature is planned per phase and is not built yet. The images are design mockups. See [Project status](#project-status).
 
 **Worth a look:**
 
@@ -32,7 +32,7 @@ The recording arrives in P6.
 
 All three modes share one proxy core and one dashboard. The forwarding core under them is built (P1); the mode features are planned, not built yet; the phase that delivers each part is listed in [Project status](#project-status).
 
-- **Gateway mode.** Built: longest-prefix routing matched at path segment boundaries (`/orders` matches `/orders/1`, not `/orderszzz`) with optional methods, round-robin over an upstream's endpoints, per-route upstream inactivity timeout (`504`) and request body idle timeout (`408`), paths with dot segments refused with `400`, streamed and chunked responses, WebSocket passthrough, and graceful drain on shutdown. Planned: rate limiting (local token bucket or Redis sliding window keyed by a header), a circuit breaker (closed, open, half-open with a probe quota, `503` with `Retry-After` when open), live per-route latency percentiles, and versioned rules changed at runtime without a restart.
+- **Gateway mode.** Built: longest-prefix routing matched at path segment boundaries (`/orders` matches `/orders/1`, not `/orderszzz`) with optional methods, round-robin over an upstream's endpoints, per-route upstream inactivity timeout (`504`) and request body idle timeout (`408`), paths with dot segments refused with `400`, streamed and chunked responses, WebSocket passthrough, and graceful drain on shutdown; rate limiting with a lock-free local token bucket or a Redis sliding window shared by all replicas, keyed per route, client IP or header (`429` with `Retry-After` and `X-RateLimit-*`; if Redis is unavailable each replica enforces the limit locally); a circuit breaker per route (closed, open, half-open with a probe quota, `503` with `Retry-After` when open, the upstream not contacted). Planned: live per-route latency percentiles, and versioned rules changed at runtime without a restart.
 - **Inspect mode.** Capture of request/response pairs, a filter over the live stream (route, status, latency above a threshold, text search), edit and replay of a captured request, and a JSON diff of two responses.
 - **Chaos/Load mode.** Fault injection by rule (delay, error status, dropped connection, each with a probability), load runs against a target with open and closed models and ramps, and a run report with request rate, error rate and the latency distribution over time, marking where p99 crosses the SLO.
 
@@ -140,7 +140,7 @@ cd Chokepoint
 docker compose -f deploy/docker-compose.yml up --build
 ```
 
-Every service has a healthcheck, and dependents wait for their dependencies to be healthy. The data plane on `:8080` routes each request to the route with the longest matching path prefix, matched at segment boundaries, per [`deploy/chokepoint/rules.yaml`](deploy/chokepoint/rules.yaml): `/orders` to `upstream-healthy`, `/search` to `upstream-slow`, `/payments` to `upstream-flaky` (about 20% of answers are `500` on purpose), `/reports` to `upstream-degrading`, and everything else to `upstream-healthy`. The `rate_limit`, `breaker` and `faults` fields are parsed and validated but not enforced yet.
+Every service has a healthcheck, and dependents wait for their dependencies to be healthy. The data plane on `:8080` routes each request to the route with the longest matching path prefix, matched at segment boundaries, per [`deploy/chokepoint/rules.yaml`](deploy/chokepoint/rules.yaml): `/orders` to `upstream-healthy`, `/search` to `upstream-slow`, `/payments` to `upstream-flaky` (about 20% of answers are `500` on purpose), `/reports` to `upstream-degrading`, and everything else to `upstream-healthy`. Rate limits and breakers are enforced: `/limited` admits five requests per 10 s per client IP (the sixth gets `429`), and the breaker of `/payments` opens under steady traffic and answers `503` until its probes succeed. The `faults` fields are parsed and validated but not enforced yet.
 
 | Service (compose name) | Host port | Health |
 |---|---|---|
@@ -216,7 +216,7 @@ The proxy reads its settings from flags or the environment: `CHOKEPOINT_LISTEN` 
 | web build | `pnpm build` (in `web`) | Next.js production build |
 | smoke | `docker compose -f deploy/docker-compose.yml up -d --build --wait` then `scripts/smoke.sh` | The whole stack, every health endpoint and one proxied request |
 
-The Go tests check for leaked goroutines with `goleak`. Later phases add property tests for the limiters ("never admits more than limit plus burst in any window") and a two-replica limiter accuracy test.
+The Go tests check for leaked goroutines with `goleak`. The limiters have property tests over seeded random arrival patterns ("never admits more than limit plus burst in any window"); the Redis tests run against a real Redis named by `CHOKEPOINT_TEST_REDIS` (CI starts one) and are skipped when it is unset.
 
 ### CI
 
@@ -239,7 +239,7 @@ The zero-latency ratio mostly measures the extra network hop, not proxy cost: wi
 
 **Reproduce:** run `scripts/bench-p1.sh` from the repository root (a Linux container is recommended for stable numbers). It builds the binaries, runs the four measurements, rewrites `docs/benchmarks/p1-forwarding.md` and exits non-zero when the gate fails; `SERVICE_TIME`, `CONC`, `DUR` and `RUNS` override the defaults. The `bench` workflow runs the same script on demand and weekly, never as a pull request gate.
 
-Limiter accuracy across replicas (P2) and load generator accuracy against a reference tool (P5) follow with their phases.
+P2 limiter accuracy across replicas, recorded on 2026-12-10 with [`scripts/bench-p2-limiter.sh`](scripts/bench-p2-limiter.sh): two proxy replicas share a 100 req/s `sliding_window` limit in Redis under 400 req/s of open-model load for 40 s. They admitted **100.00 req/s** with evenly spaced arrivals and **99.97 req/s** with Poisson arrivals (gate 95 to 105: **PASS**); a local token bucket in the same setup admits 200 req/s. Full table: [docs/benchmarks/p2-limiter-accuracy.md](docs/benchmarks/p2-limiter-accuracy.md); design and trade-offs: [ADR-0003](docs/adr/0003-sliding-window-rate-limit.md). Load generator accuracy against a reference tool (P5) follows with its phase.
 
 ## Project status
 
@@ -247,8 +247,8 @@ Limiter accuracy across replicas (P2) and load generator accuracy against a refe
 |---|---|---|
 | P0 | Skeleton: Go module, Next.js dashboard shell, Compose stack with demo upstreams and observability, CI | Done |
 | P1 | Forwarding core: listener, router, upstream pool, timeouts, streaming, header hygiene, graceful shutdown | Done |
-| P2 | Limiters and breaker: token bucket, Redis sliding window, circuit breaker, property tests | Next |
-| P3 | Stats and admin: per-route stats engine, admin REST and WebSocket, versioned rules with hot reload | Planned |
+| P2 | Limiters and breaker: token bucket, Redis sliding window, circuit breaker, property tests | Done |
+| P3 | Stats and admin: per-route stats engine, admin REST and WebSocket, versioned rules with hot reload | Next |
 | P4 | Capture and replay: capture ring, filters, edit and replay, response diff | Planned |
 | P5 | Fault injection and load generator: delay, status and drop faults, open and closed models, ramps, run reports | Planned |
 | P6 | Dashboard and observability polish: traffic wall, histograms, rule editor, load run view, traces through the proxy, Grafana dashboard, demo recording, benchmarks | Planned |
@@ -257,10 +257,10 @@ The current phase, open pull request, last CI result and next step are tracked i
 
 ### Known limitations
 
-- **Forwarding core only:** the proxy routes and forwards; rate limits, breakers and faults in the rules are parsed and validated but not enforced until P2 and P5, and capture and load runs do not exist yet.
+- **No faults, capture or load runs yet:** the proxy routes, forwards, rate-limits and breaks circuits; faults in the rules are parsed and validated but not enforced until P5, capture and load runs do not exist yet, and rules are read at start-up until hot reload arrives in P3.
 - **HTTP/1.1 only:** HTTP/2, gRPC and HTTPS interception are out of the core scope.
 - **Mockups, not screenshots:** the design preview shows the planned dashboard, not the running one.
-- **Benchmarks cover forwarding only:** limiter and load generator numbers follow in P2 and P5, and the P1 numbers come from one development machine.
+- **Benchmarks cover forwarding and limiter accuracy:** load generator numbers follow in P5, and the numbers come from one development machine.
 
 ## Project structure
 
@@ -282,8 +282,8 @@ Chokepoint/
 | Document | Contents |
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Component and request sequence diagrams, packages, rule model, core engineering problems |
-| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-own-forwarding-loop.md) own forwarding loop instead of `httputil.ReverseProxy`, [0002](docs/adr/0002-benchmark-methodology.md) benchmark methodology for forwarding overhead |
-| [docs/benchmarks/](docs/benchmarks/) | Recorded benchmark results: [P1 forwarding](docs/benchmarks/p1-forwarding.md) |
+| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-own-forwarding-loop.md) own forwarding loop instead of `httputil.ReverseProxy`, [0002](docs/adr/0002-benchmark-methodology.md) benchmark methodology for forwarding overhead, [0003](docs/adr/0003-sliding-window-rate-limit.md) weighted sliding-window counter in Redis for shared rate limits |
+| [docs/benchmarks/](docs/benchmarks/) | Recorded benchmark results: [P1 forwarding](docs/benchmarks/p1-forwarding.md), [P2 limiter accuracy](docs/benchmarks/p2-limiter-accuracy.md) |
 | [docs/STATUS.md](docs/STATUS.md) | Current phase, open pull request, last CI result, next step |
 
 ## License
