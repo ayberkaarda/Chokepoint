@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -9,6 +10,9 @@ import (
 	"sync"
 	"time"
 )
+
+// errBadSwitch is recorded when the upstream's 101 does not match the request.
+var errBadSwitch = errors.New("bad protocol switch from upstream")
 
 // tunnel completes an HTTP/1.1 protocol switch (e.g. WebSocket): it hijacks
 // the client connection, relays the upstream's 101 response and then copies
@@ -20,6 +24,7 @@ func (p *Proxy) tunnel(w http.ResponseWriter, r *http.Request, resp *http.Respon
 	if reqType == "" || !strings.EqualFold(reqType, respType) || !ok {
 		_ = resp.Body.Close()
 		p.log.WarnContext(r.Context(), "bad protocol switch", "requested", reqType, "got", respType)
+		exchangeFrom(r.Context()).setError(errBadSwitch)
 		http.Error(w, "bad protocol switch from upstream", http.StatusBadGateway)
 		return
 	}
@@ -55,12 +60,16 @@ func (p *Proxy) tunnel(w http.ResponseWriter, r *http.Request, resp *http.Respon
 	removeHopHeaders(resp.Header)
 	resp.Header.Set("Connection", "Upgrade")
 	resp.Header.Set("Upgrade", respType)
+
 	resp.Body = nil // Write sends the status line and headers only
 	if err := resp.Write(brw); err != nil {
 		return
 	}
 	if err := brw.Flush(); err != nil {
 		return
+	}
+	if ex := exchangeFrom(r.Context()); ex != nil && ex.onSwitch != nil {
+		ex.onSwitch(resp.Header)
 	}
 
 	done := make(chan struct{}, 2)
