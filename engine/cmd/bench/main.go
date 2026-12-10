@@ -88,8 +88,8 @@ func main() {
 			_ = json.NewEncoder(os.Stdout).Encode(r)
 			return
 		}
-		fmt.Printf("sent=%d skipped=%d admitted=%d limited=%d other=%d errors=%d admitted_rps=%.2f per_target=%v\n",
-			r.Sent, r.Skipped, r.Admitted, r.Limited, r.Other, r.Errors, r.AdmittedRPS, r.AdmittedPerTarget)
+		fmt.Printf("sent=%d skipped=%d admitted=%d limited=%d other=%d errors=%d admitted_rps=%.2f per_target=%v p50=%.2fms p99=%.2fms p99.9=%.2fms\n",
+			r.Sent, r.Skipped, r.Admitted, r.Limited, r.Other, r.Errors, r.AdmittedRPS, r.AdmittedPerTarget, r.P50Ms, r.P99Ms, r.P999Ms)
 		return
 	}
 
