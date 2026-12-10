@@ -169,6 +169,9 @@ services:
       CHOKEPOINT_LISTEN: ":8080"
       CHOKEPOINT_ADMIN_LISTEN: ":8081"
       CHOKEPOINT_CONFIG: /etc/chokepoint/rules.yaml
+      # Bearer token for the admin API's state-changing endpoints and /ws.
+      # Empty leaves them open; the admin port is published on loopback only.
+      CHOKEPOINT_ADMIN_TOKEN: ${CHOKEPOINT_ADMIN_TOKEN:-}
       REDIS_ADDR: redis:6379
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_SERVICE_NAME: chokepoint-proxy
@@ -203,6 +206,7 @@ services:
     restart: unless-stopped
     environment:
       CHOKEPOINT_ADMIN_URL: http://proxy:8081
+      CHOKEPOINT_ADMIN_TOKEN: ${CHOKEPOINT_ADMIN_TOKEN:-}
       PORT: "3000"
       HOSTNAME: 0.0.0.0
     ports:
