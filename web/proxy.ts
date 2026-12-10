@@ -40,14 +40,9 @@ export function proxy(request: NextRequest) {
   return response;
 }
 
+// Every page request, prefetches included (they render the same HTML, so
+// they get the same host check and CSP). Skipped: the API routes (each checks
+// the host itself) and Next's own assets.
 export const config = {
-  matcher: [
-    {
-      source: "/((?!api|_next/|favicon.ico|icon.svg).*)",
-      missing: [
-        { type: "header", key: "next-router-prefetch" },
-        { type: "header", key: "purpose", value: "prefetch" },
-      ],
-    },
-  ],
+  matcher: ["/((?!api/|api$|_next/|favicon\\.ico$|icon\\.svg$).*)"],
 };
