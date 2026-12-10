@@ -246,7 +246,9 @@ export function buildFlow({ moments, index, rules, latest, maxLanes = 5 }: Build
       rate: minute.get(route)?.rps ?? 0,
       now: m?.routes[route]?.count ?? 0,
     }))
-    .filter((r) => r.rate > 0 || r.now > 0)
+    // A lane needs traffic in the last few seconds; a route quiet since (say,
+    // a finished load run) is listed as idle even if its minute is not empty.
+    .filter((r) => sumOver(moments, index, 3, (x) => x.routes[r.route]?.count) > 0)
     .sort((a, b) => b.rate - a.rate || b.now - a.now || a.route.localeCompare(b.route));
   const shown = ranked.slice(0, maxLanes);
   const ruleRoutes = (rules?.routes ?? []).map((r) => r.match.path_prefix);
