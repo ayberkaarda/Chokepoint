@@ -54,9 +54,16 @@ func NewTransport() *http.Transport {
 var copyBufPool = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
 
 // forward is the last stage: it sends the request to the next endpoint of the
-// matched route and streams the response back.
+// matched route and streams the response back. Routes with retry or hedge
+// rules take forwardResilient for the requests those rules can apply to.
 func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 	rt := RouteFrom(r.Context())
+	if rt != nil && rt.res != nil && rt.Pool != nil {
+		if plan := rt.res.plan(r); plan.retry || plan.hedge {
+			p.forwardResilient(w, r, rt, plan)
+			return
+		}
+	}
 	var target *url.URL
 	if rt != nil && rt.Pool != nil {
 		target = rt.Pool.Next()
@@ -73,20 +80,8 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancelCause(r.Context())
 	defer cancel(nil)
-	// A shallow copy with a fresh URL and header map: the only parts that are
-	// changed. (Request.Clone would also deep-copy fields the proxy never
-	// touches, and this is the hot path.)
-	out := r.WithContext(ctx)
-	out.RequestURI = ""
-	out.Close = false
-	u := &url.URL{Scheme: target.Scheme, Host: target.Host, RawQuery: r.URL.RawQuery}
-	u.Path, u.RawPath = joinURLPath(target, r.URL)
-	out.URL = u
-	out.Host = target.Host
-	out.Header = r.Header.Clone()
-	if out.Header == nil {
-		out.Header = http.Header{}
-	}
+	upgrade := upgradeType(r.Header)
+	out := outbound(ctx, r, target, outboundHeader(r, upgrade))
 
 	// The header timer measures upstream inactivity: it is restarted by every
 	// read of the request body, so a slow upload is not mistaken for a slow
@@ -101,32 +96,6 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 		out.Body = body
 	}
 
-	upgrade := upgradeType(r.Header)
-	removeHopHeaders(out.Header) // also drops a refused Upgrade such as h2c
-	if upgrade != "" {
-		out.Header.Set("Connection", "Upgrade")
-		out.Header.Set("Upgrade", upgrade)
-	}
-	// "TE: trailers" is the one hop-by-hop value that must reach the upstream.
-	if headerHasToken(r.Header, "Te", "trailers") {
-		out.Header.Set("Te", "trailers")
-	}
-	if _, ok := out.Header["User-Agent"]; !ok {
-		out.Header["User-Agent"] = []string{""} // keep the transport from adding its own
-	}
-	if ip, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		if prior := out.Header.Values("X-Forwarded-For"); len(prior) > 0 {
-			ip = strings.Join(prior, ", ") + ", " + ip
-		}
-		out.Header.Set("X-Forwarded-For", ip)
-	}
-	out.Header.Set("X-Forwarded-Host", r.Host)
-	if r.TLS != nil {
-		out.Header.Set("X-Forwarded-Proto", "https")
-	} else {
-		out.Header.Set("X-Forwarded-Proto", "http")
-	}
-
 	ht.start()
 	resp, err := p.transport.RoundTrip(out)
 	if fired := ht.stop(); fired && err == nil {
@@ -135,7 +104,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 		resp, err = nil, errUpstreamTimeout
 	}
 	if err != nil {
-		p.upstreamError(ctx, w, r, body, target, err)
+		p.upstreamError(ctx, w, r, body, target.Host, err)
 		return
 	}
 
@@ -144,11 +113,68 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
+	p.writeResponse(w, r, resp, ex)
+}
 
+// outboundHeader returns the header sent upstream: the client's header
+// without hop-by-hop fields, plus the X-Forwarded-* fields.
+func outboundHeader(r *http.Request, upgrade string) http.Header {
+	h := r.Header.Clone()
+	if h == nil {
+		h = http.Header{}
+	}
+	removeHopHeaders(h) // also drops a refused Upgrade such as h2c
+	if upgrade != "" {
+		h.Set("Connection", "Upgrade")
+		h.Set("Upgrade", upgrade)
+	}
+	// "TE: trailers" is the one hop-by-hop value that must reach the upstream.
+	if headerHasToken(r.Header, "Te", "trailers") {
+		h.Set("Te", "trailers")
+	}
+	if _, ok := h["User-Agent"]; !ok {
+		h["User-Agent"] = []string{""} // keep the transport from adding its own
+	}
+	if ip, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		if prior := h.Values("X-Forwarded-For"); len(prior) > 0 {
+			ip = strings.Join(prior, ", ") + ", " + ip
+		}
+		h.Set("X-Forwarded-For", ip)
+	}
+	h.Set("X-Forwarded-Host", r.Host)
+	if r.TLS != nil {
+		h.Set("X-Forwarded-Proto", "https")
+	} else {
+		h.Set("X-Forwarded-Proto", "http")
+	}
+	return h
+}
+
+// outbound returns the request sent to target: a shallow copy of r with a
+// fresh URL and the given header, the only parts that change. (Request.Clone
+// would also deep-copy fields the proxy never touches, and this is the hot
+// path.) The caller sets the body.
+func outbound(ctx context.Context, r *http.Request, target *url.URL, h http.Header) *http.Request {
+	out := r.WithContext(ctx)
+	out.RequestURI = ""
+	out.Close = false
+	u := &url.URL{Scheme: target.Scheme, Host: target.Host, RawQuery: r.URL.RawQuery}
+	u.Path, u.RawPath = joinURLPath(target, r.URL)
+	out.URL = u
+	out.Host = target.Host
+	out.Header = h
+	return out
+}
+
+// writeResponse relays the upstream response: headers without hop-by-hop
+// fields and the proxy's own markers, the status, the body (streamed) and
+// the trailers.
+func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, ex *exchange) {
 	removeHopHeaders(resp.Header)
-	// The fault marker is the proxy's own: an upstream's copy would make its
-	// answer look like an injected fault.
+	// The fault and attempt markers are the proxy's own: an upstream's copy
+	// would make its answer look like an injected fault or a retried request.
 	resp.Header.Del(FaultHeader)
+	resp.Header.Del(AttemptsHeader)
 	h := w.Header()
 	for k, vs := range resp.Header {
 		h[k] = append(h[k], vs...)
@@ -173,7 +199,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (p *Proxy) upstreamError(ctx context.Context, w http.ResponseWriter, r *http.Request, body *clientBody, target *url.URL, err error) {
+func (p *Proxy) upstreamError(ctx context.Context, w http.ResponseWriter, r *http.Request, body *clientBody, host string, err error) {
 	exchangeFrom(r.Context()).setError(err)
 	// Failures of the client's own body come first: a stalled body also
 	// cancels the request context (the server treats the read deadline as a
@@ -181,7 +207,7 @@ func (p *Proxy) upstreamError(ctx context.Context, w http.ResponseWriter, r *htt
 	if body != nil {
 		switch {
 		case body.timedOut.Load():
-			p.log.WarnContext(r.Context(), "request body idle timeout", "upstream", target.Host)
+			p.log.WarnContext(r.Context(), "request body idle timeout", "upstream", host)
 			exchangeFrom(r.Context()).markLocal() // the client's fault, not the upstream's
 			w.Header().Set("Connection", "close")
 			http.Error(w, http.StatusText(http.StatusRequestTimeout), http.StatusRequestTimeout)
@@ -198,16 +224,23 @@ func (p *Proxy) upstreamError(ctx context.Context, w http.ResponseWriter, r *htt
 		exchangeFrom(r.Context()).markClientGone()
 		return // nothing to answer; observe records 499
 	}
-	status := http.StatusBadGateway
+	status := upstreamStatus(ctx, err)
+	p.log.WarnContext(r.Context(), "upstream error", "upstream", host, "status", status, "err", err)
+	http.Error(w, http.StatusText(status), status)
+}
+
+// upstreamStatus is the status the proxy answers with for a failed
+// exchange: 504 when the upstream timed out, 502 otherwise. ctx is the
+// exchange's context, whose cause tells a route timeout apart.
+func upstreamStatus(ctx context.Context, err error) int {
 	var ne net.Error
 	switch {
 	case errors.Is(err, errUpstreamTimeout) || errors.Is(context.Cause(ctx), errUpstreamTimeout):
-		status = http.StatusGatewayTimeout
+		return http.StatusGatewayTimeout
 	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()):
-		status = http.StatusGatewayTimeout
+		return http.StatusGatewayTimeout
 	}
-	p.log.WarnContext(r.Context(), "upstream error", "upstream", target.Host, "status", status, "err", err)
-	http.Error(w, http.StatusText(status), status)
+	return http.StatusBadGateway
 }
 
 // copyResponse streams the upstream body to the client. Responses of unknown

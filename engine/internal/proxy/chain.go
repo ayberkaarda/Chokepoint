@@ -46,6 +46,7 @@ type exchange struct {
 	// Filled by forward for the capture stage.
 	target   *url.URL          // the endpoint the request was sent to
 	err      error             // why forwarding failed, if it did
+	attempts int               // upstream attempts sent, when retry or hedge rules applied
 	onSwitch func(http.Header) // called with the 101 headers once relayed
 }
 

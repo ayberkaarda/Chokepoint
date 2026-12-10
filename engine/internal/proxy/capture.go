@@ -79,6 +79,7 @@ func Capture(sink CaptureSink, bodyLimit int) Middleware {
 					Duration:      time.Since(start),
 					Route:         UnmatchedRoute,
 					Upstream:      upstreamLabel(ex),
+					Attempts:      ex.attempts,
 				}
 				if ex.route != nil {
 					e.Route = ex.route.Name

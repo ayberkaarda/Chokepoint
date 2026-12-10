@@ -39,6 +39,11 @@ const StatusDropped = 444
 // from upstream responses, so only the proxy can set it.
 const FaultHeader = "X-Chokepoint-Fault"
 
+// AttemptsHeader is set on responses of routes with retry or hedge rules
+// when more than one upstream attempt was sent for the request: its value is
+// the number of attempts. Forwarding removes it from upstream responses.
+const AttemptsHeader = "X-Chokepoint-Attempts"
+
 // Default timeouts applied when neither the route nor Options set one.
 const (
 	DefaultUpstreamTimeout = 30 * time.Second
@@ -56,6 +61,8 @@ type Proxy struct {
 	idle      interface{ CloseIdleConnections() }
 	metrics   *telemetry.RequestMetrics
 	stats     Recorder
+	latency   LatencySource
+	resMet    *telemetry.ResilienceMetrics
 	log       *slog.Logger
 	tracing   bool
 	chain     http.Handler
@@ -73,7 +80,13 @@ type Options struct {
 	// connections, whose lifetime is not a latency) under the same route
 	// label as Metrics.
 	Stats Recorder
-	Log   *slog.Logger
+	// Latency, when set, supplies the route latency percentiles that hedge
+	// rules with a percentile delay (after: p95) follow; without it they use
+	// their max_delay.
+	Latency LatencySource
+	// Resilience records retries, hedges and budget refusals.
+	Resilience *telemetry.ResilienceMetrics
+	Log        *slog.Logger
 	// UpstreamTimeout (upstream inactivity before response headers) and
 	// BodyTimeout (idle gap while reading the request body) are the route
 	// defaults; zero picks DefaultUpstreamTimeout and DefaultBodyTimeout,
@@ -97,6 +110,13 @@ type Recorder interface {
 	Record(route string, status int, d time.Duration)
 }
 
+// LatencySource reports a latency quantile of a route over a trailing
+// window and the number of samples it is based on; the stats engine
+// implements it.
+type LatencySource interface {
+	Quantile(route string, window time.Duration, q float64) (time.Duration, int64)
+}
+
 // New builds a proxy serving cfg.
 func New(cfg *config.Config, opts Options) *Proxy {
 	if opts.Transport == nil {
@@ -114,6 +134,8 @@ func New(cfg *config.Config, opts Options) *Proxy {
 		transport: opts.Transport,
 		metrics:   opts.Metrics,
 		stats:     opts.Stats,
+		latency:   opts.Latency,
+		resMet:    opts.Resilience,
 		log:       opts.Log,
 		tracing:   opts.Tracing,
 		policies:  opts.Policies,

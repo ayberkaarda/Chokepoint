@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"net/url"
+	"slices"
 	"sync/atomic"
 )
 
@@ -50,4 +51,22 @@ func (p *Pool) Next() *url.URL {
 		return p.endpoints[0]
 	}
 	return p.endpoints[(p.next.Add(1)-1)%n]
+}
+
+// NextExcept returns the next endpoint in round-robin order that is not in
+// avoid, or the plain next endpoint when every endpoint is in avoid. Retries
+// and hedged attempts use it to reach a different endpoint than the attempts
+// before them whenever the pool has one.
+func (p *Pool) NextExcept(avoid []*url.URL) *url.URL {
+	n := len(p.endpoints)
+	if n <= 1 || len(avoid) == 0 {
+		return p.Next()
+	}
+	for range n {
+		u := p.Next()
+		if !slices.Contains(avoid, u) {
+			return u
+		}
+	}
+	return p.Next()
 }

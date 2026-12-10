@@ -29,6 +29,10 @@ type Route struct {
 	// Options.Policies when the table was compiled; nil when there is none.
 	Policy any
 
+	// res holds the retry and hedge settings and budgets; nil when the rule
+	// has neither.
+	res *resilience
+
 	prefix  string
 	methods []string // empty: any method
 	id      string
@@ -119,14 +123,21 @@ func compile(cfg *config.Config, fallback *url.URL, d Defaults, pol Policies, pr
 		}
 		t.routes = append(t.routes, rt)
 	}
-	if pol != nil {
-		var old map[string]*Route
-		if prev != nil {
-			old = make(map[string]*Route, len(prev.routes))
-			for _, rt := range prev.routes {
-				old[rt.ID()] = rt
-			}
+	var old map[string]*Route
+	if prev != nil {
+		old = make(map[string]*Route, len(prev.routes))
+		for _, rt := range prev.routes {
+			old[rt.ID()] = rt
 		}
+	}
+	for _, rt := range t.routes {
+		var before *resilience
+		if o := old[rt.ID()]; o != nil {
+			before = o.res
+		}
+		rt.res = newResilience(rt.Rule, before)
+	}
+	if pol != nil {
 		for _, rt := range t.routes {
 			rt.Policy = pol.Build(rt, old[rt.ID()])
 			delete(old, rt.ID())
