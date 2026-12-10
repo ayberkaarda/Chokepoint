@@ -89,19 +89,24 @@ func TestNoteHeaderExtendedForm(t *testing.T) {
 	if !strings.Contains(string(body), `"note":"limit 100%"`) {
 		t.Errorf("plain note: %s", body)
 	}
-	for _, bad := range []string{"UTF-8''%ZZ", "UTF-8''%C3%28"} {
+	resp, body = put("utf-8'tr'kural%C4%B1", `"4"`) // a language tag is accepted
+	expect(t, resp, body, http.StatusOK)
+	if !strings.Contains(string(body), `"note":"kuralı"`) {
+		t.Errorf("language tag: %s", body)
+	}
+	for _, bad := range []string{"UTF-8''%ZZ", "UTF-8''%C3%28", "UTF-8''a%0D%0AX-Evil:%201", "UTF-8''%1B[31m", "UTF-8''x%E2%80%AEy", "UTF-8''%E2%81%A6", "UTF-8''%00", "UTF-8'no-closing-quote"} {
 		resp, body = put(bad, `"4"`)
 		expect(t, resp, body, http.StatusBadRequest)
 	}
 	// The 200-byte cap applies to the decoded text (2 bytes per "ı").
 	long := strings.Repeat("%C4%B1", 150)
-	resp, body = put("UTF-8''"+long, `"4"`)
+	resp, body = put("UTF-8''"+long, `"5"`)
 	expect(t, resp, body, http.StatusOK)
 	if !strings.Contains(string(body), `"note":"`+strings.Repeat("ı", 100)+`"`) {
 		t.Errorf("cap after decoding: %s", body)
 	}
-	resp, body = f.do(t, call{method: "POST", path: "/rules/rollback/3",
-		header: map[string]string{"If-Match": `"5"`, NoteHeader: "UTF-8''geri%20al%C4%B1nd%C4%B1"}})
+	resp, body = f.do(t, call{method: "POST", path: "/rules/rollback/4",
+		header: map[string]string{"If-Match": `"6"`, NoteHeader: "UTF-8''geri%20al%C4%B1nd%C4%B1"}})
 	expect(t, resp, body, http.StatusOK)
 	if !strings.Contains(string(body), `"note":"geri alındı"`) {
 		t.Errorf("rollback note: %s", body)

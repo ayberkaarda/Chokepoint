@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
@@ -292,16 +293,30 @@ func writeInvalid(w http.ResponseWriter, code int, msg string, invalid *rules.In
 // note at rules.MaxNoteLen bytes.
 func noteFrom(r *http.Request) (string, error) {
 	raw := r.Header.Get(NoteHeader)
-	const prefix = "utf-8''"
-	if len(raw) < len(prefix) || !strings.EqualFold(raw[:len(prefix)], prefix) {
-		return raw, nil
+	note := raw
+	const prefix = "utf-8'"
+	if len(raw) >= len(prefix) && strings.EqualFold(raw[:len(prefix)], prefix) {
+		// UTF-8'<language>'<percent-encoded text>; the language tag is
+		// optional and ignored.
+		lang, enc, ok := strings.Cut(raw[len(prefix):], "'")
+		if !ok || len(lang) > 35 {
+			return "", fmt.Errorf("%s: want UTF-8'<language>'<percent-encoded text>", NoteHeader)
+		}
+		var err error
+		if note, err = url.PathUnescape(enc); err != nil {
+			return "", fmt.Errorf("%s: invalid percent-encoding", NoteHeader)
+		}
+		if !utf8.ValidString(note) {
+			return "", fmt.Errorf("%s: the decoded note is not valid UTF-8", NoteHeader)
+		}
 	}
-	note, err := url.PathUnescape(raw[len(prefix):])
-	if err != nil {
-		return "", fmt.Errorf("%s: invalid percent-encoding after UTF-8''", NoteHeader)
-	}
-	if !utf8.ValidString(note) {
-		return "", fmt.Errorf("%s: the decoded note is not valid UTF-8", NoteHeader)
+	for _, c := range note {
+		// Control characters (line breaks, escapes) and bidirectional
+		// overrides would let a note forge or reorder what the version list
+		// shows.
+		if (unicode.IsControl(c) && c != '\t') || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) {
+			return "", fmt.Errorf("%s: control and bidirectional formatting characters are not allowed (U+%04X)", NoteHeader, c)
+		}
 	}
 	return note, nil
 }
