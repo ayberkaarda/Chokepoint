@@ -1,7 +1,8 @@
 // Package admin serves the control-plane API: the versioned rule set (read,
 // replace, validate, history, rollback), per-route statistics, a WebSocket
-// stream of one statistics frame per second, and the capture explorer
-// (list, inspect, replay with edits, diff). See docs/api.md.
+// stream of one statistics frame per second, the capture explorer
+// (list, inspect, replay with edits, diff) and load runs (start, follow,
+// stop, reports). See docs/api.md.
 package admin
 
 import (
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ayberkaarda/chokepoint/engine/internal/capture"
+	"github.com/ayberkaarda/chokepoint/engine/internal/loadgen"
 	"github.com/ayberkaarda/chokepoint/engine/internal/rules"
 	"github.com/ayberkaarda/chokepoint/engine/internal/stats"
 )
@@ -81,7 +83,9 @@ type Options struct {
 	// ListBudget bounds the time one GET /captures may spend matching its
 	// filter (DefaultListBudget when zero); past it the page is partial.
 	ListBudget time.Duration
-	Log        *slog.Logger
+	// Loadgen runs load scenarios behind /loadgen; nil answers 404 there.
+	Loadgen *loadgen.Manager
+	Log     *slog.Logger
 }
 
 // API is the admin HTTP handler. It implements Drain (see server.Drainer) so
@@ -157,6 +161,7 @@ func New(store *rules.Store, st *stats.Engine, opts Options) *API {
 	open("GET /stats/routes/{route}/series", a.routeSeries)
 	guarded("GET /ws", a.serveWS)
 	a.captureRoutes()
+	a.loadgenRoutes()
 	a.mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 	})

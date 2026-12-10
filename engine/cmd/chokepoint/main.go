@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/ayberkaarda/chokepoint/engine/internal/config"
 	"github.com/ayberkaarda/chokepoint/engine/internal/envflag"
 	"github.com/ayberkaarda/chokepoint/engine/internal/limiter"
+	"github.com/ayberkaarda/chokepoint/engine/internal/loadgen"
 	"github.com/ayberkaarda/chokepoint/engine/internal/policy"
 	"github.com/ayberkaarda/chokepoint/engine/internal/proxy"
 	"github.com/ayberkaarda/chokepoint/engine/internal/rules"
@@ -59,6 +61,13 @@ func main() {
 	captureRedactQuery := flag.String("capture-redact-query", envflag.String("CHOKEPOINT_CAPTURE_REDACT_QUERY", ""), "comma-separated query parameter names whose values are masked in captures; empty uses the built-in list")
 	captureHeaders := flag.Int("capture-header-limit", envflag.Int("CHOKEPOINT_CAPTURE_HEADER_LIMIT", capture.DefaultHeaderLimit), "bytes of path, query and headers (both directions) kept per exchange; what does not fit is left out and flagged")
 	origins := flag.String("admin-origins", envflag.String("CHOKEPOINT_ADMIN_ORIGINS", ""), "comma-separated extra browser origin hosts (patterns such as *.example.com) allowed to call state-changing admin endpoints and /ws")
+	loadgenMode := flag.String("loadgen", envflag.String("CHOKEPOINT_LOADGEN", "auto"), "load generator behind /loadgen on the admin API: true, false, or auto (on only when CHOKEPOINT_ADMIN_TOKEN is set)")
+	loadgenTargets := flag.String("loadgen-targets", envflag.String("CHOKEPOINT_LOADGEN_TARGETS", ""), "comma-separated base URLs load runs may target besides this proxy's own data plane (empty: this proxy only)")
+	loadgenRPS := flag.Float64("loadgen-max-rps", envflag.Float("CHOKEPOINT_LOADGEN_MAX_RPS", loadgen.DefaultMaxRPS), "highest request rate a load run may ask for")
+	loadgenConc := flag.Int("loadgen-max-concurrency", envflag.Int("CHOKEPOINT_LOADGEN_MAX_CONCURRENCY", loadgen.DefaultMaxConcurrency), "most workers or requests in flight a load run may use")
+	loadgenDur := flag.Duration("loadgen-max-duration", envflag.Duration("CHOKEPOINT_LOADGEN_MAX_DURATION", loadgen.DefaultMaxDuration), "longest a load run may last")
+	loadgenRuns := flag.Int("loadgen-max-runs", envflag.Int("CHOKEPOINT_LOADGEN_MAX_RUNS", loadgen.DefaultMaxRuns), "load runs allowed at the same time")
+	loadgenHistory := flag.Int("loadgen-history", envflag.Int("CHOKEPOINT_LOADGEN_HISTORY", loadgen.DefaultHistory), "finished load run reports kept in memory")
 	flag.Parse()
 
 	if *healthcheck != "" {
@@ -81,6 +90,13 @@ func main() {
 		listen: *adminListen, history: *history, wsClients: *wsClients, origins: splitList(*origins), hosts: splitList(*hosts),
 		// The token comes from the environment only, never from a flag.
 		token: os.Getenv("CHOKEPOINT_ADMIN_TOKEN"),
+		loadgen: loadgenConfig{
+			mode: *loadgenMode, targets: splitList(*loadgenTargets),
+			limits: loadgen.Limits{
+				MaxRPS: *loadgenRPS, MaxConcurrency: *loadgenConc, MaxDuration: *loadgenDur,
+				MaxRuns: *loadgenRuns, History: *loadgenHistory,
+			},
+		},
 	}
 	cc := captureConfig{
 		enabled: *captureOn, capacity: *captureCap, bodyLimit: *captureBody,
@@ -151,6 +167,56 @@ type adminConfig struct {
 	wsClients int
 	origins   []string
 	hosts     []string
+	loadgen   loadgenConfig
+}
+
+type loadgenConfig struct {
+	mode    string // true, false or auto
+	targets []string
+	limits  loadgen.Limits
+}
+
+// newLoadgen returns the load generator, or nil when it is off. "auto" turns
+// it on only when the admin API has a token: an open admin API with a load
+// generator would let anyone who reaches it drive load through the proxy, so
+// that needs an explicit CHOKEPOINT_LOADGEN=true. Runs without a target
+// connect to the data-plane listener of this process.
+func newLoadgen(log *slog.Logger, listen, token string, lc loadgenConfig) (*loadgen.Manager, error) {
+	var on bool
+	switch strings.ToLower(strings.TrimSpace(lc.mode)) {
+	case "", "auto":
+		on = token != ""
+		if !on {
+			log.Info("load generator off: CHOKEPOINT_ADMIN_TOKEN is not set (set CHOKEPOINT_LOADGEN=true to enable it anyway)")
+		}
+	default:
+		v, err := strconv.ParseBool(lc.mode)
+		if err != nil {
+			return nil, fmt.Errorf("loadgen: CHOKEPOINT_LOADGEN must be true, false or auto, got %q", lc.mode)
+		}
+		on = v
+		if on && token == "" {
+			log.Warn("load generator enabled without CHOKEPOINT_ADMIN_TOKEN: anyone who can reach the admin address can drive load through the proxy", "max_rps", lc.limits.MaxRPS)
+		}
+	}
+	if !on {
+		return nil, nil
+	}
+	if lc.limits.MaxRPS <= 0 || lc.limits.MaxConcurrency <= 0 || lc.limits.MaxDuration <= 0 || lc.limits.MaxRuns <= 0 || lc.limits.History <= 0 {
+		return nil, errors.New("loadgen: the maximum rate, concurrency, duration and runs and the history must be positive")
+	}
+	self, err := loadgen.SelfAddr(listen)
+	if err != nil {
+		return nil, fmt.Errorf("loadgen: data plane address %q: %w", listen, err)
+	}
+	m, err := loadgen.NewManager(loadgen.Options{Self: self, Targets: lc.targets, Limits: lc.limits})
+	if err != nil {
+		return nil, err
+	}
+	lim := m.Limits()
+	log.Info("load generator enabled", "self", self, "extra_targets", len(lc.targets),
+		"max_rps", lim.MaxRPS, "max_concurrency", lim.MaxConcurrency, "max_duration", lim.MaxDuration, "max_runs", lim.MaxRuns)
+	return m, nil
 }
 
 func splitList(s string) []string {
@@ -265,7 +331,7 @@ func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Durati
 	pol := policy.New(popts)
 	stages := pol.Stages()
 	st := stats.New()
-	opts.Stages.Limiter, opts.Stages.Breaker, opts.Policies = stages.Limiter, stages.Breaker, pol
+	opts.Stages.Limiter, opts.Stages.Breaker, opts.Stages.Faults, opts.Policies = stages.Limiter, stages.Breaker, stages.Faults, pol
 	captures, err := newCaptureStore(log, cc)
 	if err != nil {
 		return err
@@ -302,10 +368,31 @@ func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Durati
 	if ac.token == "" {
 		log.Warn("CHOKEPOINT_ADMIN_TOKEN is not set: the admin API is open to anyone who can reach the admin address", "addr", ac.listen, "hosts", ac.hosts)
 	}
+	lg, err := newLoadgen(log, listen, ac.token, ac.loadgen)
+	if err != nil {
+		return err
+	}
+	if lg != nil {
+		// Stop load runs as soon as shutdown begins, so the data plane is not
+		// kept busy by this process's own traffic while it drains.
+		stopRuns := func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), grace)
+			defer cancel()
+			if err := lg.Close(closeCtx); err != nil {
+				log.Warn("load generator shutdown", "err", err)
+			}
+		}
+		defer stopRuns()
+		go func() {
+			<-ctx.Done()
+			stopRuns()
+		}()
+	}
 	api := admin.New(store, st, admin.Options{
 		Token: ac.token, Hosts: ac.hosts, MaxClients: ac.wsClients, OriginPatterns: ac.origins,
 		Unmatched: proxy.UnmatchedRoute, Log: log,
 		Captures: captures, Replay: p, ReplayBodyLimit: cc.bodyLimit,
+		Loadgen: lg,
 	})
 	return server.Run(ctx, log, grace,
 		server.New(listen, p.Handler()),

@@ -11,6 +11,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/ayberkaarda/chokepoint/engine/internal/loadgen"
 	"github.com/ayberkaarda/chokepoint/engine/internal/stats"
 )
 
@@ -29,6 +30,8 @@ type Frame struct {
 	Time         time.Time    `json:"time"`
 	RulesVersion int          `json:"rules_version"`
 	Routes       []RouteFrame `json:"routes"`
+	// Runs lists the load runs in progress; absent when there are none.
+	Runs []loadgen.Progress `json:"runs,omitempty"`
 }
 
 // RouteFrame holds one route's statistics over the last complete second and
@@ -52,6 +55,11 @@ func (a *API) frame() ([]byte, error) {
 			Second: a.stats.Snapshot(name, time.Second),
 			Minute: a.stats.Snapshot(name, time.Minute),
 		})
+	}
+	if a.opts.Loadgen != nil {
+		if runs := a.opts.Loadgen.Active(); len(runs) > 0 {
+			f.Runs = runs
+		}
 	}
 	return json.Marshal(f)
 }
