@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { ProxyUrlProvider } from "@/components/live/proxy-url";
 import { TopBar } from "@/components/shell/top-bar";
 
 // Every page reads live data per request (and carries a CSP nonce).
@@ -13,6 +14,18 @@ function proxyName(): string {
   }
 }
 
+/** The data plane's address for copied commands; only an http(s) URL is used. */
+function proxyUrl(): string {
+  const raw = process.env.CHOKEPOINT_PROXY_URL ?? "http://localhost:8080";
+  try {
+    const u = new URL(raw);
+    if (u.protocol === "http:" || u.protocol === "https:") return u.origin;
+  } catch {
+    // fall through
+  }
+  return "http://localhost:8080";
+}
+
 export default function DashLayout({ children }: { children: ReactNode }) {
   return (
     <>
@@ -20,7 +33,7 @@ export default function DashLayout({ children }: { children: ReactNode }) {
         Skip to content
       </a>
       <TopBar proxyName={proxyName()} />
-      {children}
+      <ProxyUrlProvider value={proxyUrl()}>{children}</ProxyUrlProvider>
     </>
   );
 }

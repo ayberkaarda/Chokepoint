@@ -89,7 +89,8 @@ describe("curl", () => {
   it("builds a command without redacted or framing headers", () => {
     const out = toCurl(c);
     expect(out).toContain("# redacted at capture, supply your own: Authorization");
-    expect(out).toContain("curl -X POST 'http://localhost:8080/orders?verbose=1'");
+    expect(out).toContain("curl -X 'POST' 'http://localhost:8080/orders?verbose=1'");
+    expect(out).toContain("# captured Host: localhost:8080");
     expect(out).toContain("-H 'Content-Type: application/json'");
     expect(out).toContain(`-H 'X-Note: it'\\''s'`);
     expect(out).not.toContain("Content-Length");

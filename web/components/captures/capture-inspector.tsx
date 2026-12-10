@@ -14,6 +14,7 @@ import { toCurl } from "@/lib/captures/curl";
 import { parseJson } from "@/lib/captures/jsonlines";
 import { header, statusText } from "@/lib/captures/stream";
 import { bytes, clockMs, msText, statusTone } from "@/lib/format";
+import { useProxyUrl } from "@/components/live/proxy-url";
 import s from "./captures.module.css";
 import { delayFault } from "./use-rules";
 
@@ -131,6 +132,7 @@ export function CaptureInspector({
   picking: boolean;
 }) {
   const [copied, setCopied] = useState<string>();
+  const proxyUrl = useProxyUrl();
   if (error) return <ErrorState title="Could not load this capture">{error}</ErrorState>;
   if (!detail) {
     if (loading) {
@@ -154,7 +156,7 @@ export function CaptureInspector({
     .filter((v) => v === REDACTED).length;
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(toCurl(c, `${window.location.protocol}//${c.host}`));
+      await navigator.clipboard.writeText(toCurl(c, proxyUrl));
       setCopied(c.id);
     } catch {
       setCopied(undefined);
