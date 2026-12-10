@@ -40,22 +40,33 @@ export function frameSecond(frame: StatsFrame): number {
   return Math.floor(Date.parse(frame.time) / 1000) * 1000 - 1000;
 }
 
+/** A route's policy figures; only own entries, never inherited members. */
+function policyOf(frame: StatsFrame, route: string) {
+  const routes = frame.policy?.routes;
+  return routes && Object.hasOwn(routes, route) ? routes[route] : undefined;
+}
+
 export function momentFromFrame(frame: StatsFrame): Moment {
-  const routes: Record<string, RouteMoment> = {};
+  // Object.fromEntries defines own properties, so a route labelled
+  // "__proto__" stays an ordinary entry.
+  const entries: [string, RouteMoment][] = [];
   for (const r of frame.routes) {
     const s = r.second;
-    routes[r.route] = {
-      count: s.count,
-      errors: s.errors,
-      p50_ms: s.p50_ms,
-      p95_ms: s.p95_ms,
-      p99_ms: s.p99_ms,
-      codes: s.codes,
-      stages: s.stages,
-      breaker:
-        s.breaker?.state ?? r.minute.breaker?.state ?? frame.policy?.routes[r.route]?.breaker,
-    };
+    entries.push([
+      r.route,
+      {
+        count: s.count,
+        errors: s.errors,
+        p50_ms: s.p50_ms,
+        p95_ms: s.p95_ms,
+        p99_ms: s.p99_ms,
+        codes: s.codes,
+        stages: s.stages,
+        breaker: s.breaker?.state ?? r.minute.breaker?.state ?? policyOf(frame, r.route)?.breaker,
+      },
+    ]);
   }
+  const routes = Object.fromEntries(entries);
   return {
     t: frameSecond(frame),
     source: "frame",

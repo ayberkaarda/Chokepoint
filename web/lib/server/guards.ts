@@ -204,6 +204,63 @@ export function checkSameOrigin(
   return { ok: false, status: 403, error: "Origin or Sec-Fetch-Site required" };
 }
 
+/** Loopback host names: localhost, 127.0.0.0/8 and ::1 (with or without brackets). */
+export function isLoopback(name: string): boolean {
+  const n = name.trim().toLowerCase();
+  return (
+    n === "localhost" || n === "::1" || n === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(n)
+  );
+}
+
+/**
+ * A read must not come from another site either: a cross-site page cannot
+ * read the answer, but it could time it or learn its size (for example
+ * /captures?q=text:"..." against unredacted bodies). Browsers say where a
+ * request comes from in Sec-Fetch-Site: the dashboard's own pages send
+ * same-origin, an address typed or bookmarked sends none. A client without
+ * the header (curl, a script) is not a browser page and is let through on a
+ * loopback Host only.
+ */
+export function checkReadSite(headers: Headers): GuardResult {
+  const site = headers.get("sec-fetch-site");
+  if (site !== null) {
+    if (site === "same-origin" || site === "none") return { ok: true };
+    return { ok: false, status: 403, error: "cross-site request refused" };
+  }
+  const host = headers.get("host");
+  if (host && isLoopback(hostName(host))) return { ok: true };
+  return { ok: false, status: 403, error: "Sec-Fetch-Site required" };
+}
+
+/**
+ * The dashboard adds the admin token to every relayed call, and its own
+ * checks (Host, Origin, Sec-Fetch-Site) only stop browsers: any program that
+ * reaches the port can send "Host: localhost". So when the server listens
+ * beyond loopback (HOSTNAME, which the standalone server binds; it defaults
+ * to 0.0.0.0) and nobody named the host names or origins it is served under,
+ * the token is not attached. Returns why, or undefined when the token may be
+ * used. The image sets CHOKEPOINT_WEB_IN_CONTAINER=1: inside a container the
+ * server always listens on 0.0.0.0 and the port mapping decides who can
+ * reach it (Compose publishes it on 127.0.0.1 only).
+ */
+export function exposureProblem(
+  env: Record<string, string | undefined> = process.env,
+): string | undefined {
+  if (env.CHOKEPOINT_WEB_IN_CONTAINER === "1") return undefined;
+  const bind = (env.HOSTNAME ?? "").trim() || "0.0.0.0";
+  if (isLoopback(bind)) return undefined;
+  const named =
+    allowedHosts(env.CHOKEPOINT_WEB_HOSTS).length > DEFAULT_HOSTS.length ||
+    allowedOrigins(env.CHOKEPOINT_WEB_ORIGINS).length > 0;
+  if (named) return undefined;
+  return (
+    `the dashboard listens on ${bind}, beyond loopback, and neither CHOKEPOINT_WEB_HOSTS ` +
+    `nor CHOKEPOINT_WEB_ORIGINS is set: CHOKEPOINT_ADMIN_TOKEN is not added to admin calls. ` +
+    `Listen on 127.0.0.1 (HOSTNAME=127.0.0.1, or pnpm start / pnpm dev), or put an ` +
+    `authenticating reverse proxy in front and name its host in CHOKEPOINT_WEB_HOSTS.`
+  );
+}
+
 /** Mutating requests must declare a JSON body (a form cannot). */
 export function checkJsonContentType(headers: Headers): GuardResult {
   const ct = (headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase();

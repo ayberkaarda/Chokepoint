@@ -1,4 +1,4 @@
-import { hostAllowed } from "@/lib/server/guards";
+import { checkReadSite, hostAllowed } from "@/lib/server/guards";
 import { liveHub } from "@/lib/server/live";
 import { streamSubscriber } from "@/lib/server/live-hub";
 
@@ -15,6 +15,8 @@ export function GET(req: Request): Response {
   if (!hostAllowed(req.headers.get("host"))) {
     return Response.json({ error: "host not allowed" }, { status: 403 });
   }
+  const site = checkReadSite(req.headers);
+  if (!site.ok) return Response.json({ error: site.error }, { status: site.status });
   const hub = liveHub();
   let cleanup = () => {};
   const stream = new ReadableStream<Uint8Array>(
