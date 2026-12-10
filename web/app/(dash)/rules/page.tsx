@@ -1,12 +1,12 @@
-import { Page } from "@/components/shell/page";
-import { PageHeader } from "@/components/ui/ui";
+import { Suspense } from "react";
+import { RuleEditor } from "@/components/rules/rule-editor";
 
 export const metadata = { title: "Rules" };
 
 export default function RulesPage() {
   return (
-    <Page>
-      <PageHeader title="Rules" context="Coming up." />
-    </Page>
+    <Suspense>
+      <RuleEditor />
+    </Suspense>
   );
 }
