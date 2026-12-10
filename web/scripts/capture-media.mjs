@@ -70,7 +70,9 @@ async function screens() {
 
   // The capture ring turns over in seconds under demo traffic: a URL may be a
   // function so its capture id is chosen just before the page opens.
+  const only = args.get("only")?.split(",");
   const shot = async (name, url, prepare, fullPage = true, wait = 6000) => {
+    if (only && !only.some((o) => name.startsWith(o))) return;
     const u = typeof url === "function" ? await url() : url;
     await page.goto(base + u, { waitUntil: "domcontentloaded" });
     await sleep(wait);
@@ -172,8 +174,16 @@ async function frames() {
 
   // 2. Rule edit adds a fault: the histogram grows a hump.
   await go("/rules?route=%2Forders");
-  await grab(1.2);
-  await ensureOrdersFault(page, [{ type: "delay", ms: 300, probability: 0.1 }]);
+  await grab(0.6);
+  const healthy = page.locator(".monaco-editor .view-line", { hasText: "upstream: healthy" });
+  await healthy.first().click();
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await page.keyboard.insertText("faults: [ { type: delay, ms: 300, probability: 0.1 } ]");
+  await sleep(1200);
+  await grab(1);
+  await page.getByRole("button", { name: /^Apply v\d+$/ }).click();
+  await grab(0.8);
   await go("/routes/%2Forders");
   await sleep(6000);
   await grab(2.6);
