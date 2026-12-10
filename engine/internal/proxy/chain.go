@@ -100,6 +100,9 @@ func (p *Proxy) observe(next http.Handler) http.Handler {
 		default:
 			p.metrics.Record(r.Context(), name, code, elapsed)
 		}
+		if p.stats != nil && !ex.upgraded {
+			p.stats.Record(name, code, elapsed)
+		}
 		if p.log.Enabled(r.Context(), slog.LevelDebug) {
 			p.log.DebugContext(r.Context(), "request", "method", r.Method, "path", r.URL.Path,
 				"route", name, "code", code, "duration_ms", elapsed.Milliseconds())
