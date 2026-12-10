@@ -112,6 +112,8 @@ func Capture(sink CaptureSink, bodyLimit int) Middleware {
 				status = StatusDropped
 			case ex.clientGone, status == 0 && errors.Is(r.Context().Err(), context.Canceled):
 				status = StatusClientClosedRequest
+			case ex.cut: // the upstream body failed mid-stream
+				status = http.StatusBadGateway
 			case status == 0:
 				status = http.StatusOK
 			}

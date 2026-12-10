@@ -13,6 +13,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // hopHeaders are connection-specific and never forwarded (RFC 9110 section 7.6.1).
@@ -186,9 +189,20 @@ func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http
 	w.WriteHeader(resp.StatusCode)
 	if err := copyResponse(w, resp); err != nil {
 		ex.setError(err)
-		if r.Context().Err() != nil {
+		var cut cutError
+		switch {
+		case r.Context().Err() != nil:
 			ex.markClientGone()
-		} else {
+		case errors.As(err, &cut):
+			// The status is already on its way: observe records a 502 and
+			// aborts the client connection once the other stages are done.
+			ex.markCut()
+			span := trace.SpanFromContext(r.Context())
+			span.RecordError(err)
+			span.SetStatus(codes.Error, "upstream response cut")
+			p.log.WarnContext(r.Context(), "upstream response cut", "err", err)
+			return // no trailers: the body did not end
+		default:
 			p.log.WarnContext(r.Context(), "copy response", "err", err)
 		}
 	}
@@ -272,7 +286,7 @@ func copyResponse(w http.ResponseWriter, resp *http.Response) error {
 	buf := *bp
 
 	if !isStreaming(resp) {
-		_, err := io.CopyBuffer(writerOnly{w}, resp.Body, buf)
+		_, err := io.CopyBuffer(writerOnly{w}, upstreamBody{resp.Body}, buf)
 		return err
 	}
 	rc := http.NewResponseController(w)
@@ -291,9 +305,27 @@ func copyResponse(w http.ResponseWriter, resp *http.Response) error {
 			return nil
 		}
 		if rerr != nil {
-			return rerr
+			return cutError{rerr}
 		}
 	}
+}
+
+// cutError is a failure to read the upstream body, as opposed to a failure to
+// write to the client.
+type cutError struct{ err error }
+
+func (e cutError) Error() string { return "upstream response cut: " + e.err.Error() }
+func (e cutError) Unwrap() error { return e.err }
+
+// upstreamBody marks read errors of the upstream body as cutError.
+type upstreamBody struct{ io.Reader }
+
+func (b upstreamBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		err = cutError{err}
+	}
+	return n, err
 }
 
 // writerOnly hides any io.ReaderFrom on the writer so io.CopyBuffer uses the

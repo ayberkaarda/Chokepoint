@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -730,4 +731,98 @@ func durationSamples(t *testing.T, reader *sdkmetric.ManualReader) uint64 {
 		}
 	}
 	return n
+}
+
+const (
+	cutChunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+	cutLength  = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello"
+)
+
+// cutUpstream answers every request with raw (a head and part of a body) and
+// then closes the connection.
+func cutUpstream(t *testing.T, raw string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { _ = c.Close() }()
+				if _, err := http.ReadRequest(bufio.NewReader(c)); err == nil {
+					_, _ = io.WriteString(c, raw)
+				}
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
+	return "http://" + ln.Addr().String()
+}
+
+func TestCutResponseIsAbortedAndRecorded(t *testing.T) {
+	for name, raw := range map[string]string{"chunked": cutChunked, "content-length": cutLength} {
+		t.Run(name, func(t *testing.T) {
+			rec := &fakeRecorder{}
+			s := newSink()
+			p := routeProxy(t, cutUpstream(t, raw), config.Route{}, Options{Stats: rec, Stages: Stages{Capture: Capture(s, 1024)}})
+			front := httptest.NewServer(p.Handler())
+			defer front.Close()
+
+			resp, err := front.Client().Get(front.URL + "/x")
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || string(body) != "hello" || !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Errorf("client got %d %q, %v; want 200 \"hello\" then an unexpected EOF", resp.StatusCode, body, err)
+			}
+			e := s.first(t)
+			if e.Status != http.StatusBadGateway || !strings.Contains(e.Error, "upstream response cut") || string(e.RespBody) != "hello" {
+				t.Errorf("captured %d %q, error %q; want 502 \"hello\" with the cut", e.Status, e.RespBody, e.Error)
+			}
+			rec.mu.Lock()
+			got := append([]recorded(nil), rec.got...)
+			rec.mu.Unlock()
+			if len(got) != 1 || got[0].code != http.StatusBadGateway {
+				t.Errorf("stats recorded %v, want one 502", got)
+			}
+		})
+	}
+}
+
+func TestCutResponseAbortsHandlerWithoutHijack(t *testing.T) {
+	// Where the connection cannot be taken over (HTTP/2), the handler is
+	// aborted so the server resets the stream.
+	p := routeProxy(t, cutUpstream(t, cutChunked), config.Route{}, Options{})
+	defer func() {
+		if v := recover(); v != http.ErrAbortHandler { //nolint:errorlint // the panic value itself
+			t.Errorf("recovered %v, want http.ErrAbortHandler", v)
+		}
+	}()
+	p.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/x", nil))
+	t.Error("the handler returned normally")
+}
+
+func TestCutReplayIsRecordedNotAborted(t *testing.T) {
+	s := newSink()
+	p := routeProxy(t, cutUpstream(t, cutLength), config.Route{}, Options{Stages: Stages{Capture: Capture(s, 1024)}})
+	ctx, rp := WithReplay(context.Background(), "orig")
+	p.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/x", nil).WithContext(ctx))
+	if e := s.first(t); e.Status != http.StatusBadGateway || e.ReplayOf != "orig" || rp.ID == "" {
+		t.Errorf("replay recorded %d of %q as %q; want a 502 replay of orig", e.Status, e.ReplayOf, rp.ID)
+	}
 }
