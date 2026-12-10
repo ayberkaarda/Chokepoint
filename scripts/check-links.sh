@@ -7,21 +7,18 @@
 #
 #   scripts/check-links.sh            check, failing on any broken link
 #
-# Env: PENDING, space-separated paths of assets another change will add
-# (reported, not failed); default: the dashboard recording and screenshots.
 # Needs python3.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PY="$(command -v python3 2>/dev/null || true)"
 { [ -n "$PY" ] && "$PY" -c 1 2>/dev/null; } || PY="$(command -v python)"
-PENDING="${PENDING-docs/images/demo.gif docs/images/screens/01-traffic-wall.png docs/images/screens/02-route-detail.png docs/images/screens/03-rule-editor.png docs/images/screens/04-capture-explorer.png docs/images/screens/05-replay-diff.png docs/images/screens/06-load-run.png}"
 
-"$PY" - "$ROOT" "$PENDING" <<'PY'
+"$PY" - "$ROOT" <<'PY'
 import os, re, sys, unicodedata
 from urllib.parse import unquote
 
-root, pending = sys.argv[1], set(sys.argv[2].split())
+root = sys.argv[1]
 skip_dirs = {".git", "node_modules", ".next", ".worktrees", ".orchestra", ".claude", "test-results", "playwright-report"}
 
 def md_files():
@@ -75,7 +72,7 @@ def anchors(path):
 link_re = re.compile(r"!?\[(?:[^\[\]]|\[[^\]]*\])*\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
 src_re = re.compile(r"""<(?:img|a|source)\b[^>]*?\b(?:src|href)\s*=\s*["']([^"']+)["']""", re.I)
 
-broken, waiting, checked = [], set(), 0
+broken, checked = [], 0
 for f in sorted(md_files()):
     rel_f = os.path.relpath(f, root).replace(os.sep, "/")
     lines = strip_code(open(f, encoding="utf-8").read())
@@ -89,19 +86,14 @@ for f in sorted(md_files()):
             dest = f if path == "" else os.path.normpath(os.path.join(os.path.dirname(f), path))
             rel_dest = os.path.relpath(dest, root).replace(os.sep, "/")
             if not os.path.exists(dest):
-                if rel_dest in pending:
-                    waiting.add(rel_dest)
-                else:
-                    broken.append(f"{rel_f}:{no}: missing {target}")
+                broken.append(f"{rel_f}:{no}: missing {target}")
                 continue
             if frag and dest.lower().endswith(".md") and os.path.isfile(dest):
                 if unquote(frag).lower() not in anchors(dest):
                     broken.append(f"{rel_f}:{no}: no heading for #{frag} in {rel_dest}")
 
-for w in sorted(waiting):
-    print(f"pending (added by another change): {w}")
 for b in broken:
     print(f"BROKEN {b}")
-print(f"{checked} relative links checked, {len(broken)} broken, {len(waiting)} pending")
+print(f"{checked} relative links checked, {len(broken)} broken")
 sys.exit(1 if broken else 0)
 PY
