@@ -6,7 +6,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/ayberkaarda/chokepoint/engine/internal/config"
 )
@@ -200,12 +199,16 @@ const maxUnescapeDepth = 4
 //
 // The path is split on literal slashes, and each segment is checked as is and
 // after each of up to maxUnescapeDepth rounds of percent-decoding (so "%2e%2e",
-// "%252e%252e" and deeper forms count). In every form:
-//   - a control byte (0x00-0x1F, 0x7F, such as an encoded NUL, tab or CR) or
-//     a byte sequence that is not valid UTF-8 (including overlong forms such
-//     as "%c0%ae") refuses the path: servers cut at NUL, trim white space or
-//     decode overlong sequences differently;
-//   - the segment is split again on "/" and "\" (decoded "%2F", "%5C", or a
+// "%252e%252e" and deeper forms count).
+//   - In the form the upstream sees (as sent and decoded once), a control
+//     byte (0x00-0x1F, 0x7F, such as an encoded NUL, tab or CR) or an
+//     overlong UTF-8 sequence (such as "%c0%ae" for ".") refuses the path:
+//     servers cut at NUL, trim white space or decode overlong sequences to
+//     ASCII differently. Deeper forms are not checked for these bytes: they
+//     are the literal text the client meant ("/q/%2500" is the text "%00").
+//     Other bytes that are not UTF-8 (a legacy encoding such as "/caf%E9")
+//     are allowed: they cannot form a dot or a separator.
+//   - In every form the segment is split again on "/" and "\" (decoded "%2F", "%5C", or a
 //     literal backslash), each part is cut at its first ";" (a path
 //     parameter, as in "..;x") and trailing spaces are trimmed; a part equal
 //     to "." or ".." refuses the path.
@@ -218,7 +221,7 @@ const maxUnescapeDepth = 4
 func invalidPath(escapedPath string) bool {
 	for _, seg := range strings.Split(escapedPath, "/") {
 		for depth := 0; ; depth++ {
-			if badBytes(seg) || hasDotPart(seg) {
+			if (depth <= 1 && badBytes(seg)) || hasDotPart(seg) {
 				return true
 			}
 			if depth == maxUnescapeDepth {
@@ -247,14 +250,35 @@ func hasDotPart(seg string) bool {
 	return false
 }
 
-// badBytes reports whether s has a control byte or is not valid UTF-8.
+// badBytes reports whether s has a control byte or an overlong UTF-8 sequence.
 func badBytes(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if c := s[i]; c < 0x20 || c == 0x7f {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			return true
+		}
+		if i+1 < len(s) && overlongStart(c, s[i+1]) {
 			return true
 		}
 	}
-	return !utf8.ValidString(s)
+	return false
+}
+
+// overlongStart reports whether c followed by next starts an overlong UTF-8
+// sequence: a two-byte form of an ASCII character (lead 0xC0 or 0xC1), or a
+// three- or four-byte form of a shorter one (0xE0 then below 0xA0, 0xF0 then
+// below 0x90), the forms a lenient decoder can turn into "." or "/".
+func overlongStart(c, next byte) bool {
+	cont := next >= 0x80 && next <= 0xBF
+	switch c {
+	case 0xC0, 0xC1:
+		return cont
+	case 0xE0:
+		return cont && next < 0xA0
+	case 0xF0:
+		return cont && next < 0x90
+	}
+	return false
 }
 
 // unescapeLenient decodes every valid %XX sequence in s and leaves invalid

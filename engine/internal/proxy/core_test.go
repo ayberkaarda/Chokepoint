@@ -297,10 +297,14 @@ func TestDotSegmentsRefused(t *testing.T) {
 		{"/files/a%7Fb", http.StatusBadRequest},
 		{"/public/..%09/admin", http.StatusBadRequest},
 		{"/public/..%0d/admin", http.StatusBadRequest},
-		{"/files/a%2500b", http.StatusBadRequest},
+		{"/files/a%2500b", http.StatusOK},                     // the literal text "%00": control bytes count in the first decoding only
 		{"/public/%c0%ae%c0%ae/admin", http.StatusBadRequest}, // overlong UTF-8
-		{"/files/%ff", http.StatusBadRequest},                 // invalid UTF-8
-		{"/files/%25c0%25ae", http.StatusBadRequest},
+		{"/files/%c0%af", http.StatusBadRequest},              // overlong "/"
+		{"/files/%e0%80%ae", http.StatusBadRequest},           // overlong "." in three bytes
+		{"/files/%ff", http.StatusOK},                         // legacy, not UTF-8, cannot form a dot
+		{"/caf%E9", http.StatusOK},
+		{"/q/%25E9", http.StatusOK},
+		{"/files/%25c0%25ae", http.StatusOK},           // the text "%c0%ae"
 		{"/public/..%20/admin", http.StatusBadRequest}, // trailing spaces are trimmed by some servers
 		{"/files/%C3%A9t%C3%A9", http.StatusOK},
 		{"/files/a%20b", http.StatusOK},
