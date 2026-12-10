@@ -215,6 +215,11 @@ services:
       # Bearer token for the admin API's state-changing endpoints and /ws.
       # Empty leaves them open; the admin port is published on loopback only.
       CHOKEPOINT_ADMIN_TOKEN: ${CHOKEPOINT_ADMIN_TOKEN:-}
+      # The admin API listens on all of the container's interfaces so the
+      # dashboard can reach it; without a token the binary refuses that unless
+      # this opt-in is set. Safe here only because the port is published on
+      # loopback; containers on the Compose network can still reach it.
+      CHOKEPOINT_ADMIN_INSECURE: "true"
       REDIS_ADDR: redis:6379
       # Capture explorer and replay: on for the demo, in memory only (a
       # bounded ring; restarts clear it). CHOKEPOINT_CAPTURE=false turns it

@@ -90,7 +90,7 @@ The Go module is `github.com/ayberkaarda/chokepoint/engine`. Binaries live under
 
 | Package | Responsibility |
 |---|---|
-| `cmd/chokepoint` | Proxy data plane (`:8080`) and admin API (`:8081`) in one process |
+| `cmd/chokepoint` | Proxy data plane (`:8080`) and admin API (`127.0.0.1:8081`) in one process |
 | `cmd/upstream` | Demo upstream with `-mode healthy`, `slow` (lognormal latency), `flaky` (error rate and status knobs), `degrading` (latency grows with concurrency, giving a visible breaking point) or `tail` (a fixed latency with a slow fraction, for hedging experiments) |
 | `internal/proxy` | `http.Server` and a tuned upstream transport; middleware as `func(Handler) Handler`; the forwarding loop itself, with no third-party proxy library and no `httputil.ReverseProxy` on the core path ([ADR-0001](adr/0001-own-forwarding-loop.md)) |
 | `internal/limiter` | `TokenBucket` (lock-free on atomics; per-key buckets in sharded LRUs, at most 65,536 keys) and `SlidingWindowCounter` (Redis Lua script, one round trip, local token bucket fallback with back-off when Redis cannot decide; [ADR-0003](adr/0003-sliding-window-rate-limit.md)) |

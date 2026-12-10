@@ -1,6 +1,6 @@
 # Admin API
 
-The proxy serves its control plane on the admin address (`CHOKEPOINT_ADMIN_LISTEN`, default `:8081`). The Compose stack publishes it on `127.0.0.1:8081` only, so it is reachable from the host and from other containers on the Compose network (the dashboard calls it server-side through `CHOKEPOINT_ADMIN_URL`), never from other machines. Design and trade-offs: [ADR-0004](adr/0004-versioned-rules-hot-reload.md).
+The proxy serves its control plane on the admin address (`CHOKEPOINT_ADMIN_LISTEN`, default `127.0.0.1:8081`). The Compose stack listens on `:8081` inside the container and publishes it on `127.0.0.1:8081` only, so it is reachable from the host and from other containers on the Compose network (the dashboard calls it server-side through `CHOKEPOINT_ADMIN_URL`), never from other machines. Design and trade-offs: [ADR-0004](adr/0004-versioned-rules-hot-reload.md).
 
 ## Conventions
 
@@ -19,7 +19,7 @@ The proxy serves its control plane on the admin address (`CHOKEPOINT_ADMIN_LISTE
 
 ### Authentication
 
-When `CHOKEPOINT_ADMIN_TOKEN` is set, every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`, reads included; the token is compared in constant time. A missing or wrong token gets `401` with `WWW-Authenticate: Bearer realm="chokepoint-admin"`. Without the variable the proxy logs a warning at start-up and the API is open to anyone who can reach the admin address, which is why Compose binds it to loopback (the Host check below still applies). The token is read from the environment only, never from a flag. Compose passes the same variable to the dashboard.
+When `CHOKEPOINT_ADMIN_TOKEN` is set, every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`, reads included; the token is compared in constant time. A missing or wrong token gets `401` with `WWW-Authenticate: Bearer realm="chokepoint-admin"`. Without the variable the API is open to anyone who can reach the admin address (the Host check below still applies). On a loopback address (`127.0.0.0/8`, `::1`, `localhost`) the proxy then logs a warning at start-up; on any other address (such as `:8081` or `0.0.0.0:8081`) it refuses to start unless `CHOKEPOINT_ADMIN_INSECURE=true` (or `-admin-insecure`) is set, which it logs as an `INSECURE` warning. Compose sets that opt-in because it publishes the admin port on loopback only. The token is read from the environment only, never from a flag. Compose passes the same variable to the dashboard.
 
 ### Host names
 

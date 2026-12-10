@@ -231,7 +231,7 @@ The Compose rules file names the upstreams by their container host names, which 
 ```sh
 cd engine
 sed 's#//upstream-[a-z]*:#//localhost:#' ../deploy/chokepoint/rules.yaml > "${TMPDIR:-/tmp}/chokepoint-rules.yaml"
-go run ./cmd/chokepoint -config "${TMPDIR:-/tmp}/chokepoint-rules.yaml"   # proxy on :8080, admin API on :8081
+go run ./cmd/chokepoint -config "${TMPDIR:-/tmp}/chokepoint-rules.yaml"   # proxy on :8080, admin API on 127.0.0.1:8081
 curl -i http://localhost:8080/orders
 ```
 
@@ -254,8 +254,8 @@ The proxy reads flags or the environment (`chokepoint -h` lists every flag):
 
 | Area | Variables |
 |---|---|
-| Listeners and rules | `CHOKEPOINT_LISTEN` (`:8080`), `CHOKEPOINT_ADMIN_LISTEN` (`:8081`), `CHOKEPOINT_CONFIG` (`/etc/chokepoint/rules.yaml`, re-read on `SIGHUP`), `CHOKEPOINT_FALLBACK_UPSTREAM`, `CHOKEPOINT_UPSTREAM_TIMEOUT`, `CHOKEPOINT_BODY_TIMEOUT`, `CHOKEPOINT_SHUTDOWN_GRACE` |
-| Admin API | `CHOKEPOINT_ADMIN_TOKEN` (environment only: a bearer token on every endpoint but `/healthz`), `CHOKEPOINT_ADMIN_HOSTS` (Host allowlist against DNS rebinding), `CHOKEPOINT_ADMIN_ORIGINS`, `CHOKEPOINT_RULES_HISTORY`, `CHOKEPOINT_ADMIN_WS_MAX_CLIENTS` |
+| Listeners and rules | `CHOKEPOINT_LISTEN` (`:8080`), `CHOKEPOINT_ADMIN_LISTEN` (`127.0.0.1:8081`; another address needs a token or `CHOKEPOINT_ADMIN_INSECURE=true`), `CHOKEPOINT_CONFIG` (`/etc/chokepoint/rules.yaml`, re-read on `SIGHUP`), `CHOKEPOINT_FALLBACK_UPSTREAM`, `CHOKEPOINT_UPSTREAM_TIMEOUT`, `CHOKEPOINT_BODY_TIMEOUT`, `CHOKEPOINT_SHUTDOWN_GRACE` |
+| Admin API | `CHOKEPOINT_ADMIN_TOKEN` (environment only: a bearer token on every endpoint but `/healthz`), `CHOKEPOINT_ADMIN_INSECURE` (allow an admin API without a token on a non-loopback address), `CHOKEPOINT_ADMIN_HOSTS` (Host allowlist against DNS rebinding), `CHOKEPOINT_ADMIN_ORIGINS`, `CHOKEPOINT_RULES_HISTORY`, `CHOKEPOINT_ADMIN_WS_MAX_CLIENTS` |
 | Redis | `REDIS_ADDR` (empty: sliding windows enforced per replica), `REDIS_USERNAME`, `REDIS_PASSWORD`, `REDIS_TLS`, `CHOKEPOINT_REDIS_TIMEOUT`, `CHOKEPOINT_REDIS_POOL_SIZE` |
 | Capture | `CHOKEPOINT_CAPTURE` (off by default, on in Compose), `CHOKEPOINT_CAPTURE_CAPACITY` (1000), `CHOKEPOINT_CAPTURE_BODY_LIMIT` (65536), `CHOKEPOINT_CAPTURE_HEADER_LIMIT` (16384), `CHOKEPOINT_CAPTURE_SQLITE` (a file to persist to; in Compose add `-f deploy/docker-compose.capture-sqlite.yml`), `CHOKEPOINT_CAPTURE_REDACT`, `CHOKEPOINT_CAPTURE_REDACT_QUERY` |
 | Load generator | `CHOKEPOINT_LOADGEN` (`auto`: on only with an admin token; Compose sets `true` with the admin port on loopback), `CHOKEPOINT_LOADGEN_TARGETS`, `CHOKEPOINT_LOADGEN_MAX_RPS` (5000), `_MAX_CONCURRENCY` (1000), `_MAX_DURATION` (10m), `_MAX_RUNS` (1), `_HISTORY` (20) |
