@@ -18,6 +18,8 @@ const nextConfig: NextConfig = {
   output: "standalone",
   poweredByHeader: false,
   reactStrictMode: true,
+  // Dev server only: lets headless checks on 127.0.0.1 use hot reload.
+  allowedDevOrigins: ["127.0.0.1"],
   serverExternalPackages: ["ws"],
   async headers() {
     return [{ source: "/:path*", headers: securityHeaders }];
