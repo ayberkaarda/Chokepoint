@@ -161,15 +161,20 @@ func safeMethod(m string) bool {
 
 // idempotent reports whether r may be sent twice: an idempotent method
 // (RFC 9110 section 9.2.2) or an Idempotency-Key header, the convention
-// net/http's transport follows too.
+// net/http's transport follows too. The key counts only if it reaches the
+// upstream: one the client names in Connection is hop-by-hop and removed
+// before forwarding (removeHopHeaders), leaving nothing to de-duplicate on.
 func idempotent(r *http.Request) bool {
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace, http.MethodPut, http.MethodDelete:
 		return true
 	}
-	_, k1 := r.Header["Idempotency-Key"]
-	_, k2 := r.Header["X-Idempotency-Key"]
-	return k1 || k2
+	for _, key := range []string{"Idempotency-Key", "X-Idempotency-Key"} {
+		if _, ok := r.Header[key]; ok && !headerHasToken(r.Header, "Connection", key) {
+			return true
+		}
+	}
+	return false
 }
 
 // attempt is one request sent upstream for a client request.
