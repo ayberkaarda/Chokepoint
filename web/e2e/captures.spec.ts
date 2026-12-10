@@ -45,3 +45,40 @@ test("a malformed filter is reported inline and cannot be applied", async ({ pag
   await expect(page.locator("#capture-filter-problems")).toBeVisible();
   await expect(page.getByRole("button", { name: "Apply" })).toBeDisabled();
 });
+
+test("copies a capture as curl for bash and for PowerShell", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto("/captures");
+  const table = page.getByRole("table", { name: "Captured exchanges, newest first" });
+  await table.locator("tbody tr").first().click();
+  await expect(page).toHaveURL(/id=[0-9a-f]{16}/);
+
+  await page.getByRole("button", { name: "Copy as curl (bash)" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Copied for bash" })).toBeVisible();
+  const bash = await page.evaluate(() => navigator.clipboard.readText());
+  expect(bash.split("\n")[0]).toContain("POSIX shell");
+  expect(bash).toMatch(/^curl --globoff /m);
+  expect(bash).not.toContain("--data-binary '");
+
+  await page.getByRole("button", { name: "Copy as curl (PowerShell)" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "Copied for PowerShell" })).toBeVisible();
+  const ps = await page.evaluate(() => navigator.clipboard.readText());
+  expect(ps.split("\n")[0]).toContain("PowerShell");
+  expect(ps).toContain("'@ | curl.exe --config -");
+  expect(ps).toMatch(/^globoff$/m);
+});
+
+test("the relay refuses reads from other sites", async ({ request }) => {
+  const cross = await request.get("/api/admin/captures?q=status:5xx", {
+    headers: { "Sec-Fetch-Site": "cross-site" },
+  });
+  expect(cross.status()).toBe(403);
+  const own = await request.get("/api/admin/captures?q=status:5xx", {
+    headers: { "Sec-Fetch-Site": "same-origin" },
+  });
+  expect(own.status()).toBe(200);
+  const live = await request.get("/api/live", {
+    headers: { "Sec-Fetch-Site": "cross-site" },
+  });
+  expect(live.status()).toBe(403);
+});
