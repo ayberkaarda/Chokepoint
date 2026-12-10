@@ -3,29 +3,121 @@
 
 const DEFAULT_HOSTS = ["localhost", "127.0.0.1", "[::1]", "::1"];
 
-let warned = false;
+/**
+ * Common multi-part public suffixes. A wildcard directly over one of them
+ * ("*.co.uk") would match every site registered under it, so it is refused.
+ * Not the full Public Suffix List: name your own domain ("*.lab.example.co.uk").
+ */
+export const MULTI_PART_SUFFIXES = new Set([
+  "co.uk",
+  "org.uk",
+  "ac.uk",
+  "gov.uk",
+  "me.uk",
+  "ltd.uk",
+  "plc.uk",
+  "net.uk",
+  "com.tr",
+  "org.tr",
+  "net.tr",
+  "edu.tr",
+  "gov.tr",
+  "gen.tr",
+  "web.tr",
+  "bel.tr",
+  "com.au",
+  "net.au",
+  "org.au",
+  "edu.au",
+  "gov.au",
+  "co.nz",
+  "org.nz",
+  "net.nz",
+  "co.jp",
+  "ne.jp",
+  "or.jp",
+  "ac.jp",
+  "go.jp",
+  "co.kr",
+  "or.kr",
+  "com.cn",
+  "net.cn",
+  "org.cn",
+  "com.hk",
+  "com.sg",
+  "com.tw",
+  "co.in",
+  "net.in",
+  "org.in",
+  "co.za",
+  "org.za",
+  "com.br",
+  "net.br",
+  "org.br",
+  "com.mx",
+  "com.ar",
+  "co.il",
+  "org.il",
+  "com.ru",
+  "com.ua",
+  "co.id",
+  "com.my",
+  "com.ph",
+  "com.vn",
+  "com.pl",
+  "com.es",
+  "com.de",
+  "co.at",
+  "or.at",
+  "co.it",
+]);
+
+const warnedFor = new Set<string>();
+
+function warnOnce(pattern: string, why: string) {
+  if (warnedFor.has(pattern)) return;
+  warnedFor.add(pattern);
+  console.warn(`CHOKEPOINT_WEB_HOSTS: "${pattern}" ${why}`);
+}
 
 /**
- * Host name patterns allowed in the Host header (port ignored). "*" and
- * wildcards over a single label ("*.com") are refused: they would let a
- * DNS-rebinding page through, and the same-origin check cannot help then
- * (under rebinding the page's Origin equals the Host it sends).
+ * Checks one host pattern: returns it normalised (lower case, port removed)
+ * or undefined when it is refused.
+ *
+ * - "*", single-label wildcards ("*.com") and wildcards over a common
+ *   multi-part public suffix ("*.co.uk") are refused: they would let a
+ *   DNS-rebinding page through, and the same-origin check cannot help then
+ *   (under rebinding the page's Origin equals the Host it sends).
+ * - A port is removed with a warning: the Host check ignores ports.
  */
+export function hostPattern(raw: string): string | undefined {
+  let p = raw.trim().toLowerCase();
+  if (!p) return undefined;
+  const port = /^(\[[^\]]*\]|[^:]+):(\d+)$/.exec(p);
+  if (port) {
+    warnOnce(raw.trim(), "has a port, which is ignored: host names are matched without ports");
+    p = port[1]!;
+  }
+  if (p === "*") {
+    warnOnce(p, "is ignored; name the dashboard's host names instead");
+    return undefined;
+  }
+  if (p.startsWith("*.")) {
+    const base = p.slice(2);
+    if (!base.includes(".") || MULTI_PART_SUFFIXES.has(base) || base.includes("*")) {
+      warnOnce(p, "is ignored: a wildcard must sit under your own domain (e.g. *.lab.example.com)");
+      return undefined;
+    }
+  }
+  return p;
+}
+
+/** Host name patterns allowed in the Host header (port ignored). */
 export function allowedHosts(env: string | undefined = process.env.CHOKEPOINT_WEB_HOSTS): string[] {
   const extra: string[] = [];
   for (const raw of (env ?? "").split(",")) {
-    const p = raw.trim().toLowerCase();
-    if (!p) continue;
-    if (p === "*" || (p.startsWith("*.") && !p.slice(2).includes("."))) {
-      if (!warned) {
-        warned = true;
-        console.warn(
-          `CHOKEPOINT_WEB_HOSTS: ignoring "${p}"; name the dashboard's host names instead`,
-        );
-      }
-      continue;
-    }
-    extra.push(p);
+    const p = hostPattern(raw);
+    if (p) extra.push(p);
   }
   return [...DEFAULT_HOSTS, ...extra];
 }

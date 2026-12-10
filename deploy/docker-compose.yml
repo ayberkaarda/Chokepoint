@@ -257,8 +257,10 @@ services:
       # it those figures are left out.
       CHOKEPOINT_PROMETHEUS_URL: http://prometheus:9090
       # Host names the dashboard answers besides localhost, 127.0.0.1 and
-      # ::1 (comma-separated, "*.example.com" patterns allowed; "*" is
-      # refused because it would let DNS-rebinding pages in).
+      # ::1 (comma-separated; "*.example.com" patterns allowed, ports are
+      # ignored). "*", "*.com" and wildcards over common multi-part public
+      # suffixes such as "*.co.uk" are refused because they would let
+      # DNS-rebinding pages in: put the wildcard under your own domain.
       CHOKEPOINT_WEB_HOSTS: ${CHOKEPOINT_WEB_HOSTS:-}
       # Behind a reverse proxy that rewrites the Host header, list the
       # public origin(s) browsers use (e.g. https://dash.example.com) so

@@ -118,6 +118,25 @@ describe("same-origin check", () => {
   });
 });
 
+describe("host patterns (R1, R2)", () => {
+  it("refuses wildcards over common multi-part public suffixes", () => {
+    const list = allowedHosts("*.co.uk, *.com.tr, *.lab.example.co.uk, *.example.com");
+    expect(list).not.toContain("*.co.uk");
+    expect(list).not.toContain("*.com.tr");
+    expect(hostAllowed("evil.co.uk", list)).toBe(false);
+    expect(hostAllowed("dash.lab.example.co.uk", list)).toBe(true);
+    expect(hostAllowed("dash.example.com", list)).toBe(true);
+  });
+
+  it("strips a port from a pattern so it still matches", () => {
+    const list = allowedHosts("dash.example.com:3000, [::2]:3000");
+    expect(list).toContain("dash.example.com");
+    expect(list).toContain("[::2]");
+    expect(hostAllowed("dash.example.com:3000", list)).toBe(true);
+    expect(hostAllowed("dash.example.com:8443", list)).toBe(true);
+  });
+});
+
 describe("host and origin configuration (W6, W7)", () => {
   it("refuses * and single-label wildcards in CHOKEPOINT_WEB_HOSTS", () => {
     const list = allowedHosts("*, *.com, dash.example.com, *.lab.example");
