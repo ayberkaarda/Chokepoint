@@ -12,6 +12,9 @@ processors:
 exporters:
   prometheus:
     endpoint: 0.0.0.0:8889
+    # OpenMetrics exposition carries exemplars: histogram samples recorded
+    # under a sampled span keep its trace_id, which Grafana links to Tempo.
+    enable_open_metrics: true
     resource_to_telemetry_conversion:
       enabled: true
   otlp/tempo:

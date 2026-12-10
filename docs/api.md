@@ -45,6 +45,7 @@ The proxy keeps the last 50 versions (`CHOKEPOINT_RULES_HISTORY`) in memory. His
 | `GET /rules` | token | The rule set in force, with its version |
 | `PUT /rules` | token | Replace the rule set (YAML or JSON body) |
 | `POST /rules/validate` | token | Dry run: decode and validate without applying |
+| `GET /rules/schema` | token | JSON Schema (draft 2020-12) of a rule set, for editors |
 | `GET /rules/versions` | token | Kept versions, newest first, without their rules |
 | `GET /rules/versions/{n}` | token | One kept version with its rules |
 | `POST /rules/rollback/{n}` | token | Apply version `n`'s rules again as a new version |
@@ -111,6 +112,16 @@ A document without a `routes` field (an empty body, a comment, `{}`, only `versi
 ### `POST /rules/validate`
 
 Same body and errors as `PUT /rules` (`400`, `413`, `422`), without a base version and without applying anything. A valid document answers `{"valid": true, "routes": 6, "upstreams": 4}`.
+
+### `GET /rules/schema`
+
+The JSON Schema ([draft 2020-12](https://json-schema.org/draft/2020-12/schema)) of a rule set, as `application/schema+json`: the `rules` object of `GET /rules` and the bodies of `PUT /rules` and `POST /rules/validate` (in JSON form) validate against it. The dashboard's rule editor loads it into Monaco for completion, hover documentation and inline errors.
+
+```
+curl -s localhost:8081/rules/schema -H "Authorization: Bearer $TOKEN" > rules.schema.json
+```
+
+It is generated from the rule model in `engine/internal/config` (field names, types, required fields, enums, limits and a description for every field) and kept in sync by a test that fails when a field of the model has no schema entry or an entry names no field; another test checks that valid rule sets pass it and that documents breaking a rule the schema can express fail both the schema and the proxy's own validation. Durations are strings such as `"250ms"` or `"1m30s"`; an upstream is a URL string, a list of URLs or an object with `url` or `endpoints`; a fault's parameters depend on its `type` (`ms` for `delay`, `code` for `status`). Checks that span fields stay with the proxy (`POST /rules/validate`): an upstream name resolves, no two routes share a path prefix and methods, `jitter_ms` is at most `ms`. Request fields next to the rules, such as `base_version` in a `PUT /rules` body, are not part of the schema.
 
 ### `GET /rules/versions` and `GET /rules/versions/{n}`
 
@@ -211,7 +222,7 @@ A filter that does not parse answers `400` with the reason in `details`.
 
 ### `GET /captures/{id}`
 
-One exchange. IDs are 16 hex digits that sort in capture order. A body is a string when it is UTF-8 text and otherwise base64 with `"req_body_encoding": "base64"` (or `resp_body_encoding`) next to it. `req_size` and `resp_size` are the body sizes seen; `req_truncated` and `resp_truncated` say whether the stored body is not the whole body: it was cut at the body limit or, for a request, the upstream answered before the proxy had read the body to its end (then `req_size` counts what was read). `req_header_truncated` and `resp_header_truncated` (present when true) say that the header budget cut the path, the query or a header. Request headers are the client's, before hop-by-hop removal and `X-Forwarded-*`. `upstream` is the upstream's name from the rules (for a route with a literal URL, its scheme and host); `error` says why forwarding failed, when it did, next to the status the client got (`502`, `504`, or `499` when the client left). `replay_of` names the entry a replay was made from. Unknown IDs answer `404`.
+One exchange. IDs are 16 hex digits that sort in capture order. A body is a string when it is UTF-8 text and otherwise base64 with `"req_body_encoding": "base64"` (or `resp_body_encoding`) next to it. `req_size` and `resp_size` are the body sizes seen; `req_truncated` and `resp_truncated` say whether the stored body is not the whole body: it was cut at the body limit or, for a request, the upstream answered before the proxy had read the body to its end (then `req_size` counts what was read). `req_header_truncated` and `resp_header_truncated` (present when true) say that the header budget cut the path, the query or a header. Request headers are the client's, before hop-by-hop removal and `X-Forwarded-*`. `upstream` is the upstream's name from the rules (for a route with a literal URL, its scheme and host); `error` says why forwarding failed, when it did, next to the status the client got (`502`, `504`, or `499` when the client left). `replay_of` names the entry a replay was made from. `trace_id` (present when tracing is on, in the summaries too) is the W3C trace ID of the request: open it in Tempo or in Grafana's Explore view ([observability](observability.md)). Unknown IDs answer `404`.
 
 ```json
 {

@@ -136,6 +136,11 @@ jobs:
       # the run report shows where p99 crosses the SLO.
       - name: load ramp demo
         run: bash scripts/demo-p5.sh --short
+      # A request traced through the proxy to the upstream is found in Tempo,
+      # the Grafana dashboard is provisioned and every panel query runs, and
+      # Prometheus holds the metrics with exemplars.
+      - name: observability check
+        run: bash scripts/trace-check.sh
       - name: logs on failure
         if: failure()
         run: docker compose -f deploy/docker-compose.yml logs --no-color --tail 200
