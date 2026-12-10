@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
 
@@ -77,6 +79,13 @@ func (a *API) writeVersion(w http.ResponseWriter, r *http.Request, v *rules.Vers
 	writeJSON(w, http.StatusOK, d)
 }
 
+// rulesSchema serves the JSON Schema (draft 2020-12) of a rule set, for
+// editors such as the dashboard's.
+func (a *API) rulesSchema(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/schema+json")
+	_, _ = w.Write(config.Schema())
+}
+
 func (a *API) getRules(w http.ResponseWriter, r *http.Request) {
 	v := a.store.Current()
 	if inm := r.Header.Get("If-None-Match"); inm != "" && inm == etag(v.Number) {
@@ -124,7 +133,12 @@ func (a *API) putRules(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	v, err := a.store.Apply(cfg, *base, rules.SourceAPI, r.Header.Get(NoteHeader))
+	note, err := noteFrom(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	v, err := a.store.Apply(cfg, *base, rules.SourceAPI, note)
 	if !a.writeStoreError(w, err) {
 		return
 	}
@@ -192,7 +206,12 @@ func (a *API) rollback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusPreconditionRequired, `name the current version: If-Match: "<version>"`)
 		return
 	}
-	v, err := a.store.Rollback(n, *base, r.Header.Get(NoteHeader))
+	note, err := noteFrom(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	v, err := a.store.Rollback(n, *base, note)
 	if !a.writeStoreError(w, err) {
 		return
 	}
@@ -248,13 +267,58 @@ func (a *API) parseRules(w http.ResponseWriter, body []byte) (*config.Config, *i
 	case err == nil:
 		return cfg, base, true
 	case errors.As(err, &invalid) && invalid.Decode:
-		writeError(w, http.StatusBadRequest, "rules document does not decode as YAML or JSON", invalid.Problems...)
+		writeInvalid(w, http.StatusBadRequest, "rules document does not decode as YAML or JSON", invalid)
 	case errors.As(err, &invalid):
-		writeError(w, http.StatusUnprocessableEntity, "invalid rules", invalid.Problems...)
+		writeInvalid(w, http.StatusUnprocessableEntity, "invalid rules", invalid)
 	default:
 		writeError(w, http.StatusBadRequest, err.Error())
 	}
 	return nil, nil, false
+}
+
+// writeInvalid answers an invalid rules document: every problem in details,
+// and those that concern a known field again in problems with its path.
+func writeInvalid(w http.ResponseWriter, code int, msg string, invalid *rules.InvalidError) {
+	body := errorBody{Error: msg, Details: invalid.Problems}
+	for _, p := range invalid.Located {
+		body.Problems = append(body.Problems, fieldProblem{Path: p.Path, Message: p.Message})
+	}
+	writeJSON(w, code, body)
+}
+
+// noteFrom reads the X-Chokepoint-Note header. A value that starts with
+// the RFC 8187 prefix (UTF-8 and two apostrophes, any case) is the extended form: the rest is
+// percent-decoded and must be valid UTF-8, so a note in any language fits in
+// a header. Any other value is taken as it is. The store caps the decoded
+// note at rules.MaxNoteLen bytes.
+func noteFrom(r *http.Request) (string, error) {
+	raw := r.Header.Get(NoteHeader)
+	note := raw
+	const prefix = "utf-8'"
+	if len(raw) >= len(prefix) && strings.EqualFold(raw[:len(prefix)], prefix) {
+		// UTF-8'<language>'<percent-encoded text>; the language tag is
+		// optional and ignored.
+		lang, enc, ok := strings.Cut(raw[len(prefix):], "'")
+		if !ok || len(lang) > 35 {
+			return "", fmt.Errorf("%s: want UTF-8'<language>'<percent-encoded text>", NoteHeader)
+		}
+		var err error
+		if note, err = url.PathUnescape(enc); err != nil {
+			return "", fmt.Errorf("%s: invalid percent-encoding", NoteHeader)
+		}
+		if !utf8.ValidString(note) {
+			return "", fmt.Errorf("%s: the decoded note is not valid UTF-8", NoteHeader)
+		}
+	}
+	for _, c := range note {
+		// Control characters (line breaks, escapes) and bidirectional
+		// overrides would let a note forge or reorder what the version list
+		// shows.
+		if (unicode.IsControl(c) && c != '\t') || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) {
+			return "", fmt.Errorf("%s: control and bidirectional formatting characters are not allowed (U+%04X)", NoteHeader, c)
+		}
+	}
+	return note, nil
 }
 
 // ifMatch parses If-Match: "<n>", the strong entity tag of GET /rules (a

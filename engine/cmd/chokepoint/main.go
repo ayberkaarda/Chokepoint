@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel"
 
 	"github.com/ayberkaarda/chokepoint/engine/internal/admin"
 	"github.com/ayberkaarda/chokepoint/engine/internal/capture"
@@ -174,6 +175,7 @@ type loadgenConfig struct {
 	mode    string // true, false or auto
 	targets []string
 	limits  loadgen.Limits
+	tracing bool // trace runs and a sample of their requests
 }
 
 // newLoadgen returns the load generator, or nil when it is off. "auto" turns
@@ -209,7 +211,11 @@ func newLoadgen(log *slog.Logger, listen, token string, lc loadgenConfig) (*load
 	if err != nil {
 		return nil, fmt.Errorf("loadgen: data plane address %q: %w", listen, err)
 	}
-	m, err := loadgen.NewManager(loadgen.Options{Self: self, Targets: lc.targets, Limits: lc.limits})
+	lo := loadgen.Options{Self: self, Targets: lc.targets, Limits: lc.limits}
+	if lc.tracing {
+		lo.Tracer = otel.GetTracerProvider()
+	}
+	m, err := loadgen.NewManager(lo)
 	if err != nil {
 		return nil, err
 	}
@@ -374,6 +380,7 @@ func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Durati
 	if ac.token == "" {
 		log.Warn("CHOKEPOINT_ADMIN_TOKEN is not set: the admin API is open to anyone who can reach the admin address", "addr", ac.listen, "hosts", ac.hosts)
 	}
+	ac.loadgen.tracing = enabled
 	lg, err := newLoadgen(log, listen, ac.token, ac.loadgen)
 	if err != nil {
 		return err
@@ -397,8 +404,8 @@ func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Durati
 	api := admin.New(store, st, admin.Options{
 		Token: ac.token, Hosts: ac.hosts, MaxClients: ac.wsClients, OriginPatterns: ac.origins,
 		Unmatched: proxy.UnmatchedRoute, Log: log,
-		Captures: captures, Replay: p, ReplayBodyLimit: cc.bodyLimit,
-		Loadgen: lg,
+		Captures: captures, Replay: p.Handler(), ReplayBodyLimit: cc.bodyLimit,
+		Loadgen: lg, Breakers: pol.BreakerState,
 	})
 	return server.Run(ctx, log, grace,
 		server.New(listen, p.Handler()),

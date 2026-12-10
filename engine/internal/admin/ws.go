@@ -52,8 +52,8 @@ func (a *API) frame() ([]byte, error) {
 	for _, name := range routes {
 		f.Routes = append(f.Routes, RouteFrame{
 			Route:  name,
-			Second: a.stats.Snapshot(name, time.Second),
-			Minute: a.stats.Snapshot(name, time.Minute),
+			Second: a.snapshot(name, time.Second),
+			Minute: a.snapshot(name, time.Minute),
 		})
 	}
 	if a.opts.Loadgen != nil {

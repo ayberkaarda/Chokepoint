@@ -83,6 +83,9 @@ type Options struct {
 	// ListBudget bounds the time one GET /captures may spend matching its
 	// filter (DefaultListBudget when zero); past it the page is partial.
 	ListBudget time.Duration
+	// Breakers, when set, reports a route's circuit breaker for the
+	// snapshots of /stats and /ws (ok false: the route has none).
+	Breakers func(route string) (state string, retryIn time.Duration, ok bool)
 	// Loadgen runs load scenarios behind /loadgen; nil answers 404 there.
 	Loadgen *loadgen.Manager
 	Log     *slog.Logger
@@ -153,6 +156,7 @@ func New(store *rules.Store, st *stats.Engine, opts Options) *API {
 	open("GET /rules", a.getRules)
 	guarded("PUT /rules", a.putRules)
 	guarded("POST /rules/validate", a.validateRules)
+	open("GET /rules/schema", a.rulesSchema)
 	open("GET /rules/versions", a.listVersions)
 	open("GET /rules/versions/{n}", a.getVersion)
 	guarded("POST /rules/rollback/{n}", a.rollback)
@@ -264,6 +268,14 @@ func originAllowed(r *http.Request, patterns []string) bool {
 type errorBody struct {
 	Error   string   `json:"error"`
 	Details []string `json:"details,omitempty"`
+	// Problems repeats the details that concern a known field of a rules
+	// document with its path (routes[0].rate_limit.window).
+	Problems []fieldProblem `json:"problems,omitempty"`
+}
+
+type fieldProblem struct {
+	Path    string `json:"path"`
+	Message string `json:"message"`
 }
 
 func writeError(w http.ResponseWriter, code int, msg string, details ...string) {

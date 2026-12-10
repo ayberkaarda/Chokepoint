@@ -48,6 +48,11 @@ type exchange struct {
 	err      error             // why forwarding failed, if it did
 	attempts int               // upstream attempts sent, when retry or hedge rules applied
 	onSwitch func(http.Header) // called with the 101 headers once relayed
+	// Filled by the policy stages for the server span (see trace.go).
+	outcome string   // why the proxy answered itself, when it did
+	faults  []string // kinds of the faults injected
+	// notes counts stage decisions in the stats engine; nil without one.
+	notes StageRecorder
 }
 
 type exchangeKey struct{}
@@ -100,7 +105,7 @@ func Dropped(ctx context.Context) bool {
 func (p *Proxy) observe(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		ex := &exchange{}
+		ex := &exchange{notes: p.notes}
 		sw := &statusWriter{ResponseWriter: w}
 		r = r.WithContext(context.WithValue(r.Context(), exchangeKey{}, ex))
 		next.ServeHTTP(sw, r)
@@ -124,6 +129,9 @@ func (p *Proxy) observe(next http.Handler) http.Handler {
 		elapsed := time.Since(start)
 		if rp := replayFrom(r.Context()); rp != nil {
 			rp.Route = name
+		}
+		if p.tracer != nil {
+			finishServerSpan(r, ex, name, code)
 		}
 		switch {
 		case p.metrics == nil:

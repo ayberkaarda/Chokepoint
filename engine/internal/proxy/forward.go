@@ -99,12 +99,18 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 		out.Body = body
 	}
 
+	span := p.startClientSpan(r.Context(), rt, out, 1, false)
 	ht.start()
 	resp, err := p.transport.RoundTrip(out)
 	if fired := ht.stop(); fired && err == nil {
 		// The timeout fired as the headers arrived; the body is already cancelled.
 		_ = resp.Body.Close()
 		resp, err = nil, errUpstreamTimeout
+	}
+	if span != nil {
+		// The client span ends once the answer has been relayed (or the
+		// tunnel closed), so it covers the response body too.
+		defer endClientSpan(span, ctx, resp, err, "")
 	}
 	if err != nil {
 		p.upstreamError(ctx, w, r, body, target.Host, err)

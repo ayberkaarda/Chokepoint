@@ -2,76 +2,86 @@
 
 Chokepoint is one reverse proxy core used three ways from one dashboard: as a gateway (routing, rate limiting, circuit breaking, live percentiles, hot-reloaded rules), as an inspector (capture, filter, edit and replay, diff) and as a chaos and load studio (fault injection, load runs, breaking-point reports).
 
-This document describes the target design. The forwarding core (P1), the rate limiters and the circuit breaker (P2), the stats engine, admin API and versioned hot-reloaded rules (P3), and capture with replay and diff (P4) are built; the other components arrive phase by phase as listed in the [README](../README.md#project-status).
+Everything described here is built: the core phases P0 to P6 and the modules M3 (breaking-point detection), M4 (comparative reports) and M7 (retry budgets and hedging), as listed in the [README](../README.md#project-status).
 
 ## Components
 
 ```mermaid
 flowchart LR
-  subgraph Clients
-    APP["Client traffic"]
-    LG["Load generator<br/>(Go, in-process or worker)"]
-  end
-  subgraph Proxy["Chokepoint proxy (Go)"]
-    L["Listener<br/>HTTP/1.1"]
+  APP["Client traffic"]
+  subgraph Proxy["Chokepoint proxy (Go, one process)"]
+    L["Data plane :8080<br/>HTTP/1.1"]
     subgraph Chain["Middleware chain"]
-      RT["Router"]
-      RL["Rate limiter"]
-      CB["Circuit breaker"]
-      FI["Fault injector<br/>delay, error, drop"]
+      OBS["Observe<br/>status, duration, server span"]
+      RT["Route match<br/>longest prefix"]
+      RL["Rate limiter<br/>429"]
+      CB["Circuit breaker<br/>503"]
       CAP["Capture tap"]
+      FI["Fault injector<br/>delay, status, drop"]
+      FW["Forward<br/>retries, hedges"]
     end
-    UP["Upstream pool<br/>keep-alive, timeouts"]
-    STATS["Stats engine<br/>histograms per route, 1s buckets"]
-    CFG["Config store<br/>atomic.Pointer snapshot"]
+    UP["Upstream pools<br/>keep-alive, timeouts"]
+    STATS["Stats engine<br/>1 s histograms per route"]
+    CFG["Rule store<br/>versions, atomic swap"]
+    LG["Load generator<br/>open and closed models"]
+    ADMIN["Admin API :8081<br/>REST + WebSocket"]
   end
-  REDIS[("Redis<br/>shared limiter state")]
-  CS[("Capture store<br/>ring + SQLite")]
-  ADMIN["Admin API<br/>REST + WebSocket"]
-  UI["Dashboard (Next.js)"]
-  SVC["Demo upstream services<br/>(healthy, slow, flaky, degrading)"]
-  OTEL["OTel → Prometheus / Tempo / Grafana"]
+  REDIS[("Redis<br/>shared sliding windows")]
+  CS[("Capture store<br/>ring + optional SQLite")]
+  UI["Dashboard<br/>(Next.js)"]
+  SVC["Demo upstreams<br/>healthy, slow, flaky,<br/>degrading, tail"]
+  OTEL["OTel Collector<br/>→ Prometheus, Tempo<br/>→ Grafana"]
 
-  APP --> L
-  LG --> L
-  L --> RT --> RL --> CB --> FI --> UP --> SVC
-  UP --> CAP --> CS
+  APP --> L --> OBS --> RT --> RL --> CB --> CAP --> FI --> FW --> UP --> SVC
   RL <--> REDIS
-  Chain --> STATS
+  CAP --> CS
+  OBS --> STATS
   ADMIN --> CFG
-  CFG -. "hot reload" .-> Chain
-  STATS -- "1s snapshots" --> ADMIN
+  CFG -. "compiled table" .-> RT
+  STATS -- "1 s frames" --> ADMIN
   CS --> ADMIN
-  ADMIN <-- WS --> UI
+  UI <-- "REST + WS" --> ADMIN
   ADMIN --> LG
-  Proxy -.-> OTEL
+  LG -- "HTTP" --> L
+  Proxy -. "OTLP" .-> OTEL
+  SVC -. "OTLP" .-> OTEL
 ```
 
-The middleware chain runs in a fixed order: an outermost observe stage (status, duration and route of every request, recorded once the rest of the chain is done), route match, then the rate limiter, circuit breaker, capture tap and fault injector slots, and finally the forwarding step. The capture tap wraps the fault injector and the forwarding step, so it records injected answers as well as upstream responses. The observe stage also feeds the per-route stats engine (P3). The observe, route match and forward stages arrived in P1, the rate limiter and circuit breaker stages in P2, the capture tap in P4 and the fault injector in P5. The load generator (P5) runs in the same process and sends to the data-plane listener like any client. The proxy exports traces and metrics over OTLP to an OpenTelemetry Collector, which fans out to Prometheus (metrics) and Tempo (traces); Grafana reads both through provisioned data sources and dashboards.
+The middleware chain runs in a fixed order: an outermost observe stage (status, duration and route of every request, recorded once the rest of the chain is done), route match, then the rate limiter, circuit breaker, capture tap and fault injector slots, and finally the forwarding step. The capture tap wraps the fault injector and the forwarding step, so it records injected answers as well as upstream responses. The observe stage also feeds the per-route stats engine and, with tracing on, names and completes the request's server span. Retries and hedges happen inside the forwarding step, so every stage around it sees one request and one response. The load generator runs in the same process and sends to the data-plane listener like any client. The proxy, the demo upstreams and the load generator export traces and metrics over OTLP to an OpenTelemetry Collector, which fans out to Prometheus (metrics, with exemplars) and Tempo (traces); Grafana reads both through provisioned data sources and a provisioned dashboard ([observability](observability.md)).
 
 ## Critical path: a request through the chain with a hot-reloaded rule
 
 ```mermaid
 sequenceDiagram
-  participant U as Dashboard
+  autonumber
+  participant D as Dashboard
   participant A as Admin API
+  participant C as Client
   participant P as Proxy chain
+  participant R as Redis
   participant S as Upstream
-  U->>A: PUT /rules (v42: /orders limit 100 rps, inject 300ms on 10%)
-  A->>A: validate, compile matchers
-  A->>P: atomic swap config pointer (in-flight requests keep v41)
-  Note over P: new request arrives
-  P->>P: route match /orders, take token (Redis Lua, sliding window)
-  alt limit exceeded
-    P-->>U: 429 counted in stats
-  else allowed
-    P->>P: breaker closed? inject delay with p=0.1
-    P->>S: forward
-    S-->>P: response
-    P->>P: record latency, capture pair, update breaker window
+  D->>A: PUT /rules with If-Match "41" (v42: /orders 100 req/s, delay 300 ms on 10%)
+  A->>A: strict decode, validate, compile
+  A->>P: atomic swap of the routing table (requests in flight keep v41)
+  A-->>D: 200, ETag "42"
+  C->>P: GET /orders/7 (optional traceparent)
+  P->>P: observe: server span; route match /orders
+  P->>R: sliding window check (one Lua call)
+  alt over the limit
+    R-->>P: denied
+    P-->>C: 429 + Retry-After (outcome rate_limited)
+  else admitted
+    R-->>P: allowed
+    P->>P: breaker closed? capture tap; fault roll (300 ms delay with p = 0.1)
+    P->>S: attempt 1 (client span, traceparent)
+    opt slower than the route's p95 (hedge rule)
+      P->>S: hedged attempt 2 to another endpoint; the first answer wins, the other is cancelled
+    end
+    S-->>P: response headers, streamed body
+    P-->>C: response relayed as it arrives
+    P->>P: breaker outcome, capture entry with trace_id, status and latency recorded
   end
-  P-->>A: 1s stats snapshot (rps, codes, p50/p95/p99)
-  A-->>U: WS push → charts move
+  A-->>D: WebSocket frame every second (rate, codes, p50/p95/p99), charts move
 ```
 
 ## Packages
@@ -94,10 +104,10 @@ The Go module is `github.com/ayberkaarda/chokepoint/engine`. Binaries live under
 | `internal/loadgen` | Open-model scheduler that fires at intended times and measures from the intended start (coordinated omission corrected, bounded in-flight queue); closed-model workers; linear and stepped ramps; per-second series, stage summaries and SLO crossing in run reports ([ADR-0006](adr/0006-coordinated-omission.md)) |
 | `internal/admin` | REST and WebSocket API ([reference](api.md)): rules, versions, rollback, statistics, a one-frame-per-second stats stream with load run progress, the capture explorer with replay and diff, load runs and their reports |
 | `internal/rules` | Versioned rule store: validates, numbers and applies rule sets, keeps a bounded in-memory history, optimistic concurrency ([ADR-0004](adr/0004-versioned-rules-hot-reload.md)) |
-| `internal/config` | Rule parsing, validation and compilation into an immutable snapshot |
-| `internal/telemetry` | OpenTelemetry setup (OTLP/HTTP), disabled cleanly when no endpoint is configured |
+| `internal/config` | Rule parsing (strict YAML/JSON decoding), validation, and the rule set's JSON Schema generated from the model (`GET /rules/schema`) |
+| `internal/telemetry` | OpenTelemetry setup (OTLP/HTTP), the proxy's metric instruments, a JSON logger that stamps `trace_id`; nothing is exported when no endpoint is configured |
 
-The dashboard in `web/` (Next.js) is planned to hold the traffic sparkline wall, per-route histograms, a rule editor validated against a JSON schema, a capture table with a filter language, a replay drawer with a diff view, and the load run page.
+The dashboard in `web/` (Next.js) holds the live traffic wall, per-route latency histograms with limiter and breaker state, the rule editor (Monaco, validated against the rules' JSON Schema), the capture explorer with its filter language, the replay drawer with the diff view, and the load run page; it talks to the admin API only.
 
 ## Rule model
 
@@ -159,6 +169,10 @@ A route's `faults` are compiled with the routing table (recompiled on every relo
 ## Load generator
 
 `POST /loadgen/runs` starts a scenario: a path on this proxy, method, headers, body, a list of stages and an optional SLO. Open stages send at a constant, linearly ramped or stepped rate; every send has an intended time fixed in advance, and its latency is measured from that time, so a target that stalls cannot make the generator quietly stop asking (coordinated omission). At most `max_in_flight` requests are outstanding; sends due while all slots are busy wait in a bounded queue and keep their intended time, sends that waited longer than the timeout count as timeouts without being sent, and a full queue counts as missed (an error, with no latency). The HTTP client never retries a request, so dropped connections are reported as errors and the target sees exactly the sends the report counts. Closed stages run a fixed, ramped or stepped number of workers with optional think time. Each second keeps counters and two mergeable histograms (latency from the intended time and service time from the actual send, `stats.Histogram`); stage and run summaries merge them, and the SLO evaluation names the first second (with stage and offered rate) at which the chosen percentile crossed the objective and stayed above it. Runs connect to the data-plane listener of this process whatever the URL says, follow no redirects, refuse dot segments and client-address headers, and other targets need the operator's `CHOKEPOINT_LOADGEN_TARGETS` allowlist; the generator is off unless the admin API has a token or `CHOKEPOINT_LOADGEN=true` is explicit; rates, concurrency, duration, timeout and body are capped, one run is active at a time by default and the last 20 reports are kept in memory. Progress of active runs rides on the `/ws` frames. Design: [ADR-0006](adr/0006-coordinated-omission.md); accuracy against a reference tool: [benchmark](benchmarks/p5-loadgen-accuracy.md); acceptance on the degrading upstream: [benchmark](benchmarks/p5-degrading-ramp.md); reference: [API](api.md#load-runs).
+
+## Observability
+
+With `OTEL_EXPORTER_OTLP_ENDPOINT` set, every request gets a server span (route, upstream, attempts, outcome, and the limiter, breaker, fault, retry and hedge decisions as events) and every upstream attempt a client span whose `traceparent` is sent to the upstream; losing hedges end as `cancelled`. Capture entries and log lines carry the trace ID, and request duration samples carry it as an exemplar. Load runs are a span each, with a sample of their requests traced from the generator through the proxy. With the variable empty nothing is created and the hot path is unchanged. Spans, metrics, the Grafana dashboard and the end-to-end check: [observability.md](observability.md).
 
 ## Core engineering problems
 

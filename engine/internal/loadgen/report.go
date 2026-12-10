@@ -37,11 +37,15 @@ type Progress struct {
 	DurationS float64 `json:"duration_s"`
 	Stage     int     `json:"stage"`
 	Step      int     `json:"step"`
-	// The last complete second.
+	// The last complete second; once the run has ended, its last second
+	// with traffic (the trailing seconds that only waited for answers are
+	// skipped), so a finished run keeps the figures it ended on.
 	OfferedRPS   float64 `json:"offered_rps"`
 	AchievedRPS  float64 `json:"achieved_rps"`
 	LatencyP99Ms float64 `json:"latency_p99_ms"`
 	ErrorRate    float64 `json:"error_rate"`
+	InFlight     int64   `json:"in_flight"`
+	QueueDepth   int64   `json:"queue_depth"`
 	// Whole run so far.
 	Sent       int64 `json:"sent"`
 	Missed     int64 `json:"missed"`
@@ -121,6 +125,11 @@ type Point struct {
 	GoodputRPS float64     `json:"goodput_rps"`
 	Latency    Percentiles `json:"latency_ms"`
 	Service    Percentiles `json:"service_ms"`
+	// InFlight and QueueDepth are the most requests in flight (sent, not
+	// yet answered) and intended sends waiting for an in-flight slot (open
+	// model) seen during this second, sampled every 100 ms.
+	InFlight   int64 `json:"in_flight"`
+	QueueDepth int64 `json:"queue_depth"`
 }
 
 // SLOResult evaluates the scenario's SLO over the series and per stage.
@@ -302,6 +311,7 @@ func (r *Run) reportLocked() *Report {
 			Offered: s.offered, Sent: s.sent, Missed: s.missed, Late: s.late, Expired: s.expired,
 			Responses: n, Codes: cm, Errors: em, ErrorRate: rate, AchievedRPS: float64(s.done), GoodputRPS: float64(s.good),
 			Latency: percentiles(&s.lat), Service: percentiles(&s.svc),
+			InFlight: s.peakInFlight, QueueDepth: s.peakQueue,
 		})
 	}
 	var value func(int) (float64, bool)
@@ -405,7 +415,16 @@ func (r *Run) progress(rep *Report, elapsed time.Duration) Progress {
 	}
 	if n := len(rep.Series); n > 0 {
 		last := rep.Series[n-1]
+		if !r.ended.IsZero() {
+			for i := n - 1; i >= 0; i-- {
+				if pt := rep.Series[i]; pt.Offered > 0 || pt.Sent > 0 {
+					last = pt
+					break
+				}
+			}
+		}
 		p.OfferedRPS, p.AchievedRPS, p.LatencyP99Ms, p.ErrorRate = float64(last.Offered), last.AchievedRPS, last.Latency.P99, last.ErrorRate
+		p.InFlight, p.QueueDepth = last.InFlight, last.QueueDepth
 	}
 	return p
 }
@@ -442,7 +461,10 @@ func (r *Run) progressOnlyLocked() Progress {
 	if complete > 0 {
 		s := r.secs[complete-1]
 		_, _, _, rate := outcomes(&s.codes, s.timeouts, s.connErrs, s.missed)
-		rep.Series = []Point{{Offered: s.offered, AchievedRPS: float64(s.done), ErrorRate: rate, Latency: Percentiles{P99: msOf(s.lat.Quantile(0.99))}}}
+		rep.Series = []Point{{
+			Offered: s.offered, AchievedRPS: float64(s.done), ErrorRate: rate, Latency: Percentiles{P99: msOf(s.lat.Quantile(0.99))},
+			InFlight: s.peakInFlight, QueueDepth: s.peakQueue,
+		}}
 	}
 	if r.c.slo != nil {
 		idx, _ := r.sloScan(complete)

@@ -89,6 +89,10 @@ type InvalidError struct {
 	// Decode is true when the document could not be decoded at all.
 	Decode   bool
 	Problems []string
+	// Located lists the problems with the field path each concerns, where
+	// one is known (decoder errors with a line, validation problems naming
+	// a field); see config.Problem.
+	Located []config.Problem
 }
 
 func (e *InvalidError) Error() string {
@@ -122,8 +126,8 @@ func New(target Applier, initial *config.Config, source string, opts Options) (*
 
 // Parse decodes a rule set from YAML or JSON (JSON is valid YAML) and
 // validates it. Decoding is strict (config.Decode): unknown fields, YAML
-// anchors and aliases and multiple documents are refused. Durations may be
-// strings such as "250ms" or integer nanoseconds. Errors are *InvalidError.
+// anchors and aliases and multiple documents are refused. Durations are
+// strings such as "250ms". Errors are *InvalidError.
 func Parse(data []byte) (*config.Config, error) {
 	cfg, _, err := ParseDocument(data)
 	return cfg, err
@@ -138,7 +142,16 @@ const BaseVersionField = "base_version"
 func ParseDocument(data []byte) (*config.Config, *int, error) {
 	cfg, extras, err := config.Decode(data, BaseVersionField)
 	if err != nil {
-		return nil, nil, &InvalidError{Decode: true, Problems: []string{err.Error()}}
+		ie := &InvalidError{Decode: true, Problems: []string{err.Error()}}
+		var de *config.DecodeError
+		if errors.As(err, &de) {
+			for _, p := range de.Problems {
+				if p.Path != "" {
+					ie.Located = append(ie.Located, p)
+				}
+			}
+		}
+		return nil, nil, ie
 	}
 	var base *int
 	if n, ok := extras[BaseVersionField]; ok {
@@ -167,7 +180,13 @@ func validate(cfg *config.Config) error {
 	} else {
 		problems = []string{err.Error()}
 	}
-	return &InvalidError{Problems: problems}
+	ie := &InvalidError{Problems: problems}
+	for _, p := range problems {
+		if path := config.PathOf(p); path != "" {
+			ie.Located = append(ie.Located, config.Problem{Path: path, Message: p})
+		}
+	}
+	return ie
 }
 
 // Current returns the version in force.

@@ -80,6 +80,14 @@ jobs:
       - run: pnpm test
       - run: pnpm build
 
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Every relative link and #anchor in the Markdown files resolves.
+      - name: link check
+        run: bash scripts/check-links.sh
+
   images:
     runs-on: ubuntu-latest
     steps:
@@ -114,6 +122,7 @@ jobs:
 
   smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: [engine, web, images]
     steps:
       - uses: actions/checkout@v7
@@ -136,6 +145,11 @@ jobs:
       # the run report shows where p99 crosses the SLO.
       - name: load ramp demo
         run: bash scripts/demo-p5.sh --short
+      # A request traced through the proxy to the upstream is found in Tempo,
+      # the Grafana dashboard is provisioned and every panel query runs, and
+      # Prometheus holds the metrics with exemplars.
+      - name: observability check
+        run: bash scripts/trace-check.sh
       - name: logs on failure
         if: failure()
         run: docker compose -f deploy/docker-compose.yml logs --no-color --tail 200

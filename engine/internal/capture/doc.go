@@ -49,6 +49,7 @@
 //	upstream:orders   upstream name, case-insensitive, * allowed
 //	status:503        exact status; status:5xx for a class; status:>=400 (also >, <, <=)
 //	latency:>300ms    duration comparison (>, >=, <, <=); a bare number is milliseconds
+//	fault:delay       an injected fault of that kind (delay, status, drop); fault:any for any
 //	timeout           free text: substring of the path, query or either body,
 //	"order 42"        ignoring ASCII case; quote text with spaces or a colon
 //	-status:2xx       a leading minus negates any term
@@ -89,11 +90,15 @@
 //	  "duration_ms": 12.5,
 //	  "replay_of": "18a2b3c4d5e6f700",
 //	  "error": "upstream timeout",
-//	  "attempts": 2
+//	  "attempts": 2,
+//	  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+//	  "fault": "delay"
 //	}
 //
-// query, upstream, the encodings, replay_of, error and attempts are
-// optional; attempts appears on routes with retry or hedge rules. A Summary
+// query, upstream, the encodings, replay_of, error, attempts, trace_id and
+// fault are optional; attempts appears on routes with retry or hedge rules,
+// trace_id when tracing is on, fault (the kinds injected, comma-separated)
+// when a fault fired. A Summary
 // leaves out headers and bodies:
 //
 //	{"id": "18a2b3c4d5e6f708", "time": "2026-01-02T15:04:05.123456789Z", "route": "/orders",
@@ -101,7 +106,8 @@
 //	 "status": 503, "duration_ms": 12.5, "req_size": 9, "resp_size": 3,
 //	 "req_truncated": false, "resp_truncated": false}
 //
-// In a Summary, query, replay_of and error are optional as well.
+// In a Summary, query, replay_of, error, trace_id, upstream and fault are
+// optional as well.
 //
 // # Persistence
 //

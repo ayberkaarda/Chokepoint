@@ -17,7 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ayberkaarda/chokepoint/engine/internal/config"
 	"github.com/ayberkaarda/chokepoint/engine/internal/stats"
@@ -45,6 +46,9 @@ const FaultHeader = "X-Chokepoint-Fault"
 // the number of attempts. Forwarding removes it from upstream responses.
 const AttemptsHeader = "X-Chokepoint-Attempts"
 
+// tracerName is the instrumentation scope of the proxy's spans.
+const tracerName = "github.com/ayberkaarda/chokepoint/engine/internal/proxy"
+
 // Default timeouts applied when neither the route nor Options set one.
 const (
 	DefaultUpstreamTimeout = 30 * time.Second
@@ -62,12 +66,15 @@ type Proxy struct {
 	idle      interface{ CloseIdleConnections() }
 	metrics   *telemetry.RequestMetrics
 	stats     Recorder
+	notes     StageRecorder // nil when stats does not count stage decisions
 	// upstreamLatency holds, per hedged route ID, the time to response
 	// headers of upstream attempts: the source of percentile hedge delays.
 	upstreamLatency *stats.Engine
 	resMet          *telemetry.ResilienceMetrics
 	log             *slog.Logger
 	tracing         bool
+	tracerProvider  trace.TracerProvider
+	tracer          trace.Tracer // nil when tracing is off
 	chain           http.Handler
 	tunnels         tunnels
 	// latencyMu orders hedge latency samples against the forgetting of
@@ -97,10 +104,16 @@ type Options struct {
 	// negative disables (the transport's header ceiling still applies).
 	UpstreamTimeout time.Duration
 	BodyTimeout     time.Duration
-	// Tracing wraps the data plane and the upstream transport in OpenTelemetry
-	// spans. Leave it off when no exporter is configured: the spans would be
-	// dropped anyway and only cost time on the hot path.
+	// Tracing records OpenTelemetry spans: a server span per request
+	// (route, upstream, attempts and outcome as attributes, limiter, breaker,
+	// fault, retry and hedge decisions as events) and a client span per
+	// upstream attempt, whose W3C traceparent is sent to the upstream. Leave
+	// it off when no exporter is configured: nothing is then traced and the
+	// hot path pays nothing for it.
 	Tracing bool
+	// TracerProvider supplies the tracer when Tracing is set; nil uses the
+	// global provider.
+	TracerProvider trace.TracerProvider
 	// Stages plugs policy middleware into the chain.
 	Stages Stages
 	// Policies, when set, builds per-route policy state (Route.Policy) each
@@ -112,6 +125,13 @@ type Options struct {
 // implements it.
 type Recorder interface {
 	Record(route string, status int, d time.Duration)
+}
+
+// StageRecorder counts the decisions of the chain stages per route (limiter
+// and breaker refusals, injected faults, retries, hedges). When the Recorder
+// in Options also implements it (stats.Engine does), the proxy reports them.
+type StageRecorder interface {
+	Note(route string, st stats.Stage)
 }
 
 // LatencySource reports a latency quantile of a route over a trailing
@@ -138,6 +158,7 @@ func New(cfg *config.Config, opts Options) *Proxy {
 		transport:       opts.Transport,
 		metrics:         opts.Metrics,
 		stats:           opts.Stats,
+		notes:           stageRecorder(opts.Stats),
 		upstreamLatency: stats.New(stats.WithHistory(hedgeWindow)),
 		resMet:          opts.Resilience,
 		log:             opts.Log,
@@ -148,7 +169,11 @@ func New(cfg *config.Config, opts Options) *Proxy {
 		p.idle = c
 	}
 	if opts.Tracing {
-		p.transport = otelhttp.NewTransport(opts.Transport)
+		p.tracerProvider = opts.TracerProvider
+		if p.tracerProvider == nil {
+			p.tracerProvider = otel.GetTracerProvider()
+		}
+		p.tracer = p.tracerProvider.Tracer(tracerName)
 	}
 	p.table.Store(compile(cfg, p.fallback, p.defaults, p.policies, nil))
 	p.chain = Chain(http.HandlerFunc(p.forward),
@@ -160,6 +185,20 @@ func New(cfg *config.Config, opts Options) *Proxy {
 		opts.Stages.Faults,
 	)
 	return p
+}
+
+func stageRecorder(r Recorder) StageRecorder {
+	if n, ok := r.(StageRecorder); ok {
+		return n
+	}
+	return nil
+}
+
+// note counts a stage decision on route, when stats are recorded.
+func (p *Proxy) note(route string, st stats.Stage) {
+	if p.notes != nil {
+		p.notes.Note(route, st)
+	}
 }
 
 func timeoutOrDefault(v, def time.Duration) time.Duration {
@@ -207,8 +246,7 @@ func (p *Proxy) SetConfig(cfg *config.Config) {
 func (p *Proxy) Handler() http.Handler {
 	var h http.Handler = p
 	if p.tracing {
-		h = otelhttp.NewHandler(p, "proxy",
-			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return r.Method + " proxy" }))
+		h = p.traced(p)
 	}
 	return drainHandler{Handler: h, p: p}
 }

@@ -26,6 +26,10 @@ import (
 // route with retry or hedge rules (retries and hedged copies included); 0
 // on other routes, where there is always one. The entry records the response
 // the client got, not the discarded attempts.
+//
+// TraceID is the W3C trace ID of the request's server span (32 lowercase
+// hex digits) when tracing is on, so an entry can be opened in the trace
+// backend; empty otherwise.
 type Entry struct {
 	ID       string
 	Time     time.Time
@@ -55,6 +59,10 @@ type Entry struct {
 	ReplayOf string
 	Error    string
 	Attempts int
+	TraceID  string
+	// Fault lists the kinds of the faults injected into the exchange
+	// (delay, status, drop), comma-separated in rule order; empty when none.
+	Fault string
 }
 
 // Summary is an Entry without headers and bodies, as List returns it.
@@ -76,6 +84,9 @@ type Summary struct {
 	HeadersTruncated bool
 	ReplayOf         string
 	Error            string
+	TraceID          string
+	Upstream         string
+	Fault            string
 }
 
 // Summary returns e without headers and bodies.
@@ -86,7 +97,8 @@ func (e *Entry) Summary() Summary {
 		ReqSize: e.ReqSize, RespSize: e.RespSize,
 		ReqTruncated: e.ReqTruncated, RespTruncated: e.RespTruncated,
 		HeadersTruncated: e.ReqHeaderTruncated || e.RespHeaderTruncated,
-		ReplayOf:         e.ReplayOf, Error: e.Error,
+		ReplayOf:         e.ReplayOf, Error: e.Error, TraceID: e.TraceID,
+		Upstream: e.Upstream, Fault: e.Fault,
 	}
 }
 
@@ -135,6 +147,8 @@ type entryJSON struct {
 	ReplayOf         string      `json:"replay_of,omitempty"`
 	Error            string      `json:"error,omitempty"`
 	Attempts         int         `json:"attempts,omitempty"`
+	TraceID          string      `json:"trace_id,omitempty"`
+	Fault            string      `json:"fault,omitempty"`
 }
 
 type summaryJSON struct {
@@ -154,6 +168,9 @@ type summaryJSON struct {
 	HeadersCut    bool      `json:"headers_truncated,omitempty"`
 	ReplayOf      string    `json:"replay_of,omitempty"`
 	Error         string    `json:"error,omitempty"`
+	TraceID       string    `json:"trace_id,omitempty"`
+	Upstream      string    `json:"upstream,omitempty"`
+	Fault         string    `json:"fault,omitempty"`
 }
 
 // encodeBody returns b as text when it is valid UTF-8 and as base64 with
@@ -198,7 +215,7 @@ func (e Entry) MarshalJSON() ([]byte, error) {
 		ReqHeader: e.ReqHeader, ReqTruncated: e.ReqTruncated, ReqSize: e.ReqSize,
 		Status: e.Status, RespHeader: e.RespHeader, RespTruncated: e.RespTruncated,
 		RespSize: e.RespSize, DurationMS: durationMS(e.Duration),
-		ReplayOf: e.ReplayOf, Error: e.Error, Attempts: e.Attempts,
+		ReplayOf: e.ReplayOf, Error: e.Error, Attempts: e.Attempts, TraceID: e.TraceID, Fault: e.Fault,
 		ReqHeaderCut: e.ReqHeaderTruncated, RespHeaderCut: e.RespHeaderTruncated,
 	}
 	if j.ReqHeader == nil {
@@ -234,6 +251,7 @@ func (e *Entry) UnmarshalJSON(data []byte) error {
 		Status: j.Status, RespHeader: j.RespHeader, RespBody: respBody,
 		RespTruncated: j.RespTruncated, RespSize: j.RespSize,
 		Duration: fromMS(j.DurationMS), ReplayOf: j.ReplayOf, Error: j.Error, Attempts: j.Attempts,
+		TraceID: j.TraceID, Fault: j.Fault,
 		ReqHeaderTruncated: j.ReqHeaderCut, RespHeaderTruncated: j.RespHeaderCut,
 	}
 	return nil
@@ -247,6 +265,7 @@ func (s Summary) MarshalJSON() ([]byte, error) {
 		Path: s.Path, Query: s.Query, Status: s.Status, DurationMS: durationMS(s.Duration),
 		ReqSize: s.ReqSize, RespSize: s.RespSize,
 		ReqTruncated: s.ReqTruncated, RespTruncated: s.RespTruncated,
-		HeadersCut: s.HeadersTruncated, ReplayOf: s.ReplayOf, Error: s.Error,
+		HeadersCut: s.HeadersTruncated, ReplayOf: s.ReplayOf, Error: s.Error, TraceID: s.TraceID,
+		Upstream: s.Upstream, Fault: s.Fault,
 	})
 }

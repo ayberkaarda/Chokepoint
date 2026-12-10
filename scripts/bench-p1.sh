@@ -4,7 +4,9 @@
 #   2. max req/s per core, proxy pinned to GOMAXPROCS=1          (report)
 #   3. zero-latency throughput, direct vs proxied                (report)
 #   4. throughput vs direct with a 2 ms upstream service time    (GATE: <= 15%)
-# Env: RUNS, CONC, LOW_CONC, DUR, WARMUP, SERVICE_TIME, MAX_OVERHEAD
+# Env: RUNS, CONC, LOW_CONC, DUR, WARMUP, SERVICE_TIME, MAX_OVERHEAD, OUT (result
+# file), OTLP_ENDPOINT (an OTLP/HTTP collector: the proxies then trace every
+# request and export the spans there; empty, the default, leaves tracing off)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -20,7 +22,10 @@ UP2="127.0.0.1:19002"   # fixed service time upstream
 PX="127.0.0.1:18080"    # proxy, default GOMAXPROCS
 PX1="127.0.0.1:18082"   # proxy, GOMAXPROCS=1
 PX2="127.0.0.1:18083"   # proxy in front of the service-time upstream
-OUT="$ROOT/docs/benchmarks/p1-forwarding.md"
+OUT="${OUT:-$ROOT/docs/benchmarks/p1-forwarding.md}"
+OTLP_ENDPOINT="${OTLP_ENDPOINT:-}"
+TRACING="off"
+[ -n "$OTLP_ENDPOINT" ] && TRACING="on: every request traced (server span and upstream client span), exported over OTLP/HTTP to a collector"
 
 EXE=""
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=".exe" ;; esac
@@ -59,6 +64,7 @@ PIDS+=($!)
 start_proxy() { # listen admin rules gomaxprocs(or "")
   if [ -n "$4" ]; then export GOMAXPROCS="$4"; else unset GOMAXPROCS; fi
   CHOKEPOINT_LISTEN="$1" CHOKEPOINT_ADMIN_LISTEN="$2" CHOKEPOINT_CONFIG="$3" \
+    OTEL_EXPORTER_OTLP_ENDPOINT="$OTLP_ENDPOINT" OTEL_SERVICE_NAME=chokepoint-bench \
     "$WORK/chokepoint$EXE" >"$WORK/proxy-$1.log" 2>&1 &
   PIDS+=($!)
   unset GOMAXPROCS
@@ -139,7 +145,7 @@ cat > "$OUT" <<MD
 
 Date: $DATE. Method and rationale: [ADR-0002](../adr/0002-benchmark-methodology.md).
 
-Closed-loop load, median of $RUNS runs of $DUR after a $WARMUP warm-up. Upstream, proxy and load generator share one machine over loopback.
+Closed-loop load, median of $RUNS runs of $DUR after a $WARMUP warm-up. Upstream, proxy and load generator share one machine over loopback. Tracing: $TRACING.
 
 ## Gate: throughput with a ${SERVICE_TIME} upstream service time (c=$CONC)
 

@@ -1,0 +1,25 @@
+# Collector for the tracing-overhead benchmark (scripts/bench-p1.sh with
+# OTLP_ENDPOINT): it accepts OTLP/HTTP, batches and discards, so the proxy
+# pays the full cost of creating and exporting spans and nothing is stored.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch: {}
+
+exporters:
+  nop: {}
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [nop]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [nop]
