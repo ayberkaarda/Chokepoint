@@ -1,0 +1,149 @@
+.figures {
+  display: flex;
+  gap: 28px;
+  align-items: flex-end;
+}
+
+.breaker {
+  padding-bottom: 6px;
+}
+
+.flow {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 8px;
+  margin-bottom: 16px;
+}
+
+.charts {
+  display: flex;
+  gap: 28px;
+  flex-wrap: wrap;
+}
+
+.chartCol {
+  flex: 1 1 380px;
+  min-width: 0;
+}
+
+.chartColWide {
+  flex: 1.4 1 460px;
+  min-width: 0;
+}
+
+.chartHead {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 4px;
+}
+
+.chartTitle {
+  margin: 0;
+  font-family: var(--font-cond);
+  font-weight: 600;
+  font-size: 16px;
+}
+
+.hint {
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+.chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  justify-content: flex-end;
+}
+
+.bar {
+  display: grid;
+  grid-template-columns: 110px 1fr 56px;
+  gap: 12px;
+  align-items: center;
+  padding: 6px 0;
+  font-size: 14px;
+}
+
+.bar > :last-child {
+  text-align: right;
+}
+
+.barTrack {
+  height: 6px;
+  border-radius: 2px;
+  background: var(--raised);
+  overflow: hidden;
+}
+
+.barFill {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  transition: width 600ms ease;
+}
+
+.endpoint {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+.note {
+  font-size: 12px;
+  color: var(--ink-3);
+  margin: 6px 0 0;
+}
+
+.actions {
+  display: flex;
+  gap: 12px;
+  margin-top: 22px;
+  flex-wrap: wrap;
+}
+
+/* Route list */
+.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.table th {
+  text-align: left;
+  font-weight: 400;
+  font-size: 13px;
+  color: var(--ink-3);
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.table td {
+  padding: 10px;
+  border-bottom: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+
+.table .num {
+  text-align: right;
+}
+
+.table tr:hover td {
+  background: var(--panel);
+}
+
+.table a {
+  font-family: var(--font-code);
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.table a:hover {
+  text-decoration: underline;
+}

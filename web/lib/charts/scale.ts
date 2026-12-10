@@ -110,7 +110,8 @@ export function rebinLog(
     out.push({ lo: 10 ** (llo + i * w), hi: 10 ** (llo + (i + 1) * w), count: 0 });
   let prev = 0;
   for (const b of buckets) {
-    const bLo = Math.max(prev, 1e-6);
+    // The first bucket has no lower bound: buckets are a few percent wide.
+    const bLo = prev > 0 ? prev : b.le_ms * 0.9;
     const bHi = Math.max(b.le_ms, bLo * 1.000001);
     prev = b.le_ms;
     if (b.count <= 0) continue;
