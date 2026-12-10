@@ -85,6 +85,19 @@ func WithProbes(n int) Option {
 	}
 }
 
+// WithProbeTimeout sets how long a half-open probe may hold its slot without
+// settling (default: the breaker's open_for). Past it the slot is given to the
+// next request and the probe's outcome, when it comes, is ignored, so a
+// stalled request (a trickled upload, say) cannot keep the breaker half-open.
+// Non-positive values are ignored.
+func WithProbeTimeout(d time.Duration) Option {
+	return func(b *Breaker) {
+		if d > 0 {
+			b.probeTimeout = d
+		}
+	}
+}
+
 // WithBuckets sets the rolling window to n buckets of the given width.
 // Non-positive values are ignored.
 func WithBuckets(n int, width time.Duration) Option {
@@ -125,6 +138,8 @@ type Breaker struct {
 	now         func() time.Time
 	onChange    func(from, to State)
 
+	probeTimeout time.Duration // how long a half-open probe may hold its slot
+
 	state atomic.Int32 // mirror of st for lock-free reads
 
 	mu       sync.Mutex
@@ -134,6 +149,7 @@ type Breaker struct {
 	closedAt time.Time // when the last half-open period closed
 	inflight int       // half-open probes admitted and not yet finished
 	passed   int       // half-open probes that succeeded
+	pending  []probe   // half-open probes admitted and not yet settled, oldest first
 	buckets  []bucket
 }
 
@@ -159,7 +175,44 @@ func New(cfg config.Breaker, opts ...Option) *Breaker {
 		o(b)
 	}
 	b.buckets = make([]bucket, b.nBuckets)
+	if b.probeTimeout <= 0 {
+		b.probeTimeout = b.openFor
+	}
 	return b
+}
+
+// probe is a half-open admission still waiting for its outcome.
+type probe struct {
+	at    time.Time
+	state *atomic.Int32 // the admission's settle state (see Allow)
+}
+
+// Settle states of one admission.
+const (
+	pending int32 = iota
+	succeeded
+	final
+)
+
+// expireProbesLocked forgets settled probes and frees the slots of half-open
+// probes admitted at least probeTimeout before now that have not settled, so
+// pending holds at most one entry per slot in use. Their outcome is dropped: the
+// request says nothing yet about the upstream, and holding the slot longer
+// would let a stalled client keep every other request out.
+func (b *Breaker) expireProbesLocked(now time.Time) {
+	kept := b.pending[:0]
+	for _, p := range b.pending {
+		switch {
+		case p.state.Load() != pending:
+			// Settled (or settling): record has freed or will free the slot.
+		case now.Sub(p.at) >= b.probeTimeout && p.state.CompareAndSwap(pending, final):
+			b.inflight--
+		default:
+			kept = append(kept, p)
+		}
+	}
+	clear(b.pending[len(kept):])
+	b.pending = kept
 }
 
 // State returns the current state. An open breaker whose OpenFor has elapsed
@@ -207,26 +260,25 @@ func (b *Breaker) Allow() (done func(Outcome), ok bool) {
 		b.notify(changed, from, Open)
 		return nil, false
 	case HalfOpen:
+		b.expireProbesLocked(now)
 		if b.inflight+b.passed >= b.probes {
 			b.mu.Unlock()
 			b.notify(changed, from, HalfOpen)
 			return nil, false
 		}
+	}
+	var (
+		state = new(atomic.Int32)
+		at    int64 // bucket epoch the success was counted in, set before succeeded
+	)
+	if b.st == HalfOpen {
 		b.inflight++
+		b.pending = append(b.pending, probe{at: now, state: state})
 	}
 	st, gen := b.st, b.gen
 	b.mu.Unlock()
 	b.notify(changed, from, HalfOpen)
 
-	const (
-		pending int32 = iota
-		succeeded
-		final
-	)
-	var (
-		state atomic.Int32
-		at    int64 // bucket epoch the success was counted in, set before succeeded
-	)
 	return func(o Outcome) {
 		switch {
 		case state.CompareAndSwap(pending, final):
@@ -395,6 +447,8 @@ func (b *Breaker) setLocked(st State) {
 	b.gen++
 	b.inflight = 0
 	b.passed = 0
+	clear(b.pending)
+	b.pending = b.pending[:0]
 	clear(b.buckets)
 }
 

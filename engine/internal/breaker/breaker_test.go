@@ -752,3 +752,46 @@ func TestLateFailureAgedOutKeepsTheSlotsLiveCounts(t *testing.T) {
 		t.Fatal("the late failure wiped the live bucket in its old slot")
 	}
 }
+
+// A probe that has not settled within the probe timeout (open_for by default)
+// gives its slot back: a stalled request, such as a trickled upload, cannot
+// hold a half-open breaker. Its late outcome is ignored.
+func TestStalledProbeReleasesSlot(t *testing.T) {
+	b, c, _ := newTest(t, WithProbes(1))
+	trip(t, b)
+	c.Advance(testCfg.OpenFor)
+	stalled, ok := b.Allow()
+	if !ok {
+		t.Fatal("first probe rejected")
+	}
+	c.Advance(testCfg.OpenFor - time.Millisecond)
+	if _, ok := b.Allow(); ok {
+		t.Fatal("probe slot freed before the probe timeout")
+	}
+	c.Advance(time.Millisecond)
+	done, ok := b.Allow()
+	if !ok {
+		t.Fatal("stalled probe still holds the only slot after the probe timeout")
+	}
+	done(Success)
+	if b.State() != Closed {
+		t.Fatalf("state = %v, want closed", b.State())
+	}
+	stalled(Failure)
+	if b.State() != Closed {
+		t.Fatalf("late outcome of an expired probe changed the state to %v", b.State())
+	}
+}
+
+func TestProbeTimeoutOption(t *testing.T) {
+	b, c, _ := newTest(t, WithProbes(1), WithProbeTimeout(time.Second))
+	trip(t, b)
+	c.Advance(testCfg.OpenFor)
+	if _, ok := b.Allow(); !ok {
+		t.Fatal("first probe rejected")
+	}
+	c.Advance(time.Second)
+	if _, ok := b.Allow(); !ok {
+		t.Fatal("probe slot not freed after WithProbeTimeout")
+	}
+}
