@@ -87,3 +87,7 @@ Design: [ADR-0007](../adr/0007-breaking-point-detection.md). The same ramp was r
 - The recorded report is kept as a test fixture (`engine/internal/loadgen/testdata/degrading-ramp.json`); a unit test recomputes the breaking point from its series and checks it against the report's own. `scripts/demo-p5.sh` asserts a detected knee with high or medium confidence between 250 and 500 req/s offered and a sustainable rate between 200 and 450 req/s, not above the knee.
 
 The CI smoke job runs the same script with a shorter ramp (100 to 700 req/s over 15 s) and asserts that a crossing is reported; locally that run crossed at second 7, 400 req/s offered (360 req/s the last second within the SLO), and the whole script, including starting the containers, took 52 s.
+
+## Comparing two runs (M4)
+
+The demo script then waits 12 s for the upstream to drain, runs the same ramp a second time and compares the two runs through `GET /loadgen/compare` and `GET /loadgen/compare.html` ([API](../api.md#get-loadgencomparea-idbid)). On an unchanged stack the comparison is a reproducibility check: in the run of 2026-12-10 both knees were at 378 req/s offered (delta 0 %) and overall p99 was 10,004 ms and 10,002 ms (both runs end at the timeout). The script asserts that the knee moves by at most 20 % and that the HTML report is served as `text/html` with a `default-src 'none'` policy, has its three charts and no script.

@@ -338,7 +338,7 @@ The body is a scenario (JSON, at most 256 KiB, unknown fields refused):
 - **Open model and coordinated omission.** Every open-model send has an intended time fixed by the rate profile, and its latency is measured from that time; the time from the actual send is reported as service time. At most `max_in_flight` requests are outstanding (default and maximum `CHOKEPOINT_LOADGEN_MAX_CONCURRENCY`); a send due while all are busy waits in a queue of 10,000 and keeps its intended time. A send that waited longer than `timeout` is not sent and counts as a timeout (`expired`); one that finds the queue full counts as `missed`; one that left more than 10 ms after its intended time counts as `late`.
 - `timeout` bounds each request from its send (default 10 s, at most 60 s).
 - `slo` (optional): `percentile` from 50 to 99.99 (default 99), `latency_ms` > 0, `sustain_s` from 1 to 60 (default 2).
-- **Limits:** `CHOKEPOINT_LOADGEN_MAX_RPS` (default 5000) caps every rate, `CHOKEPOINT_LOADGEN_MAX_CONCURRENCY` (1000) workers and `max_in_flight`, `CHOKEPOINT_LOADGEN_MAX_DURATION` (10m) each stage and the sum of the stages; `CHOKEPOINT_LOADGEN_MAX_RUNS` (1) runs may be active at once, and the newest `CHOKEPOINT_LOADGEN_HISTORY` (20) finished reports are kept in memory (not persisted).
+- **Limits:** `CHOKEPOINT_LOADGEN_MAX_RPS` (default 5000) caps every rate, `CHOKEPOINT_LOADGEN_MAX_CONCURRENCY` (1000) workers and `max_in_flight`, `CHOKEPOINT_LOADGEN_MAX_DURATION` (10m, at most 1h: a larger value is refused at startup) each stage and the sum of the stages; `CHOKEPOINT_LOADGEN_MAX_RUNS` (1) runs may be active at once, and the newest `CHOKEPOINT_LOADGEN_HISTORY` (20) finished reports are kept in memory (not persisted).
 
 | Status | Meaning |
 |---|---|
@@ -405,6 +405,44 @@ The run's report. While the run is going, the series ends with the last complete
 ### `POST /loadgen/runs/{id}/stop`
 
 Stops the run: nothing more is sent, requests in flight are abandoned (`canceled`) and `status` becomes `stopped`. Answers the report (final unless the run takes longer than 2 s to wind down). Stopping a finished run changes nothing. Shutting the proxy down stops every run first. A state-changing endpoint: foreign browser origins get `403`.
+
+### `GET /loadgen/compare?a={id}&b={id}`
+
+Compares run `b` with run `a` (for example before and after a rule change); every delta is B − A, with `delta_pct` relative to A when A is not zero. Both runs must still be in memory: only the newest `CHOKEPOINT_LOADGEN_HISTORY` (20) finished runs are kept, and none survive a restart, so export a comparison (JSON or HTML) to keep it. A run that is still going can be compared; `notes` says so.
+
+```json
+{
+  "a": {"id": "36141d86f14eb6c8", "name": "degrading ramp 50->800 rps", "status": "completed", "target": "self", "method": "GET", "path": "/reports", "started": "…", "duration_s": 40},
+  "b": { "…": "the same for run b" },
+  "notes": [],
+  "overall": {
+    "offered_rps": {"a": 425, "b": 425, "delta": 0, "delta_pct": 0},
+    "achieved_rps": { "…": "…" }, "goodput_rps": { "…": "…" }, "error_pct": { "…": "…" }, "missed": { "…": "…" },
+    "latency_p50_ms": { "…": "…" }, "latency_p95_ms": { "…": "…" }, "latency_p99_ms": { "…": "…" }, "service_p99_ms": { "…": "…" }
+  },
+  "stages": [{"index": 0, "a": "0.0 open 50->800 rps", "b": "0.0 open 50->800 rps", "delta": { "…": "as overall" }}],
+  "slo": {"a": {"percentile": 99, "latency_ms": 250, "crossed": true, "second": 17, "offered_rps": 378, "last_ok_offered_rps": 359}, "b": { "…": "…" },
+          "crossing_offered_rps": {"a": 378, "b": 378, "delta": 0, "delta_pct": 0}, "last_ok_offered_rps": { "…": "…" }},
+  "breaking_point": {"a": { "…": "run a's breaking_point" }, "b": { "…": "…" },
+                     "knee_offered_rps": {"a": 378, "b": 378, "delta": 0, "delta_pct": 0}, "sustainable_rps": { "…": "…" }, "peak_goodput_rps": { "…": "…" }},
+  "series": [{"t": 17, "a": {"offered_rps": 378, "achieved_rps": 310, "goodput_rps": 310, "error_pct": 0, "p50_ms": "…", "p95_ms": "…", "p99_ms": 864.0, "responses": 378}, "b": { "…": "…" }}],
+  "by_offered": [{"from_rps": 360, "to_rps": 380, "a": {"seconds": 1, "offered_rps": 378, "goodput_rps": 310, "error_pct": 0, "max_p99_ms": 864.0}, "b": { "…": "…" }}]
+}
+```
+
+- `stages` pairs phases by position; `series` pairs seconds by elapsed time (`t`); `by_offered` aligns the open-model seconds of both runs by offered rate, in bins of a round width (the highest offered rate divided by 25, rounded up to 1, 2 or 5 × 10ⁿ req/s, so at most 26 bins), with each run's mean offered rate, mean goodput, mean error percentage and worst p99 in the bin. A side is absent where a run has no such second or bin.
+- `knee_offered_rps` is present when both runs have a knee, `sustainable_rps` when both found a sustainable rate, `crossing_offered_rps` when both crossed their SLO.
+- `notes` flags what weakens the comparison: a run still going or stopped early, different target, method or path, different stages (compared by position), a different number of phases, different SLOs.
+
+| Status | Meaning |
+|---|---|
+| `200` | The comparison |
+| `400` | `a` or `b` missing |
+| `404` | A run is not in memory (`details` names which); or the load generator is off |
+
+### `GET /loadgen/compare.html?a={id}&b={id}` and `GET /loadgen/runs/{id}/report.html`
+
+The same comparison, or one run's report, as a self-contained HTML document to open in a browser or save: run details (name, request, target, stages, SLO, headers with credentials already redacted), breaking point, overall and per-stage tables, three inline SVG charts (goodput and offered rate over time with each run's knee; p99 over time on a log scale with the SLO; goodput against offered rate with the diagonal) and the per-second data in a collapsed table. It has no scripts and loads nothing: every string from a scenario is HTML-escaped, values on the charts show as native tooltips, and the answer carries `Content-Security-Policy: default-src 'none'; style-src 'sha256-…'; img-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'` (the hash is that of the report's one style sheet; the same policy, without `frame-ancestors`, is repeated in a `<meta>` element so a saved copy keeps it), `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff`. The answer also carries `Cache-Control: no-store`. Light and dark follow the browser's color scheme. The document stays bounded whatever the run length: chart lines merge consecutive seconds beyond 600 points (mean rate, worst p99), the scatter shows every k-th second beyond 600, and the table lists every k-th second beyond 600 rows and says so (the JSON has every second). When the SLOs of the two runs differ, the latency chart draws each run's objective in its color. `?download=1` adds `Content-Disposition: attachment; filename="chokepoint-compare-{a}-{b}.html"` (or `chokepoint-run-{id}.html`). Errors are as for the JSON comparison and are answered as JSON. When `CHOKEPOINT_ADMIN_TOKEN` is set, every endpoint needs `Authorization: Bearer …`, which a browser following a link does not send (`401`): download the report and open the file, e.g. `curl -fsS -H "Authorization: Bearer $CHOKEPOINT_ADMIN_TOKEN" -o report.html "http://localhost:8081/loadgen/compare.html?a=…&b=…"`.
 
 ## Reloading from the rules file
 
