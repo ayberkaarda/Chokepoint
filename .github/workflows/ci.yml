@@ -130,6 +130,8 @@ jobs:
         run: docker compose -f deploy/docker-compose.yml up -d --wait --wait-timeout 300
       - name: smoke test
         run: bash scripts/smoke.sh
+      - name: capture and replay demo
+        run: bash scripts/demo-p4.sh
       - name: logs on failure
         if: failure()
         run: docker compose -f deploy/docker-compose.yml logs --no-color --tail 200
