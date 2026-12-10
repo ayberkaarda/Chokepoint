@@ -143,4 +143,61 @@ describe("forwardAdmin", () => {
     });
     expect((await forwardAdmin(r, ["rules"])).status).toBe(403);
   });
+
+  it("refuses an over-long query parameter instead of dropping it (W4)", async () => {
+    const res = await forwardAdmin(
+      req("GET", `http://localhost:3000/api/admin/captures?q=${"a".repeat(3000)}&limit=5`),
+      ["captures"],
+    );
+    expect(res.status).toBe(414);
+    expect(((await res.json()) as { error: string }).error).toContain("q");
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses an over-long allowed header instead of dropping it (W4)", async () => {
+    const res = await forwardAdmin(
+      req(
+        "PUT",
+        "http://localhost:3000/api/admin/rules",
+        {
+          "sec-fetch-site": "same-origin",
+          "content-type": "application/json",
+          "if-match": '"3"',
+          "x-chokepoint-note": "n".repeat(300),
+        },
+        "{}",
+      ),
+      ["rules"],
+    );
+    expect(res.status).toBe(431);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("stops reading a chunked body past the cap (W5)", async () => {
+    let pulled = 0;
+    const chunk = new Uint8Array(64 * 1024).fill(32);
+    const body = new ReadableStream<Uint8Array>({
+      pull(c) {
+        pulled++;
+        if (pulled > 1000) c.close();
+        else c.enqueue(chunk);
+      },
+    });
+    const r = new Request("http://localhost:3000/api/admin/rules", {
+      method: "PUT",
+      headers: {
+        host: "localhost:3000",
+        "sec-fetch-site": "same-origin",
+        "content-type": "application/json",
+        "if-match": '"1"',
+      },
+      body,
+      duplex: "half",
+    } as RequestInit);
+    const res = await forwardAdmin(r, ["rules"]);
+    expect(res.status).toBe(413);
+    // 1 MiB is 16 chunks of 64 KiB: reading stopped right after the cap.
+    expect(pulled).toBeLessThan(25);
+    expect(calls).toHaveLength(0);
+  });
 });

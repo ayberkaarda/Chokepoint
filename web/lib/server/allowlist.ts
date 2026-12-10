@@ -91,14 +91,28 @@ export function matchEndpoint(method: string, path: string): Endpoint | undefine
   return undefined;
 }
 
-/** Keeps only the allowed query parameters, each at most 2 KiB. */
-export function filterQuery(endpoint: Endpoint, search: URLSearchParams): URLSearchParams {
-  const out = new URLSearchParams();
+/** The longest query parameter value passed on (a capture filter is at most 1 KiB). */
+export const MAX_QUERY_VALUE = 2048;
+/** The longest request header value passed on (an encoded note is at most 200 bytes). */
+export const MAX_HEADER_VALUE = 256;
+
+/**
+ * Keeps only the endpoint's query parameters. A value over the limit is an
+ * error (`tooLong` names it), never silently dropped: a dropped filter would
+ * show unfiltered data as if it matched.
+ */
+export function filterQuery(
+  endpoint: Endpoint,
+  search: URLSearchParams,
+): { query: URLSearchParams; tooLong?: string } {
+  const query = new URLSearchParams();
   for (const key of endpoint.query ?? []) {
     const v = search.get(key);
-    if (v !== null && v.length <= 2048) out.set(key, v);
+    if (v === null) continue;
+    if (v.length > MAX_QUERY_VALUE) return { query, tooLong: key };
+    query.set(key, v);
   }
-  return out;
+  return { query };
 }
 
 export const MUTATING = new Set<string>(["PUT", "POST", "DELETE", "PATCH"]);

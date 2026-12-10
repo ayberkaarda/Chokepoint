@@ -1,6 +1,12 @@
 import "server-only";
 import { adminFetch } from "./admin";
-import { MUTATING, filterQuery, matchEndpoint } from "./allowlist";
+import {
+  MAX_HEADER_VALUE,
+  MAX_QUERY_VALUE,
+  MUTATING,
+  filterQuery,
+  matchEndpoint,
+} from "./allowlist";
 import { checkJsonContentType, checkSameOrigin, hostAllowed } from "./guards";
 
 const MAX_BODY = 1 << 20; // 1 MiB, the largest edit the admin API accepts
@@ -26,6 +32,34 @@ function jsonError(status: number, error: string, details?: string[]): Response 
 }
 
 /**
+ * Reads a request body, counting bytes as they stream in, and gives up past
+ * `max` bytes (undefined) without buffering the rest.
+ */
+export async function readCapped(req: Request, max: number): Promise<string | undefined> {
+  if (!req.body) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel().catch(() => undefined);
+      return undefined;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) {
+    all.set(c, at);
+    at += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
+/**
  * Forwards one browser request to the admin API if the allowlist names it:
  * checks host, same-origin and content type, copies only allowed query
  * parameters and headers, adds the token, and copies back only allowed
@@ -47,8 +81,8 @@ export async function forwardAdmin(req: Request, segments: string[]): Promise<Re
     if (!ct.ok) return jsonError(ct.status, ct.error);
     const len = Number(req.headers.get("content-length") ?? 0);
     if (len > MAX_BODY) return jsonError(413, "body too large");
-    const text = await req.text();
-    if (text.length > MAX_BODY) return jsonError(413, "body too large");
+    const text = await readCapped(req, MAX_BODY);
+    if (text === undefined) return jsonError(413, "body too large");
     if (endpoint.body) {
       body = text;
       headers.set("Content-Type", "application/json");
@@ -56,14 +90,25 @@ export async function forwardAdmin(req: Request, segments: string[]): Promise<Re
   }
   for (const name of endpoint.headers ?? []) {
     const v = req.headers.get(name);
-    if (v !== null && v.length <= 256) headers.set(name, v);
+    if (v === null) continue;
+    if (v.length > MAX_HEADER_VALUE) {
+      return jsonError(431, `header ${name} is longer than ${MAX_HEADER_VALUE} bytes`);
+    }
+    headers.set(name, v);
   }
   headers.set(
     "Accept",
     req.headers.get("accept")?.includes("text/html") ? "text/html" : "application/json",
   );
 
-  const query = filterQuery(endpoint, new URL(req.url).searchParams).toString();
+  const filtered = filterQuery(endpoint, new URL(req.url).searchParams);
+  if (filtered.tooLong) {
+    return jsonError(
+      414,
+      `query parameter ${filtered.tooLong} is longer than ${MAX_QUERY_VALUE} characters`,
+    );
+  }
+  const query = filtered.query.toString();
   let res: Response;
   try {
     res = await adminFetch(path + (query ? `?${query}` : ""), {
