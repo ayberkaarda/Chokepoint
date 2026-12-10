@@ -319,12 +319,20 @@ func isStreaming(resp *http.Response) bool {
 // body ends, so this is defence in depth. What matters is that nothing re-arms
 // it after EOF: a deadline left on the connection would cancel the request
 // while the response is still streaming.
+//
+// EOF is sticky: once the body has ended, later reads return io.EOF without
+// touching the client's body. The transport reads once more after a body of
+// declared length, and net/http closes the request body as soon as the proxy
+// writes the response headers; passing that read through would surface
+// http.ErrBodyReadAfterClose, which makes the transport drop the upstream
+// connection and cut the response short.
 type clientBody struct {
 	io.ReadCloser
 	rc       *http.ResponseController
 	idle     time.Duration
 	armedAt  time.Time
 	progress func()
+	eof      bool // the body has been read to its end (Read is not concurrent)
 	timedOut atomic.Bool // the idle timeout expired
 	failed   atomic.Bool // any other read error (malformed framing, reset)
 }
@@ -341,9 +349,13 @@ func newClientBody(w http.ResponseWriter, body io.ReadCloser, idle time.Duration
 }
 
 func (b *clientBody) Read(p []byte) (int, error) {
+	if b.eof {
+		return 0, io.EOF
+	}
 	n, err := b.ReadCloser.Read(p)
 	switch {
 	case err == io.EOF:
+		b.eof = true
 		if b.idle > 0 {
 			_ = b.rc.SetReadDeadline(time.Time{})
 		}
