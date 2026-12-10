@@ -4,7 +4,9 @@ import {
   allowedHosts,
   allowedOrigins,
   checkJsonContentType,
+  checkReadSite,
   checkSameOrigin,
+  exposureProblem,
   hostAllowed,
   hostName,
 } from "./guards";
@@ -167,5 +169,46 @@ describe("host and origin configuration (W6, W7)", () => {
   it("refuses another port on the same host", () => {
     const headers = h({ origin: "http://localhost:5173", host: "localhost:3000" });
     expect(checkSameOrigin(headers, [], allowedHosts("")).ok).toBe(false);
+  });
+});
+
+describe("read check", () => {
+  it("accepts same-origin and typed-in reads, refuses other sites", () => {
+    expect(checkReadSite(h({ "sec-fetch-site": "same-origin", host: "dash.example" })).ok).toBe(
+      true,
+    );
+    expect(checkReadSite(h({ "sec-fetch-site": "none", host: "dash.example" })).ok).toBe(true);
+    expect(checkReadSite(h({ "sec-fetch-site": "cross-site", host: "localhost:3000" })).ok).toBe(
+      false,
+    );
+    expect(checkReadSite(h({ "sec-fetch-site": "same-site", host: "localhost:3000" })).ok).toBe(
+      false,
+    );
+  });
+
+  it("accepts a client without Sec-Fetch-Site on a loopback Host only", () => {
+    for (const host of ["localhost:3000", "127.0.0.1", "[::1]:3000"]) {
+      expect(checkReadSite(h({ host })).ok, host).toBe(true);
+    }
+    expect(checkReadSite(h({ host: "dash.example" })).ok).toBe(false);
+    expect(checkReadSite(h({})).ok).toBe(false);
+  });
+});
+
+describe("exposure check", () => {
+  it("names the problem when bound beyond loopback with nothing configured", () => {
+    expect(exposureProblem({ HOSTNAME: "0.0.0.0" })).toMatch(/0\.0\.0\.0/);
+    expect(exposureProblem({})).toMatch(/0\.0\.0\.0/);
+    expect(exposureProblem({ HOSTNAME: "0.0.0.0", CHOKEPOINT_WEB_HOSTS: "*" })).toBeDefined();
+    expect(exposureProblem({ HOSTNAME: "127.0.0.1" })).toBeUndefined();
+    expect(
+      exposureProblem({ HOSTNAME: "0.0.0.0", CHOKEPOINT_WEB_HOSTS: "dash.lab" }),
+    ).toBeUndefined();
+    expect(
+      exposureProblem({ HOSTNAME: "::", CHOKEPOINT_WEB_ORIGINS: "https://dash.lab" }),
+    ).toBeUndefined();
+    expect(
+      exposureProblem({ HOSTNAME: "0.0.0.0", CHOKEPOINT_WEB_IN_CONTAINER: "1" }),
+    ).toBeUndefined();
   });
 });

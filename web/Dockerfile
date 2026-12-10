@@ -14,10 +14,14 @@ COPY . .
 RUN pnpm build
 
 FROM node:22-alpine AS runtime
+# Inside the container the server listens on 0.0.0.0 and the port mapping
+# decides who can reach it (Compose publishes 127.0.0.1:3000 only), so the
+# dashboard's "listening beyond loopback" token check is told so.
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
     PORT=3000 \
     HOSTNAME=0.0.0.0 \
+    CHOKEPOINT_WEB_IN_CONTAINER=1 \
     CHOKEPOINT_ADMIN_URL=http://proxy:8081
 WORKDIR /app
 RUN addgroup -S app && adduser -S app -G app

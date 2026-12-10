@@ -263,6 +263,21 @@ Vekil ayarlarını bayraklardan ya da ortamdan okur (`chokepoint -h` tüm bayrak
 
 Compose demosundaki gibi yakalama açık ve yönetim token'ı yokken, yönetim adresine ulaşabilen herkes yakalamaları okuyabilir: trafik önemliyse `CHOKEPOINT_ADMIN_TOKEN` ayarlayın. Pano yönetim API'sine `CHOKEPOINT_ADMIN_URL` ve aynı token ile ulaşır.
 
+Pano (`web`) kendi ortam değişkenlerini okur:
+
+| Değişken | Anlamı |
+|---|---|
+| `CHOKEPOINT_ADMIN_URL` | Yönetim API'si adresi (`http://127.0.0.1:8081`; imajda `http://proxy:8081`) |
+| `CHOKEPOINT_ADMIN_TOKEN` | Her yönetim çağrısına sunucu tarafında eklenir, tarayıcıya hiç gönderilmez. Sunucu loopback dışında dinlerken ve ne `CHOKEPOINT_WEB_HOSTS` ne `CHOKEPOINT_WEB_ORIGINS` ayarlıyken eklenmez, günlüğe bir hata yazılır: panonun kendi denetimleri tarayıcıları durdurur, `Host: localhost` gönderen programları değil |
+| `HOSTNAME`, `PORT` | Dinleme adresi ve portu. `pnpm start` ve `pnpm dev`, `-H` başka bir adres vermedikçe `127.0.0.1` üzerinde dinler; bağımsız sunucu ve imaj `0.0.0.0` üzerinde dinler |
+| `CHOKEPOINT_WEB_HOSTS` | `localhost`, `127.0.0.1` ve `::1` dışında yanıt verilen host adları (`*.example.com` kalıplarına izin var; `*`, tek etiketli ve genel sonek joker karakterleri reddedilir) |
+| `CHOKEPOINT_WEB_ORIGINS` | `Host`'u yeniden yazan bir ters vekilin arkasında tarayıcıların kullandığı genel origin'ler |
+| `CHOKEPOINT_WEB_IN_CONTAINER` | İmaj `1` yapar: konteynerde sunucuya kimin ulaşacağına port eşlemesi karar verir, bu yüzden yukarıdaki loopback koşulu uygulanmaz. Compose yalnızca `127.0.0.1:3000` yayımlar |
+| `CHOKEPOINT_PROMETHEUS_URL` | İsteğe bağlı: akış tuvalindeki sınırlayıcı, hata, devre kesici, yeniden deneme ve hedge rakamları |
+| `CHOKEPOINT_PROXY_URL` | "Copy as curl" komutunun hedeflediği veri düzlemi adresi (yakalanan `Host` asla değil) |
+
+Aktarılan yönetim okumaları `Sec-Fetch-Site: same-origin` ya da `none` ister; `Sec-Fetch-Site` göndermeyen bir istemciye yalnızca loopback `Host` üzerinde yanıt verilir. Yazmalar JSON gövdeli, aynı origin'den bir istek ister. "Copy as curl" bir bash komutu (sh, bash, zsh) ve bir PowerShell komutu (`curl.exe`) sunar; ikisi de cmd.exe için değildir.
+
 ## Testler ve kalite kapıları
 
 | Kapı | Komut | Ne çalıştırır |

@@ -144,6 +144,21 @@ describe("document helpers", () => {
   });
 });
 
+describe("convert with keys named like Object.prototype members", () => {
+  it("keeps __proto__ and constructor keys instead of dropping them", () => {
+    const value = JSON.parse(
+      '{"version":1,"constructor":1,"upstreams":{"__proto__":{"url":"http://a"}},' +
+        '"routes":[{"upstream":"x","__proto__":{"y":1},"toString":2}]}',
+    ) as unknown;
+    const out = JSON.parse(convert(value, "json")) as Record<string, unknown>;
+    expect(Object.keys(out)).toContain("constructor");
+    expect(Object.keys(out.upstreams as object)).toEqual(["__proto__"]);
+    const route = (out.routes as Record<string, unknown>[])[0]!;
+    expect(Object.keys(route).sort()).toEqual(["__proto__", "toString", "upstream"]);
+    expect(Object.getOwnPropertyDescriptor(route, "__proto__")!.value).toEqual({ y: 1 });
+  });
+});
+
 describe("toYaml", () => {
   it("renders leaf mappings in flow style in the documented key order", () => {
     const yaml = convert(

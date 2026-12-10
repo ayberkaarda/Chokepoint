@@ -31,8 +31,14 @@ const BREAKER: Record<string, BreakerState> = { "0": "closed", "1": "open", "2":
 export function foldPolicy(
   results: Partial<Record<keyof typeof QUERIES, PromVector>>,
 ): Record<string, RoutePolicy> {
-  const routes: Record<string, RoutePolicy> = {};
-  const at = (r: string) => (routes[r] ??= {});
+  // Keyed by the Prometheus route label, which whoever can write metrics
+  // chooses: a Map, so "__proto__" or "constructor" is an ordinary route.
+  const routes = new Map<string, RoutePolicy>();
+  const at = (r: string) => {
+    let p = routes.get(r);
+    if (!p) routes.set(r, (p = {}));
+    return p;
+  };
   const each = (v: PromVector | undefined, fn: (m: Record<string, string>, n: number) => void) => {
     for (const s of v?.data?.result ?? []) {
       const n = Number(s.value[1]);
@@ -58,7 +64,8 @@ export function foldPolicy(
     const k = m.kind as "retry" | "hedge";
     if (k === "retry" || k === "hedge") (at(m.route!).budget_exhausted_rps ??= {})[k] = n;
   });
-  return routes;
+  // Object.fromEntries defines own properties; it never calls the __proto__ setter.
+  return Object.fromEntries(routes);
 }
 
 let cache: { at: number; value: PolicySnapshot } | undefined;
