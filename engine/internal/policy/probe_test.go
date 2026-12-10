@@ -356,7 +356,7 @@ func routesFixture(t *testing.T, prefixes []string, handler http.HandlerFunc) (*
 
 // postUntilClosed sends one upload every 50 ms for up to limit and reports
 // whether the route's breaker closed.
-func postUntilClosed(t *testing.T, srv *httptest.Server, pol *Builder, prefix string, body func() *http.Request, limit time.Duration) (string, int, int) {
+func postUntilClosed(t *testing.T, pol *Builder, prefix string, body func() *http.Request, limit time.Duration) (string, int, int) {
 	t.Helper()
 	start := time.Now()
 	ok, shed := 0, 0
@@ -399,7 +399,7 @@ func TestUploadOnlyRouteLeavesHalfOpen(t *testing.T) {
 		return req
 	}
 	for prefix, mk := range map[string]func() *http.Request{"/chunked": chunked, "/large": large} {
-		state, ok, shed := postUntilClosed(t, srv, pol, prefix, mk, 4*time.Second)
+		state, ok, shed := postUntilClosed(t, pol, prefix, mk, 4*time.Second)
 		t.Logf("%s only: ok=%d shed=%d breaker=%s", prefix, ok, shed, state)
 		if state != "closed" {
 			t.Errorf("%s: breaker %s with only streamed uploads, want closed", prefix, state)
@@ -448,7 +448,7 @@ func TestProbeBudgetNotStarvedByTrickles(t *testing.T) {
 	}
 	time.Sleep(200 * time.Millisecond)
 	for _, prefix := range []string{"/a", "/b"} {
-		state, ok, shed := postUntilClosed(t, srv, pol, prefix, func() *http.Request {
+		state, ok, shed := postUntilClosed(t, pol, prefix, func() *http.Request {
 			req, _ := http.NewRequest(http.MethodPost, srv.URL+prefix+"/up", strings.NewReader(strings.Repeat("p", 1024)))
 			return req
 		}, 3*time.Second)
