@@ -3,8 +3,9 @@
 //
 //	observe → route match → limiter → breaker → faults → capture tap → forward
 //
-// Limiter, breaker, faults and capture are pass-through stages until the
-// phases that implement them plug in through Stages.
+// The limiter, breaker, faults and capture stages are plugged in through
+// Stages; per-route policy state is compiled with the table (Policies) so it
+// is swapped together with the routes on reload.
 package proxy
 
 import (
@@ -12,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -37,6 +39,8 @@ const (
 // Proxy forwards requests according to the current rule set.
 type Proxy struct {
 	table     atomic.Pointer[Table]
+	reload    sync.Mutex // serialises SetConfig so policy state carries over in order
+	policies  Policies
 	fallback  *url.URL
 	defaults  Defaults
 	transport http.RoundTripper
@@ -68,6 +72,9 @@ type Options struct {
 	Tracing bool
 	// Stages plugs policy middleware into the chain.
 	Stages Stages
+	// Policies, when set, builds per-route policy state (Route.Policy) each
+	// time a table is compiled; the Stages read it with RouteFrom.
+	Policies Policies
 }
 
 // New builds a proxy serving cfg.
@@ -88,6 +95,7 @@ func New(cfg *config.Config, opts Options) *Proxy {
 		metrics:   opts.Metrics,
 		log:       opts.Log,
 		tracing:   opts.Tracing,
+		policies:  opts.Policies,
 	}
 	if c, ok := opts.Transport.(interface{ CloseIdleConnections() }); ok {
 		p.idle = c
@@ -95,7 +103,7 @@ func New(cfg *config.Config, opts Options) *Proxy {
 	if opts.Tracing {
 		p.transport = otelhttp.NewTransport(opts.Transport)
 	}
-	p.table.Store(Compile(cfg, p.fallback, p.defaults))
+	p.table.Store(compile(cfg, p.fallback, p.defaults, p.policies, nil))
 	p.chain = Chain(http.HandlerFunc(p.forward),
 		p.observe,
 		p.route,
@@ -124,9 +132,12 @@ func (p *Proxy) Config() *config.Config { return p.table.Load().Config() }
 func (p *Proxy) Table() *Table { return p.table.Load() }
 
 // SetConfig compiles cfg and swaps it in atomically; in-flight requests keep
-// the route they already matched.
+// the route (and the policy state) they already matched. Policy state of a
+// route whose ID and policy settings are unchanged carries over.
 func (p *Proxy) SetConfig(cfg *config.Config) {
-	p.table.Store(Compile(cfg, p.fallback, p.defaults))
+	p.reload.Lock()
+	defer p.reload.Unlock()
+	p.table.Store(compile(cfg, p.fallback, p.defaults, p.policies, p.table.Load()))
 }
 
 // Handler returns the data-plane handler, traced when Options.Tracing is set.

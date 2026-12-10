@@ -28,6 +28,7 @@ func (p *Proxy) tunnel(w http.ResponseWriter, r *http.Request, resp *http.Respon
 	// Reserve the tunnel while the request is still tracked by http.Server, so
 	// a drain that starts after Shutdown has returned always sees it.
 	if !p.tunnels.reserve() {
+		exchangeFrom(r.Context()).markLocal()
 		http.Error(w, "shutting down", http.StatusServiceUnavailable)
 		return
 	}
@@ -36,6 +37,7 @@ func (p *Proxy) tunnel(w http.ResponseWriter, r *http.Request, resp *http.Respon
 	conn, brw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		p.log.WarnContext(r.Context(), "hijack for upgrade", "err", err)
+		exchangeFrom(r.Context()).markLocal()
 		http.Error(w, "upgrade not supported", http.StatusInternalServerError)
 		return
 	}
