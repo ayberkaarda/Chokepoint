@@ -290,6 +290,19 @@ func TestDotSegmentsRefused(t *testing.T) {
 		{"/api/.;x/admin", http.StatusBadRequest},
 		{"/api/..%3Bx/admin", http.StatusBadRequest},
 		{"/api/..%5C/admin", http.StatusBadRequest},
+		{"/public/..%00/admin", http.StatusBadRequest}, // NUL and other control bytes
+		{"/files/%00", http.StatusBadRequest},
+		{"/files/a%1Fb", http.StatusBadRequest},
+		{"/files/a%7Fb", http.StatusBadRequest},
+		{"/public/..%09/admin", http.StatusBadRequest},
+		{"/public/..%0d/admin", http.StatusBadRequest},
+		{"/files/a%2500b", http.StatusBadRequest},
+		{"/public/%c0%ae%c0%ae/admin", http.StatusBadRequest}, // overlong UTF-8
+		{"/files/%ff", http.StatusBadRequest},                 // invalid UTF-8
+		{"/files/%25c0%25ae", http.StatusBadRequest},
+		{"/public/..%20/admin", http.StatusBadRequest}, // trailing spaces are trimmed by some servers
+		{"/files/%C3%A9t%C3%A9", http.StatusOK},
+		{"/files/a%20b", http.StatusOK},
 		{"/files/a%2Fb", http.StatusOK}, // an encoded slash inside a segment is passed as is
 		{"/files/a%252Fb", http.StatusOK},
 		{"/files/..x/.y", http.StatusOK},

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ayberkaarda/chokepoint/engine/internal/config"
 )
@@ -188,27 +189,36 @@ func (t *Table) Match(method, path string) *Route {
 	return t.fallback
 }
 
-// maxUnescapeDepth bounds how many layers of percent-encoding hasDotSegment
+// maxUnescapeDepth bounds how many layers of percent-encoding invalidPath
 // peels off a segment ("%25252e" is three layers over ".").
 const maxUnescapeDepth = 4
 
-// hasDotSegment reports whether the escaped path contains a "." or ".."
-// segment as any upstream might read it. Such paths are refused rather than
-// cleaned: an upstream may resolve "/public/../admin" to "/admin" while the
-// proxy applied the /public route's policies.
+// invalidPath reports whether the escaped path has a "." or ".." segment as
+// any upstream might read it, or bytes upstreams disagree on. Such paths are
+// refused rather than cleaned: an upstream may resolve "/public/../admin" to
+// "/admin" while the proxy applied the /public route's policies.
 //
 // The path is split on literal slashes, and each segment is checked as is and
 // after each of up to maxUnescapeDepth rounds of percent-decoding (so "%2e%2e",
-// "%252e%252e" and deeper forms count). In every form the segment is split
-// again on "/" and "\" (decoded "%2F", "%5C", or a literal backslash), and
-// each part is cut at its first ";" (a path parameter, as in "..;x"). A part
-// equal to "." or ".." makes the path refused. An encoded slash inside a
-// segment that forms no dot segment ("/files/a%2Fb") is allowed and passed on
-// unchanged.
-func hasDotSegment(escapedPath string) bool {
+// "%252e%252e" and deeper forms count). In every form:
+//   - a control byte (0x00-0x1F, 0x7F, such as an encoded NUL, tab or CR) or
+//     a byte sequence that is not valid UTF-8 (including overlong forms such
+//     as "%c0%ae") refuses the path: servers cut at NUL, trim white space or
+//     decode overlong sequences differently;
+//   - the segment is split again on "/" and "\" (decoded "%2F", "%5C", or a
+//     literal backslash), each part is cut at its first ";" (a path
+//     parameter, as in "..;x") and trailing spaces are trimmed; a part equal
+//     to "." or ".." refuses the path.
+//
+// An encoded slash inside a segment that forms no dot segment ("/files/a%2Fb")
+// is allowed and passed on unchanged. A segment that carries an encoded
+// relative path or URL with a dot segment ("/files/.%2Fsrc", "a%2F..%2Fb") is
+// refused on purpose, although a strict upstream would read it as one
+// segment.
+func invalidPath(escapedPath string) bool {
 	for _, seg := range strings.Split(escapedPath, "/") {
 		for depth := 0; ; depth++ {
-			if hasDotPart(seg) {
+			if badBytes(seg) || hasDotPart(seg) {
 				return true
 			}
 			if depth == maxUnescapeDepth {
@@ -229,11 +239,22 @@ func hasDotSegment(escapedPath string) bool {
 func hasDotPart(seg string) bool {
 	for _, part := range strings.FieldsFunc(seg, func(r rune) bool { return r == '/' || r == '\\' }) {
 		part, _, _ = strings.Cut(part, ";")
+		part = strings.TrimRight(part, " ")
 		if part == "." || part == ".." {
 			return true
 		}
 	}
 	return false
+}
+
+// badBytes reports whether s has a control byte or is not valid UTF-8.
+func badBytes(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return !utf8.ValidString(s)
 }
 
 // unescapeLenient decodes every valid %XX sequence in s and leaves invalid

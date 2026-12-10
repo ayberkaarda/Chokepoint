@@ -208,8 +208,8 @@ func TestHasDotSegment(t *testing.T) {
 		{"/a;v=1/b", false},
 		{"/a/%zz", false},
 	} {
-		if got := hasDotSegment(c.path); got != c.want {
-			t.Errorf("hasDotSegment(%q) = %v, want %v", c.path, got, c.want)
+		if got := invalidPath(c.path); got != c.want {
+			t.Errorf("invalidPath(%q) = %v, want %v", c.path, got, c.want)
 		}
 	}
 }
