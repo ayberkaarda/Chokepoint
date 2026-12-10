@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"math/rand/v2"
+	"mime"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -105,13 +107,34 @@ type reply struct {
 	LatencyMs float64 `json:"latency_ms"`
 	Inflight  int64   `json:"inflight,omitempty"`
 	Error     string  `json:"error,omitempty"`
+	// Echo is the request body when it is a JSON document of at most
+	// maxEcho bytes, so that a replay with an edited body shows a diff.
+	Echo json.RawMessage `json:"echo,omitempty"`
+}
+
+// maxEcho caps the request body echoed back.
+const maxEcho = 64 << 10
+
+// echo returns the request body if it is a small JSON document.
+func echo(r *http.Request) json.RawMessage {
+	if r.Body == nil || r.ContentLength == 0 {
+		return nil
+	}
+	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/json" {
+		return nil
+	}
+	b, err := io.ReadAll(io.LimitReader(r.Body, maxEcho+1))
+	if err != nil || len(b) > maxEcho || !json.Valid(b) {
+		return nil
+	}
+	return b
 }
 
 func (s *Service) serve(w http.ResponseWriter, r *http.Request) {
 	n := s.inflight.Add(1)
 	defer s.inflight.Add(-1)
 
-	rep := reply{Mode: s.opts.Mode, Method: r.Method, Path: r.URL.Path}
+	rep := reply{Mode: s.opts.Mode, Method: r.Method, Path: r.URL.Path, Echo: echo(r)}
 	delay := s.latency(n)
 	if delay > 0 {
 		if err := s.sleep(r.Context(), delay); err != nil {
