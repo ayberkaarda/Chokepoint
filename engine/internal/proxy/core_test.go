@@ -136,6 +136,42 @@ func TestBodyDeadlineNotLeftAfterBody(t *testing.T) {
 	}
 }
 
+// closedAfterEOF behaves like a server request body that net/http closed
+// once the response headers were written: reads after the end fail.
+type closedAfterEOF struct {
+	io.Reader
+	ended bool
+}
+
+func (c *closedAfterEOF) Read(p []byte) (int, error) {
+	if c.ended {
+		return 0, http.ErrBodyReadAfterClose
+	}
+	n, err := c.Reader.Read(p)
+	if err == io.EOF {
+		c.ended = true
+	}
+	return n, err
+}
+
+func (c *closedAfterEOF) Close() error { return nil }
+
+func TestClientBodyEOFIsSticky(t *testing.T) {
+	// The transport reads once more after a body of declared length; by then
+	// the server may have closed the body. That read must report EOF, or the
+	// transport drops the upstream connection mid-response.
+	b := newClientBody(nil, &closedAfterEOF{Reader: strings.NewReader("payload")}, 0, func() {})
+	if got, err := io.ReadAll(b); err != nil || string(got) != "payload" {
+		t.Fatalf("read %q, %v", got, err)
+	}
+	if n, err := b.Read(make([]byte, 8)); n != 0 || err != io.EOF {
+		t.Errorf("read after the end = %d, %v; want 0, io.EOF", n, err)
+	}
+	if b.failed.Load() || b.timedOut.Load() {
+		t.Error("a read after the end was counted as a body failure")
+	}
+}
+
 // slowBody streams n chunks gap apart through the proxy and returns the
 // status and the body the upstream echoed.
 func slowBody(t *testing.T, rule config.Route, n int, gap time.Duration) (int, string) {
