@@ -57,6 +57,10 @@ The proxy keeps the last 50 versions (`CHOKEPOINT_RULES_HISTORY`) in memory. His
 | `DELETE /captures` | token | Remove every captured exchange |
 | `POST /captures/{id}/replay` | token | Replay a captured request with optional edits; answers the new entry and a diff |
 | `GET /captures/{a}/diff/{b}` | token | Diff of the responses of two captured exchanges |
+| `POST /loadgen/runs` | token | Start a load run from a scenario; answers its first report |
+| `GET /loadgen/runs` | token | Kept load runs, newest first, in short form, and the limits in force |
+| `GET /loadgen/runs/{id}` | token | A run's report: live while it runs, final once it ends |
+| `POST /loadgen/runs/{id}/stop` | token | Stop a run; answers its report |
 
 ### `GET /rules`
 
@@ -163,9 +167,14 @@ A WebSocket that pushes one text frame per second and expects nothing back (a da
   "type": "stats",
   "time": "2026-12-10T10:15:02Z",
   "rules_version": 4,
-  "routes": [{"route": "/orders", "second": { "…": "snapshot of the last complete second" }, "minute": { "…": "snapshot of the last 60 complete seconds" }}]
+  "routes": [{"route": "/orders", "second": { "…": "snapshot of the last complete second" }, "minute": { "…": "snapshot of the last 60 complete seconds" }}],
+  "runs": [{"id": "68264d1889c80b70", "name": "degrading ramp", "status": "running", "elapsed_s": 17.4, "duration_s": 40,
+            "stage": 0, "step": 0, "offered_rps": 378, "achieved_rps": 333, "latency_p99_ms": 262.144, "error_rate": 0,
+            "sent": 3712, "missed": 0, "slo_crossed": false}]
 }
 ```
+
+`runs` lists the [load runs](#load-runs) in progress, with figures for the last complete second and totals so far; it is absent when no run is in progress.
 
 Frames are sent just after each wall-clock second ends (about 50 ms later), so `second` describes the second that has just finished. Each frame is built once and handed to every client without waiting. A client that falls two frames behind is closed with code `1008` (policy violation) instead of slowing the others; a frame that cannot be written within 5 s also ends the connection. At most 32 clients are served at once (`CHOKEPOINT_ADMIN_WS_MAX_CLIENTS`); more get `503`. On shutdown the clients get close code `1001` (going away). Browsers cannot set an `Authorization` header on a WebSocket, so with a token configured a browser reaches `/ws` through a server-side relay such as the dashboard's server.
 
@@ -275,6 +284,119 @@ The diff of two entries' responses, from `a` to `b`: `{"from": "a", "to": "b", "
 - `headers`: one `{"name", "from", "to"}` per response header whose values differ (`Date` is ignored); `from` or `to` is absent when the header is missing on that side.
 - `body`: `kind` is `json` when both bodies are JSON documents, `text` for other UTF-8 text and `binary` otherwise (then only `equal` and the sizes). A JSON diff lists `changes`, each an `op` (`add`, `remove`, `change`), a JSON pointer `path` (RFC 6901; `""` is the whole document; arrays are compared by index) and the `from` and `to` values. A text diff lists `lines`, each `{"op": "equal" | "add" | "remove", "text"}` with three unchanged lines of context around each change and `{"op": "skip", "count": n}` for the unchanged lines left out. The work is bounded: each body is compared on its first 256 KiB, a JSON diff descends 32 levels (a deeper difference is one change of the whole subtree) and reports at most 200 changes, a text diff at most 400 lines, and when two long texts have little in common the differing middle is shown as removed and added as a whole (`"approximate": true`). `truncated` is set when any of these caps cut the result.
 - `body_truncated`: either stored body was cut by the capture body limit, so the body diff covers the stored part only.
+
+## Faults
+
+Faults are part of a route's rules, so they are set with `PUT /rules` like everything else and take effect on the next request (no restart). Each route may list up to 16 faults; each has a `probability` in [0, 1] and is drawn independently for every request, in order:
+
+```yaml
+faults:
+  - { type: delay, ms: 300, jitter_ms: 50, probability: 0.1 }   # hold the request 250..350 ms, then forward it
+  - { type: status, code: 503, body: "try later", probability: 0.02 }  # answer without contacting the upstream
+  - { type: drop, probability: 0.01 }                             # close the connection without an answer
+```
+
+- `delay` waits `ms` milliseconds, spread uniformly over `ms ± jitter_ms` (`0 <= jitter_ms <= ms`, `ms + jitter_ms <= 60000`), then forwards the request; delays of several faults add up. A client that leaves during the delay ends the request at once (recorded as `499`, not forwarded). The forwarded response carries `X-Chokepoint-Fault: delay`.
+- `status` answers `code` (200 to 599) with `body` (at most 4096 bytes; by default `injected fault: 503 Service Unavailable`) as `text/plain` and `X-Chokepoint-Fault: status`; the upstream is not contacted. HEAD, `204` and `304` answers have no body.
+- `drop` closes the client connection without writing anything (the client sees the connection end); statistics and captures record it as status `444`, which is in the 4xx class, so drops do not raise the 5xx error rate. The data plane speaks HTTP/1.1, where the connection is hijacked and closed; on a connection that cannot be hijacked (HTTP/2, not served today) the handler would be aborted instead, and such a drop would reach the breaker but not the statistics or the capture.
+- `X-Chokepoint-Fault` is set only by the proxy: the header is removed from upstream responses.
+- The first `status` or `drop` that fires ends the evaluation; later faults are not drawn.
+- **Order in the chain:** route match → rate limit → circuit breaker → capture → faults → forward. Faults run after the breaker, so to the breaker they look like the upstream's own behaviour: injected `5xx` and drops count as failures (an injected `503` on enough requests opens it), injected `2xx`/`4xx` as successes, delays as neither. While a breaker is open, faults do not run. Requests refused by the limiter or breaker are never faulted. Captures include injected answers, delay time and drops.
+- Metric: `chokepoint_faults_injected_total{route, type}` with `type` = `delay`, `status` or `drop`.
+
+## Load runs
+
+The load generator runs inside the proxy and drives a scenario at a path of this proxy's own data plane: the request goes through the whole chain (limits, breaker, faults) to the route's upstream, like any client's. It is on when `CHOKEPOINT_ADMIN_TOKEN` is set, or when `CHOKEPOINT_LOADGEN=true` is set explicitly (the Compose demo does; its admin port is published on loopback only). `CHOKEPOINT_LOADGEN=false` turns it off, and with the default `auto` and no token it is off: an open admin API with a load generator would let anyone who reaches it drive load through the proxy. While it is off every `/loadgen` endpoint answers `404`. Design: [ADR-0006](adr/0006-coordinated-omission.md).
+
+### `POST /loadgen/runs`
+
+The body is a scenario (JSON, at most 256 KiB, unknown fields refused):
+
+```json
+{
+  "name": "degrading ramp",
+  "path": "/reports",
+  "method": "GET",
+  "headers": {"X-Api-Key": "demo"},
+  "body": "",
+  "timeout": "5s",
+  "max_in_flight": 1000,
+  "stages": [
+    {"model": "open", "rate": 50, "duration": "10s"},
+    {"model": "open", "rate": 50, "to_rate": 800, "duration": "40s"},
+    {"model": "open", "rate": 100, "to_rate": 500, "steps": 5, "duration": "50s"},
+    {"model": "closed", "concurrency": 10, "to_concurrency": 50, "think_time": "100ms", "duration": "30s"}
+  ],
+  "slo": {"percentile": 99, "latency_ms": 250, "sustain_s": 2}
+}
+```
+
+- `path` is an origin-form path with an optional query (`/reports?x=1`); absolute URLs, `//host` forms, fragments, spaces, control characters, `.` or `..` segments (also percent-encoded), `;`, `\\` and escaped `%`, `/` or `\\` (`%25`, `%2F`, `%5C`) are refused, so a path cannot climb out of an allowlisted base path however the upstream reads it. `method` is one of GET (default), HEAD, POST, PUT, PATCH, DELETE, OPTIONS. `body` is sent as is with every request (at most 64 KiB).
+- `headers` may not set `Host`, framing and connection headers (`Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `Te`, `Trailer`, `Keep-Alive`, `Expect`) forwarding and client-address headers (`Forwarded`, `X-Forwarded-*`, `X-Original-Forwarded-For`, `X-Real-IP`, `X-Client-IP`, `Client-IP`, `True-Client-IP`, `CF-Connecting-IP`, `Fastly-Client-IP`, `X-Cluster-Client-IP`, `X-Envoy-External-Address`) or idempotency keys (`Idempotency-Key`, `X-Idempotency-Key`, which would let the HTTP client resend a request); a header may appear once (names are case-insensitive); at most 32 headers and 8 KiB. Every request is sent exactly once: the client never retries, so a dropped connection is reported as a `connection` error and the target sees as many requests as the report counts as `sent`. Values of credential headers (the capture redaction list: `Authorization`, `Cookie`, `X-Api-Key`, …) are shown as `[REDACTED]` in reports. Bodies are not redacted.
+- **Where a run goes.** Without `target`, requests connect to the data-plane listener of this process (`CHOKEPOINT_LISTEN`; an unspecified host becomes loopback) whatever the URL says. `target` may name another base URL only if `CHOKEPOINT_LOADGEN_TARGETS` (comma-separated base URLs, empty by default) lists it. Redirects are never followed and proxy environment variables are ignored, so a response cannot send a run elsewhere.
+- **Stages** run one after the other; each lasts at least 1 s. An `open` stage sends at `rate` requests per second, linearly to `to_rate` when set, or in `steps` equal steps from `rate` to `to_rate` (each step at least 1 s). A `closed` stage runs `concurrency` workers (ramped or stepped to `to_concurrency` the same way) that each send, wait for the answer, pause `think_time` and send again; think time ends with the stage, and the stage lets its workers finish their last request before the next stage starts. At most 20 stages and 200 phases (steps).
+- **Open model and coordinated omission.** Every open-model send has an intended time fixed by the rate profile, and its latency is measured from that time; the time from the actual send is reported as service time. At most `max_in_flight` requests are outstanding (default and maximum `CHOKEPOINT_LOADGEN_MAX_CONCURRENCY`); a send due while all are busy waits in a queue of 10,000 and keeps its intended time. A send that waited longer than `timeout` is not sent and counts as a timeout (`expired`); one that finds the queue full counts as `missed`; one that left more than 10 ms after its intended time counts as `late`.
+- `timeout` bounds each request from its send (default 10 s, at most 60 s).
+- `slo` (optional): `percentile` from 50 to 99.99 (default 99), `latency_ms` > 0, `sustain_s` from 1 to 60 (default 2).
+- **Limits:** `CHOKEPOINT_LOADGEN_MAX_RPS` (default 5000) caps every rate, `CHOKEPOINT_LOADGEN_MAX_CONCURRENCY` (1000) workers and `max_in_flight`, `CHOKEPOINT_LOADGEN_MAX_DURATION` (10m) each stage and the sum of the stages; `CHOKEPOINT_LOADGEN_MAX_RUNS` (1) runs may be active at once, and the newest `CHOKEPOINT_LOADGEN_HISTORY` (20) finished reports are kept in memory (not persisted).
+
+| Status | Meaning |
+|---|---|
+| `201` | Started; `Location: /loadgen/runs/{id}`; the body is the first report (`status: running`) |
+| `400` | Not a JSON scenario (unknown fields and trailing data are refused) |
+| `409` | `CHOKEPOINT_LOADGEN_MAX_RUNS` runs are already running; `details` lists their ids; `Retry-After: 5` |
+| `413` | Scenario larger than 256 KiB |
+| `415` | A `Content-Type` other than `application/json` |
+| `422` | The scenario is invalid (path, headers, target, stages over the limits, SLO); `details` lists every problem |
+| `503` | The proxy is shutting down |
+
+A state-changing endpoint: foreign browser origins get `403`.
+
+### `GET /loadgen/runs/{id}`
+
+The run's report. While the run is going, the series ends with the last complete second and counts are still growing (requests of a second finish after it); once `status` is `completed` or `stopped` the report is final.
+
+```json
+{
+  "id": "045b3793f5a3a8d0", "name": "degrading ramp 50->800 rps", "status": "completed", "target": "self",
+  "created": "2026-12-10T04:24:11.1Z", "started": "2026-12-10T04:24:11.1Z", "ended": "2026-12-10T04:24:57.4Z",
+  "scenario": { "…": "the scenario as run, with defaults filled in and credential headers redacted" },
+  "progress": {"id": "045b3793f5a3a8d0", "status": "completed", "elapsed_s": 40, "duration_s": 40, "…": "as in the /ws frame"},
+  "summary": {
+    "duration_s": 40, "offered": 17000, "sent": 9749, "missed": 0, "late": 4708, "canceled": 0, "expired": 7251,
+    "responses": 17000, "codes": {"2xx": 4120}, "errors": {"timeout": 12880}, "error_rate": 0.7576,
+    "offered_rps": 425, "achieved_rps": 103,
+    "latency_ms": {"p50": 5033.2, "p90": 10002.5, "p95": 10002.5, "p99": 10002.5, "max": 10002.5},
+    "service_ms": {"p50": 5003.2, "p90": 5003.2, "p95": 5003.2, "p99": 5003.2, "max": 5003.2}
+  },
+  "stages": [{"stage": 0, "step": 0, "model": "open", "start_s": 0, "rate": 50, "to_rate": 800, "summary": { "…": "as above, for this phase" }}],
+  "series": [
+    {"t": 17, "time": "2026-12-10T04:24:28.503Z", "stage": 0, "step": 0, "offered": 378, "sent": 378, "missed": 0, "late": 8,
+     "expired": 0, "responses": 378, "codes": {"2xx": 378}, "errors": {}, "error_rate": 0, "achieved_rps": 333,
+     "latency_ms": {"p50": 27.0, "p90": "…", "p95": "…", "p99": 262.144, "max": "…"}, "service_ms": { "…": "…" }}
+  ],
+  "slo": {
+    "percentile": 99, "latency_ms": 250, "sustain_s": 2, "crossed": true, "second": 17, "time": "2026-12-10T04:24:28.503Z",
+    "stage": 0, "step": 0, "offered_rps": 378, "value_ms": 262.144, "last_ok_offered_rps": 359,
+    "stages": [{"stage": 0, "step": 0, "value_ms": 10002.455, "pass": false}]
+  }
+}
+```
+
+- `offered` counts intended sends (open stages) or sends (closed stages); `sent` requests actually sent; `responses` requests that finished (answered, timed out, expired or failed to connect); `canceled` requests abandoned by a stop.
+- `codes` counts answers by status class (`1xx`..`5xx`, `other`); `errors` counts `4xx`, `5xx` and `other` answers, `timeout` (including `expired`), `connection` failures and `missed` sends; `error_rate` is errors over responses plus missed sends. Missed sends were never sent and have no latency: while a second or stage has any, its percentiles are a lower bound.
+- `achieved_rps`: in the summary, HTTP answers (any status) per second of the run; in a series point, the answers that arrived during that wall-clock second.
+- A series point's outcomes and latencies belong to the second its requests were **scheduled** in, so a slow second is charged to the offered rate that caused it. `t` is the second since the run started; points after the last stage carry only answers that arrived late.
+- `latency_ms` is measured from the intended send time (coordinated omission corrected), `service_ms` from the actual send; durations are float milliseconds, percentiles as in the statistics (relative error at most 1/64, exact `max`).
+- `slo.crossed` is true when a second's percentile went above `latency_ms` and stayed above it for `sustain_s` seconds with responses (or until the last second with responses of a finished run; seconds without responses neither confirm nor end it); `second`, `time`, `stage`, `step`, `offered_rps` (offered in that second) and `value_ms` describe the first such second. `last_ok_offered_rps` is the highest offered count of a second within the SLO before it. `slo.stages` judges each phase over all its requests.
+
+### `GET /loadgen/runs`
+
+`{"runs": [ … ], "limits": {"max_rps": 5000, "max_concurrency": 1000, "max_duration_s": 600, "max_runs": 1, "history": 20}}`, newest first; each run is its `progress` object plus `created`, `started`, `ended`, `target` and `path`.
+
+### `POST /loadgen/runs/{id}/stop`
+
+Stops the run: nothing more is sent, requests in flight are abandoned (`canceled`) and `status` becomes `stopped`. Answers the report (final unless the run takes longer than 2 s to wind down). Stopping a finished run changes nothing. Shutting the proxy down stops every run first. A state-changing endpoint: foreign browser origins get `403`.
 
 ## Reloading from the rules file
 
