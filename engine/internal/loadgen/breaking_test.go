@@ -268,3 +268,225 @@ func TestBreakingPointOfARateLimitedTarget(t *testing.T) {
 		t.Errorf("sustainable %+v", s)
 	}
 }
+
+// lagged builds a 50 -> 800 req/s ramp over 40 s against a target with
+// capacity 400 req/s whose answers take lag seconds: goodput in second t is
+// the offered load of t-lag, capped at the capacity, and latency grows once
+// the target is past it.
+func lagged(lag float64) []bpSecond {
+	rate := func(x float64) float64 {
+		if x < 0 {
+			return 0
+		}
+		return 50 + 18.75*x
+	}
+	k := math.Floor(lag)
+	f := lag - k
+	var out []bpSecond
+	for t := 0; t < 40; t++ {
+		due := (1-f)*rate(float64(t)-k) + f*rate(float64(t)-k-1)
+		p50 := lag * 1000
+		if rate(float64(t)) > 400 {
+			p50 += 300 * (rate(float64(t)) - 400) / 18.75
+		}
+		out = append(out, bpSecond{t: t, open: true, offered: math.Round(rate(float64(t))), good: math.Round(min(due, 400)), p50: p50, hasP50: true})
+	}
+	return out
+}
+
+func TestBreakingPointCompensatesLatency(t *testing.T) {
+	for _, lag := range []float64{0, 0.5, 1, 2} {
+		bp := detectBreakingPoint(lagged(lag), nil)
+		if !bp.Detected {
+			t.Fatalf("lag %v s: no knee: %s", lag, bp.Reason)
+		}
+		wantLag := lag
+		if lag < bpMinLag {
+			wantLag = 0
+		}
+		if bp.LagS != wantLag {
+			t.Errorf("lag %v s: estimated %v", lag, bp.LagS)
+		}
+		// Short of 90 % from 444 req/s on; the capacity is 400.
+		if k := bp.Knee; k.OfferedRPS < 430 || k.OfferedRPS > 480 || k.LastOKOfferedRPS < 400 || bp.Confidence != ConfidenceHigh {
+			t.Errorf("lag %v s: knee %+v (%s), want about 444 req/s, high", lag, k, bp.Confidence)
+		}
+		if bp.PeakGoodputRPS != 400 {
+			t.Errorf("lag %v s: peak goodput %v", lag, bp.PeakGoodputRPS)
+		}
+	}
+}
+
+func TestBreakingPointWarmUpDoesNotEndTheScan(t *testing.T) {
+	// The first 4 s are short (a slow start), then the target keeps up
+	// until its capacity of 300 req/s.
+	secs := curve(40, ramp(50, 10), func(t int, off float64) float64 {
+		if t < 4 {
+			return off / 4
+		}
+		return collapse(300)(t, off)
+	}, nil)
+	bp := detectBreakingPoint(secs, nil)
+	if !bp.Detected || bp.Knee.OfferedRPS < 290 || bp.Knee.OfferedRPS > 330 || !strings.Contains(bp.Reason, "warm-up") {
+		t.Fatalf("%+v %+v", bp, bp.Knee)
+	}
+}
+
+func TestBreakingPointConfirmsWithinOneStage(t *testing.T) {
+	// Two dips, each too short for a knee, at the end of one open stage and
+	// the start of the next, with a closed stage between them.
+	var secs []bpSecond
+	for t := 0; t < 80; t++ {
+		s := bpSecond{t: t, offered: 100, good: 100, open: true}
+		switch {
+		case t < 30:
+			if t >= 28 {
+				s.good = 30
+			}
+		case t < 50:
+			s.stage, s.open = 1, false
+		default:
+			s.stage = 2
+			if t < 53 {
+				s.good = 30
+			}
+		}
+		secs = append(secs, s)
+	}
+	if bp := detectBreakingPoint(secs, nil); bp.Detected || bp.Unstable {
+		t.Fatalf("dips in different stages taken for a knee: %+v %+v", bp, bp.Knee)
+	}
+}
+
+func TestBreakingPointUnstable(t *testing.T) {
+	// 10 s that keep up, then 4 s stalls each followed by a 1 s flush:
+	// short by 20 % on average, never 5 s in a row once smoothed.
+	pattern := []float64{0.6, 0.6, 0.6, 0.6, 1.6}
+	bp := detectBreakingPoint(curve(40, func(int) float64 { return 200 }, func(t int, off float64) float64 {
+		if t < 10 {
+			return off
+		}
+		return off * pattern[(t-10)%5]
+	}, nil), nil)
+	if bp.Detected || !bp.Unstable || bp.Confidence != ConfidenceLow || !strings.Contains(bp.Reason, "unstable") {
+		t.Fatalf("%+v", bp)
+	}
+}
+
+func TestBreakingPointSmoothsBunchedAnswers(t *testing.T) {
+	// Answers bunch: five seconds at 85 %, then one at 160 % (97.5 % on
+	// average). Unsmoothed, five short seconds in a row would be a knee.
+	pattern := []float64{0.85, 0.85, 0.85, 0.85, 0.85, 1.6}
+	bp := detectBreakingPoint(curve(42, ramp(50, 5), func(t int, off float64) float64 { return off * pattern[t%6] }, nil), nil)
+	if bp.Detected || bp.Unstable || !strings.Contains(bp.Reason, "no knee") {
+		t.Fatalf("%+v %+v", bp, bp.Knee)
+	}
+}
+
+func TestBreakingPointMediumConfidence(t *testing.T) {
+	// A shallow plateau: goodput flat at 200 req/s while the offered rate
+	// reaches only 256, plus one deep dip at the very end.
+	bp := detectBreakingPoint(curve(40, ramp(100, 4), func(t int, off float64) float64 {
+		if t == 39 {
+			return 0.3 * off
+		}
+		return min(off, 200)
+	}, nil), nil)
+	if !bp.Detected || bp.Confidence != ConfidenceMedium || bp.Knee.BaselineS < 5 {
+		t.Fatalf("shallow plateau: %+v %+v", bp, bp.Knee)
+	}
+	// A short baseline: the ramp starts just below the capacity.
+	bp = detectBreakingPoint(curve(30, ramp(280, 10), collapse(300), nil), nil)
+	if !bp.Detected || bp.Confidence != ConfidenceMedium || bp.Knee.BaselineS != 3 || bp.Knee.OfferedRPS != 310 {
+		t.Fatalf("short baseline: %+v %+v", bp, bp.Knee)
+	}
+}
+
+func TestBreakingPointHealthyBelowFullGoodput(t *testing.T) {
+	// A target that answers 92 % of requests well (8 % errors) keeps up.
+	bp := detectBreakingPoint(curve(40, ramp(50, 10), func(t int, off float64) float64 { return 0.92 * collapse(300)(t, off) }, nil), nil)
+	if !bp.Detected || bp.Knee.BaselineS < 20 || bp.Knee.OfferedRPS > 330 {
+		t.Fatalf("%+v %+v", bp, bp.Knee)
+	}
+}
+
+func TestBreakingPointLastOKIsTheHighestRate(t *testing.T) {
+	// Up to 288 req/s, back down to 200, then a jump past the capacity.
+	offered := func(t int) float64 {
+		switch {
+		case t < 20:
+			return 50 + 12.5*float64(t)
+		case t < 28:
+			return 200
+		}
+		return 450
+	}
+	bp := detectBreakingPoint(curve(40, offered, collapse(300), nil), nil)
+	if !bp.Detected || bp.Knee.LastOKOfferedRPS != 288 {
+		t.Fatalf("%+v %+v", bp, bp.Knee)
+	}
+}
+
+func TestBreakingPointSmoothingRespectsGaps(t *testing.T) {
+	// Two segments 10 s apart; the last second before the gap flushes 400
+	// answers. Its window holds only itself and the second before it.
+	var secs []bpSecond
+	for t := range 30 {
+		if t >= 10 && t < 20 {
+			continue
+		}
+		s := bpSecond{t: t, open: true, offered: 100, good: 100}
+		if t == 9 {
+			s.good = 400
+		}
+		secs = append(secs, s)
+	}
+	if bp := detectBreakingPoint(secs, nil); bp.PeakGoodputRPS != 250 {
+		t.Fatalf("peak goodput %v, want 250", bp.PeakGoodputRPS)
+	}
+}
+
+func TestBreakingPointInputs(t *testing.T) {
+	// Seconds after the planned duration carry only late answers.
+	rep := &Report{Scenario: Scenario{Stages: []Stage{{Model: ModelOpen, Rate: 100, Duration: Duration(10 * time.Second)}}}}
+	for i := range 12 {
+		rep.Series = append(rep.Series, Point{T: i, Offered: 100, GoodputRPS: 100, Responses: 100})
+	}
+	if secs := bpSeconds(rep, nil); len(secs) != 10 {
+		t.Errorf("%d seconds, want the 10 planned ones", len(secs))
+	}
+	// A window with a second without responses does not count.
+	slo := &SLO{Percentile: 99, LatencyMs: 250, SustainS: 2}
+	secs := []bpSecond{
+		{t: 0, offered: 100, good: 100, expected: 100, value: 10, hasValue: true},
+		{t: 1, offered: 100, good: 100, expected: 100},
+	}
+	if s := sustainable(secs, slo); s.Found {
+		t.Errorf("window with a second without responses: %+v", s)
+	}
+	// A percentile the points do not carry is refused with a reason.
+	rep.SLO = &SLOResult{Percentile: 99.9, LatencyMs: 250, SustainS: 2}
+	if s := DetectBreakingPoint(rep).Sustainable; s == nil || s.Found || !strings.Contains(s.Reason, "p99.9") {
+		t.Errorf("p99.9: %+v", s)
+	}
+}
+
+func TestBreakingPointOfTheRecordedRampExactly(t *testing.T) {
+	b, err := os.ReadFile("testdata/degrading-ramp.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rep Report
+	if err := json.Unmarshal(b, &rep); err != nil {
+		t.Fatal(err)
+	}
+	bp := DetectBreakingPoint(&rep)
+	k := bp.Knee
+	if bp.LagS != 0 || bp.PeakGoodputRPS != 339.3 || k.Second != 17 || k.OfferedRPS != 378 || k.GoodputRPS != 249 ||
+		k.Ratio != 0.659 || k.LastOKOfferedRPS != 359 || k.BaselineS != 17 {
+		t.Errorf("%+v %+v", bp, k)
+	}
+	if s := bp.Sustainable; s.MaxRPS != 341 || s.FromS != 15 || s.ToS != 16 || s.ValueMs != 22.282 {
+		t.Errorf("sustainable %+v", s)
+	}
+}
