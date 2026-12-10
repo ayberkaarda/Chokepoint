@@ -70,6 +70,9 @@ type Proxy struct {
 	tracing         bool
 	chain           http.Handler
 	tunnels         tunnels
+	// latencyMu orders hedge latency samples against the forgetting of
+	// removed routes on reload (see recordLatency).
+	latencyMu sync.RWMutex
 	// replayBytes counts request bytes buffered for retries right now.
 	replayBytes atomic.Int64
 }
@@ -184,6 +187,8 @@ func (p *Proxy) SetConfig(cfg *config.Config) {
 	prev := p.table.Load()
 	next := compile(cfg, p.fallback, p.defaults, p.policies, prev)
 	p.table.Store(next)
+	p.latencyMu.Lock()
+	defer p.latencyMu.Unlock()
 	// Forget the hedge latency of routes that are gone.
 	live := make(map[string]bool, len(next.routes))
 	for _, rt := range next.routes {

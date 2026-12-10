@@ -449,8 +449,22 @@ var testHookRaceResult func(buffered func() int)
 // a must have finished (its result was received); a transport error says
 // nothing about answer latency and is skipped.
 func (p *Proxy) observeAttempt(rt *Route, a *attempt, d time.Duration) {
-	if rt.res.hedgeBudget != nil && p.upstreamLatency != nil && a.err == nil {
-		p.upstreamLatency.Record(rt.ID(), a.resp.StatusCode, d)
+	if a.err == nil {
+		p.recordLatency(rt, a.resp.StatusCode, d)
+	}
+}
+
+// recordLatency records one sample for a hedged route, unless a reload has
+// removed the route meanwhile: the reload forgets removed routes under the
+// write lock, so a late attempt cannot bring a forgotten entry back.
+func (p *Proxy) recordLatency(rt *Route, status int, d time.Duration) {
+	if rt.res.hedgeBudget == nil || p.upstreamLatency == nil {
+		return
+	}
+	p.latencyMu.RLock()
+	defer p.latencyMu.RUnlock()
+	if p.table.Load().hasID(rt.ID()) {
+		p.upstreamLatency.Record(rt.ID(), status, d)
 	}
 }
 
@@ -458,9 +472,7 @@ func (p *Proxy) observeAttempt(rt *Route, a *attempt, d time.Duration) {
 // with the time it had waited (a lower bound of its latency). It does not
 // touch the attempt's result, which its goroutine may be writing.
 func (p *Proxy) observeCancelled(rt *Route, a *attempt) {
-	if rt.res.hedgeBudget != nil && p.upstreamLatency != nil {
-		p.upstreamLatency.Record(rt.ID(), 0, time.Since(a.start))
-	}
+	p.recordLatency(rt, 0, time.Since(a.start))
 }
 
 // answered reports whether an attempt's result ends the race: response

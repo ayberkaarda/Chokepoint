@@ -84,6 +84,7 @@ type Policies interface {
 type Table struct {
 	cfg      *config.Config
 	routes   []*Route
+	ids      map[string]bool // IDs of routes, for hasID
 	fallback *Route
 }
 
@@ -106,7 +107,7 @@ func compile(cfg *config.Config, fallback *url.URL, d Defaults, pol Policies, pr
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	t := &Table{cfg: cfg, routes: make([]*Route, 0, len(cfg.Routes))}
+	t := &Table{cfg: cfg, routes: make([]*Route, 0, len(cfg.Routes)), ids: make(map[string]bool, len(cfg.Routes))}
 	for i := range cfg.Routes {
 		rule := &cfg.Routes[i]
 		rt := &Route{
@@ -122,6 +123,7 @@ func compile(cfg *config.Config, fallback *url.URL, d Defaults, pol Policies, pr
 			rt.Pool = newPoolFromStrings(rule.Upstream, raw)
 		}
 		t.routes = append(t.routes, rt)
+		t.ids[rt.id] = true
 	}
 	var old map[string]*Route
 	if prev != nil {
@@ -164,6 +166,9 @@ func pick(v, def time.Duration) time.Duration {
 	}
 	return def
 }
+
+// hasID reports whether the table has a route with the given ID.
+func (t *Table) hasID(id string) bool { return t.ids[id] }
 
 // Routes returns the compiled routes in match order. The slice must not be
 // modified.
