@@ -33,10 +33,11 @@ const (
 
 // second holds one second of a run. Sends, outcomes and latencies belong to
 // the second the request was scheduled in (its intended send time); done
-// counts responses that finished during this wall-clock second (throughput).
+// counts HTTP answers that finished during this wall-clock second
+// (throughput) and good those of them with a status below 400 (goodput).
 type second struct {
 	offered, sent, missed, late, expired int64
-	done                                 int64
+	done, good                           int64
 	codes                                [6]int64 // status classes of requests scheduled this second
 	timeouts, connErrs                   int64
 	lat, svc                             stats.Histogram
@@ -431,6 +432,9 @@ func (r *Run) recordOutcome(phase int, intended, start, end time.Time, status in
 	}
 	if s := r.sec(end); s != nil && kind == "" {
 		s.done++
+		if status >= 100 && status < 400 {
+			s.good++
+		}
 	}
 }
 

@@ -36,6 +36,16 @@
 // were scheduled in; its achieved_rps counts responses that finished during
 // that wall-clock second. An SLO such as p99 <= 250 ms yields the first
 // second (with its stage, step and offered rate) at which the percentile
-// crossed the objective and stayed above it, and a verdict per stage. The
-// JSON shape is documented in docs/api.md.
+// crossed the objective and stayed above it, and a verdict per stage.
+// goodput_rps counts the answers of achieved_rps with a status below 400.
+//
+// # Breaking point
+//
+// Every report carries a breaking point: the knee of goodput over offered
+// rate (the first second whose goodput, smoothed over 3 s, falls below 90 %
+// of the offered rate and stays there for 5 s, after at least 3 s that kept
+// up) with a confidence, and with an SLO the highest offered rate held for
+// sustain_s seconds within it. No knee is claimed on too little data (see
+// docs/adr/0007-breaking-point-detection.md). The JSON shape is documented
+// in docs/api.md.
 package loadgen
