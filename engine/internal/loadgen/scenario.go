@@ -129,11 +129,14 @@ const (
 	DefaultMaxRPS         = 5000
 	DefaultMaxConcurrency = 1000
 	DefaultMaxDuration    = 10 * time.Minute
-	DefaultMaxTimeout     = time.Minute
-	DefaultMaxBody        = 64 << 10
-	DefaultQueueSize      = 10000
-	DefaultMaxRuns        = 1
-	DefaultHistory        = 20
+	// MaxDurationCeiling bounds Limits.MaxDuration: a report keeps one
+	// point per second in memory and renders them.
+	MaxDurationCeiling = time.Hour
+	DefaultMaxTimeout  = time.Minute
+	DefaultMaxBody     = 64 << 10
+	DefaultQueueSize   = 10000
+	DefaultMaxRuns     = 1
+	DefaultHistory     = 20
 )
 
 func (l Limits) withDefaults() Limits {

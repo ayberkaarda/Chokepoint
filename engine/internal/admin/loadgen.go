@@ -22,6 +22,9 @@ func (a *API) loadgenRoutes() {
 	open("GET /loadgen/runs", a.listRuns)
 	open("GET /loadgen/runs/{id}", a.getRun)
 	guarded("POST /loadgen/runs/{id}/stop", a.stopRun)
+	open("GET /loadgen/runs/{id}/report.html", a.runReportHTML)
+	open("GET /loadgen/compare", a.compareRuns)
+	open("GET /loadgen/compare.html", a.compareHTML)
 }
 
 // loadgen returns the manager, answering 404 when the load generator is off.

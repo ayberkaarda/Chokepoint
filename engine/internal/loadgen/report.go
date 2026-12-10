@@ -23,6 +23,8 @@ type Report struct {
 	Stages   []StageSum `json:"stages"`
 	Series   []Point    `json:"series"`
 	SLO      *SLOResult `json:"slo,omitempty"`
+	// BreakingPoint locates where the target stopped keeping up.
+	BreakingPoint *BreakingPoint `json:"breaking_point,omitempty"`
 }
 
 // Progress is the short form of a run, pushed on the admin WebSocket and
@@ -114,9 +116,11 @@ type Point struct {
 	ErrorRate float64          `json:"error_rate"`
 	// AchievedRPS counts HTTP answers (any status) that arrived during this
 	// second; timeouts and connection failures are not answers.
-	AchievedRPS float64     `json:"achieved_rps"`
-	Latency     Percentiles `json:"latency_ms"`
-	Service     Percentiles `json:"service_ms"`
+	AchievedRPS float64 `json:"achieved_rps"`
+	// GoodputRPS counts the answers of AchievedRPS with a status below 400.
+	GoodputRPS float64     `json:"goodput_rps"`
+	Latency    Percentiles `json:"latency_ms"`
+	Service    Percentiles `json:"service_ms"`
 }
 
 // SLOResult evaluates the scenario's SLO over the series and per stage.
@@ -296,13 +300,22 @@ func (r *Run) reportLocked() *Report {
 			T: i, Time: r.started.Add(time.Duration(i) * time.Second).UTC().Truncate(time.Millisecond),
 			Stage: ph.stage, Step: ph.step,
 			Offered: s.offered, Sent: s.sent, Missed: s.missed, Late: s.late, Expired: s.expired,
-			Responses: n, Codes: cm, Errors: em, ErrorRate: rate, AchievedRPS: float64(s.done),
+			Responses: n, Codes: cm, Errors: em, ErrorRate: rate, AchievedRPS: float64(s.done), GoodputRPS: float64(s.good),
 			Latency: percentiles(&s.lat), Service: percentiles(&s.svc),
 		})
 	}
+	var value func(int) (float64, bool)
 	if c.slo != nil {
 		rep.SLO = r.evaluateSLO(rep)
+		q := c.slo.Percentile / 100
+		value = func(i int) (float64, bool) {
+			if r.secs[i].lat.Count() == 0 {
+				return 0, false
+			}
+			return msOf(r.secs[i].lat.Quantile(q)), true
+		}
 	}
+	rep.BreakingPoint = detectBreakingPoint(bpSeconds(rep, value), c.slo)
 	rep.Progress = r.progress(rep, elapsed)
 	return rep
 }
