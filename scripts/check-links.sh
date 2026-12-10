@@ -15,15 +15,24 @@ PY="$(command -v python3 2>/dev/null || true)"
 { [ -n "$PY" ] && "$PY" -c 1 2>/dev/null; } || PY="$(command -v python)"
 
 "$PY" - "$ROOT" <<'PY'
-import os, re, sys, unicodedata
+import os, re, subprocess, sys, unicodedata
 from urllib.parse import unquote
 
 root = sys.argv[1]
-skip_dirs = {".git", "node_modules", ".next", ".worktrees", ".orchestra", ".claude", "test-results", "playwright-report"}
+skip_dirs = {".git", "node_modules", ".next", ".worktrees", "test-results", "playwright-report"}
 
 def md_files():
+    # Only files tracked by git are published, so check exactly those.
+    try:
+        out = subprocess.run(["git", "-C", root, "ls-files", "-z", "--", "*.md"],
+                             capture_output=True, check=True).stdout.decode()
+        for rel in filter(None, out.split("\0")):
+            yield os.path.join(root, rel)
+        return
+    except (OSError, subprocess.CalledProcessError):
+        pass
     for d, dirs, files in os.walk(root):
-        dirs[:] = [x for x in dirs if x not in skip_dirs]
+        dirs[:] = [x for x in dirs if x not in skip_dirs and not x.startswith(".")]
         for f in files:
             if f.lower().endswith(".md"):
                 yield os.path.join(d, f)
