@@ -29,8 +29,9 @@ func recordedRamp(t *testing.T) *Report {
 }
 
 // slower returns a copy of rep whose target gives out earlier: goodput is
-// capped at capRPS and latency is doubled.
-func slower(rep *Report, capRPS float64) *Report {
+// capped at 250 req/s and latency is doubled.
+func slower(rep *Report) *Report {
+	const capRPS = 250
 	b, _ := json.Marshal(rep)
 	var out Report
 	_ = json.Unmarshal(b, &out)
@@ -49,7 +50,7 @@ func slower(rep *Report, capRPS float64) *Report {
 
 func TestCompareRuns(t *testing.T) {
 	a := recordedRamp(t)
-	b := slower(a, 250)
+	b := slower(a)
 	c := Compare(a, b)
 	if c.A.ID != a.ID || c.B.ID != b.ID || len(c.Notes) != 0 {
 		t.Fatalf("refs %+v %+v notes %v", c.A, c.B, c.Notes)
@@ -95,7 +96,7 @@ func TestCompareRuns(t *testing.T) {
 
 func TestCompareFlagsMismatches(t *testing.T) {
 	a := recordedRamp(t)
-	b := slower(a, 250)
+	b := slower(a)
 	b.Status = StatusRunning
 	b.Scenario.Path = "/orders"
 	b.Scenario.Stages = append(b.Scenario.Stages, Stage{Model: ModelOpen, Rate: 10, Duration: Duration(time.Second)})
@@ -137,7 +138,7 @@ func hostile(rep *Report) *Report {
 
 func TestHTMLReportEscapesUserStrings(t *testing.T) {
 	a := hostile(recordedRamp(t))
-	b := hostile(slower(recordedRamp(t), 250))
+	b := hostile(slower(recordedRamp(t)))
 	b.Name = xssName + "B"
 	for name, render := range map[string]func(*bytes.Buffer) error{
 		"single":  func(w *bytes.Buffer) error { return WriteHTML(w, a, nil, time.Unix(0, 0)) },
@@ -254,7 +255,7 @@ func TestCompareBinsAndSigns(t *testing.T) {
 
 func TestHTMLReportDeltaCells(t *testing.T) {
 	var buf bytes.Buffer
-	if err := WriteHTML(&buf, recordedRamp(t), slower(recordedRamp(t), 250), time.Now()); err != nil {
+	if err := WriteHTML(&buf, recordedRamp(t), slower(recordedRamp(t)), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"<td>-10 (-9.8%)</td>", "<td>&#43;10004.1 (&#43;100.0%)</td>", "<td>-94 (-24.9%)</td>"} {
@@ -278,7 +279,7 @@ func TestHTMLReportPolicy(t *testing.T) {
 
 func TestHTMLReportSLOLines(t *testing.T) {
 	a := recordedRamp(t)
-	b := slower(a, 250)
+	b := slower(a)
 	render := func() string {
 		var buf bytes.Buffer
 		if err := WriteHTML(&buf, a, b, time.Now()); err != nil {
@@ -348,7 +349,7 @@ func TestLatencyChartKeepsSpikesWhenDownsampled(t *testing.T) {
 		}
 		rep.Series = append(rep.Series, Point{T: i, Offered: 100, GoodputRPS: 100, Responses: 100, Latency: Percentiles{P99: p99}})
 	}
-	lat := charts([]*Report{rep}, []string{"Run"}, []string{"a"}, []*BreakingPoint{DetectBreakingPoint(rep)})[1]
+	lat := charts([]chartRun{{rep: rep, label: "Run", class: "a", bp: DetectBreakingPoint(rep)}})[1]
 	top := math.Inf(1)
 	for _, l := range lat.Lines {
 		for _, xy := range strings.Fields(l.Points) {

@@ -380,7 +380,11 @@ func WriteHTML(w io.Writer, a, b *Report, now time.Time) error {
 		}
 		v.Series = append(v.Series, row)
 	}
-	v.Charts = charts(reps, labels, classes, bps)
+	runs := make([]chartRun, 0, len(reps))
+	for i, r := range reps {
+		runs = append(runs, chartRun{rep: r, label: labels[i], class: classes[i], bp: bps[i]})
+	}
+	v.Charts = charts(runs)
 
 	return reportTmpl.Execute(w, v)
 }
@@ -558,7 +562,18 @@ func points(xs, ys scale, pts [][2]float64) string {
 	return sb.String()
 }
 
-func charts(reps []*Report, labels, classes []string, bps []*BreakingPoint) []svgChart {
+// chartRun is one run as the charts draw it.
+type chartRun struct {
+	rep          *Report
+	label, class string
+	bp           *BreakingPoint
+}
+
+func charts(runs []chartRun) []svgChart {
+	reps := make([]*Report, 0, len(runs))
+	for _, cr := range runs {
+		reps = append(reps, cr.rep)
+	}
 	maxT, maxRate, maxLat, minLat := 1.0, 1.0, 1.0, math.Inf(1)
 	var slo *SLOResult // the highest objective, for the scale
 	for _, r := range reps {
@@ -585,7 +600,8 @@ func charts(reps []*Report, labels, classes []string, bps []*BreakingPoint) []sv
 		"Solid: goodput (answers below 400 per second). Dashed: offered requests per second (scheduled). Dotted verticals mark each run's knee.", "elapsed seconds")
 	c1.yTicks(ysRate, rateTicks, "")
 	c1.xTicks(xsT, tTicks)
-	for i, r := range reps {
+	for i, cr := range runs {
+		r := cr.rep
 		var off, good [][2]float64
 		for _, p := range r.Series {
 			if p.Offered > 0 {
@@ -594,11 +610,11 @@ func charts(reps []*Report, labels, classes []string, bps []*BreakingPoint) []sv
 			good = append(good, [2]float64{float64(p.T), p.GoodputRPS})
 		}
 		off, good = downsample(off, maxChartPoints, mean), downsample(good, maxChartPoints, mean)
-		c1.Lines = append(c1.Lines, svgLine{Class: classes[i] + " off", Points: points(xsT, ysRate, off)}, svgLine{Class: classes[i], Points: points(xsT, ysRate, good)})
-		c1.Legend = append(c1.Legend, legendItem{Class: classes[i], Text: labels[i] + " goodput (dashed: offered)"})
-		if k := bps[i].Knee; k != nil {
+		c1.Lines = append(c1.Lines, svgLine{Class: cr.class + " off", Points: points(xsT, ysRate, off)}, svgLine{Class: cr.class, Points: points(xsT, ysRate, good)})
+		c1.Legend = append(c1.Legend, legendItem{Class: cr.class, Text: cr.label + " goodput (dashed: offered)"})
+		if k := cr.bp.Knee; k != nil {
 			x := xsT.at(float64(k.Second))
-			c1.Marks = append(c1.Marks, svgMark{Class: classes[i], Label: fmt.Sprintf("%s knee %g req/s", labels[i], k.OfferedRPS), X: x, Y1: plotY0, Y2: plotYTop, LX: x + 4, LY: plotYTop + 10 + 13*float64(i)})
+			c1.Marks = append(c1.Marks, svgMark{Class: cr.class, Label: fmt.Sprintf("%s knee %g req/s", cr.label, k.OfferedRPS), X: x, Y1: plotY0, Y2: plotYTop, LX: x + 4, LY: plotYTop + 10 + 13*float64(i)})
 		}
 	}
 
@@ -622,9 +638,13 @@ func charts(reps []*Report, labels, classes []string, bps []*BreakingPoint) []sv
 	c2.xTicks(xsT, tTicks)
 	// One objective line, gray, when the runs share it; one per run, in its
 	// color, when they differ.
-	same := len(reps) == 1 || reps[0].SLO != nil && reps[1].SLO != nil &&
-		reps[0].SLO.LatencyMs == reps[1].SLO.LatencyMs && reps[0].SLO.Percentile == reps[1].SLO.Percentile
-	for i, r := range reps {
+	same := true
+	if len(reps) == 2 {
+		sa, sb := reps[0].SLO, reps[1].SLO
+		same = sa != nil && sb != nil && sa.LatencyMs == sb.LatencyMs && sa.Percentile == sb.Percentile
+	}
+	for i, cr := range runs {
+		r := cr.rep
 		o := r.SLO
 		if o == nil || same && i > 0 {
 			continue
@@ -632,19 +652,20 @@ func charts(reps []*Report, labels, classes []string, bps []*BreakingPoint) []sv
 		y := ysLat.at(o.LatencyMs)
 		ref := svgRef{D: fmt.Sprintf("M%g %gH%g", plotX0, y, plotX1), Label: fmt.Sprintf("SLO p%g %g ms", o.Percentile, o.LatencyMs), LX: plotX1 - 4, LY: y - 4}
 		if !same {
-			ref.Class, ref.Label = classes[i], labels[i]+" "+ref.Label
+			ref.Class, ref.Label = cr.class, cr.label+" "+ref.Label
 		}
 		c2.Refs = append(c2.Refs, ref)
 	}
 	if len(c2.Refs) > 0 {
 		c2.Legend = append(c2.Legend, legendItem{Text: "SLO"})
 	}
-	for i, r := range reps {
+	for _, cr := range runs {
+		r := cr.rep
 		var seg [][2]float64
 		flush := func() {
 			if len(seg) > 0 {
 				seg = downsample(seg, maxChartPoints, maxOf)
-				c2.Lines = append(c2.Lines, svgLine{Class: classes[i], Points: points(xsT, ysLat, seg)})
+				c2.Lines = append(c2.Lines, svgLine{Class: cr.class, Points: points(xsT, ysLat, seg)})
 			}
 			seg = nil
 		}
@@ -656,7 +677,7 @@ func charts(reps []*Report, labels, classes []string, bps []*BreakingPoint) []sv
 			seg = append(seg, [2]float64{float64(p.T), p.Latency.P99})
 		}
 		flush()
-		c2.Legend = append(c2.Legend, legendItem{Class: classes[i], Text: labels[i] + " p99"})
+		c2.Legend = append(c2.Legend, legendItem{Class: cr.class, Text: cr.label + " p99"})
 	}
 
 	// 3. Goodput against offered rate.
@@ -667,7 +688,8 @@ func charts(reps []*Report, labels, classes []string, bps []*BreakingPoint) []sv
 	c3.xTicks(xsRate, rateTicks)
 	c3.Refs = append(c3.Refs, svgRef{D: fmt.Sprintf("M%g %gL%g %g", xsRate.at(0), ysRate.at(0), xsRate.at(rateTop), ysRate.at(rateTop))})
 	c3.Legend = append(c3.Legend, legendItem{Text: "goodput = offered"})
-	for i, r := range reps {
+	for _, cr := range runs {
+		r := cr.rep
 		var open []bpSecond
 		for _, s := range bpSeconds(r, nil) {
 			if s.open {
@@ -679,10 +701,10 @@ func charts(reps []*Report, labels, classes []string, bps []*BreakingPoint) []sv
 			if n%k != 0 {
 				continue
 			}
-			c3.Dots = append(c3.Dots, svgDot{Class: classes[i], X: xsRate.at(s.offered), Y: ysRate.at(s.good),
-				Tip: fmt.Sprintf("%s, second %d: offered %g, goodput %g req/s", labels[i], s.t, s.offered, s.good)})
+			c3.Dots = append(c3.Dots, svgDot{Class: cr.class, X: xsRate.at(s.offered), Y: ysRate.at(s.good),
+				Tip: fmt.Sprintf("%s, second %d: offered %g, goodput %g req/s", cr.label, s.t, s.offered, s.good)})
 		}
-		c3.Legend = append(c3.Legend, legendItem{Class: classes[i], Text: labels[i]})
+		c3.Legend = append(c3.Legend, legendItem{Class: cr.class, Text: cr.label})
 	}
 	return []svgChart{c1, c2, c3}
 }
