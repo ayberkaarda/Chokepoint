@@ -420,6 +420,11 @@ func (c *Config) UpstreamEndpoints(name string) ([]string, bool) {
 // The message leaves the URL out so the secret is not echoed or logged.
 var errUpstreamCredentials = errors.New("credentials in upstream URLs are not supported (the proxy would not send them): remove the user:password@ part")
 
+// CheckUpstreamURL reports whether raw is acceptable as an upstream base URL:
+// an absolute http(s) URL with a host and without user information. Errors
+// for a URL with user information never quote it.
+func CheckUpstreamURL(raw string) error { return validateURL(raw) }
+
 func validateURL(raw string) error {
 	if hasUserinfo(raw) {
 		return errUpstreamCredentials
@@ -434,11 +439,23 @@ func validateURL(raw string) error {
 	return nil
 }
 
-// hasUserinfo reports whether raw is a URL with user information.
+// hasUserinfo reports whether raw is a URL with user information. A URL that
+// does not parse (a bad escape, a space in the password) is checked by hand:
+// an "@" in the authority, the part after "//" up to the first "/", "?" or
+// "#", counts.
 func hasUserinfo(raw string) bool {
 	if !strings.Contains(raw, "@") {
 		return false
 	}
-	u, err := url.Parse(raw)
-	return err == nil && u.User != nil
+	if u, err := url.Parse(raw); err == nil {
+		return u.User != nil
+	}
+	_, rest, ok := strings.Cut(raw, "//")
+	if !ok {
+		return false
+	}
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	return strings.Contains(rest, "@")
 }

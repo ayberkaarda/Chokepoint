@@ -320,11 +320,8 @@ func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Durati
 
 	var fallbackURL *url.URL
 	if fallback != "" {
-		if fallbackURL, err = url.Parse(fallback); err != nil {
-			return fmt.Errorf("fallback upstream: %w", err)
-		}
-		if (fallbackURL.Scheme != "http" && fallbackURL.Scheme != "https") || fallbackURL.Host == "" {
-			return fmt.Errorf("fallback upstream: want an absolute http(s) URL, got %q", fallback)
+		if fallbackURL, err = parseFallback(fallback); err != nil {
+			return err
 		}
 	}
 
@@ -420,6 +417,16 @@ func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Durati
 		server.New(listen, p.Handler()),
 		server.New(ac.listen, api),
 	)
+}
+
+// parseFallback checks the fallback upstream like an upstream URL in the
+// rules: an absolute http(s) URL without user information (which the proxy
+// would not send). The error does not quote a URL that carries credentials.
+func parseFallback(raw string) (*url.URL, error) {
+	if err := config.CheckUpstreamURL(raw); err != nil {
+		return nil, fmt.Errorf("fallback upstream: %w", err)
+	}
+	return url.Parse(raw)
 }
 
 // checkAdminExposure refuses an admin API without a token on an address other

@@ -310,3 +310,33 @@ func TestFaultFields(t *testing.T) {
 		t.Errorf("faults = %+v", fs)
 	}
 }
+
+// User information is refused even in a URL that does not parse, and the
+// refusal never quotes the URL (it would carry the secret into the answer
+// and the log).
+func TestUnparseableUpstreamWithCredentialsNotEchoed(t *testing.T) {
+	for _, doc := range []string{
+		"upstreams: { a: { url: 'http://svc:s3cret@h:1/%zz' } }",
+		"upstreams: { a: { endpoints: ['http://svc:s3 cret@h:1'] } }",
+		"routes: [{ match: { path_prefix: / }, upstream: 'http://svc:s3cret@h:1/%zz' }]",
+		"routes: [{ match: { path_prefix: / }, upstream: 'http://svc:s3 cret@h:1' }]",
+	} {
+		_, err := Parse(strings.NewReader(doc))
+		if err == nil {
+			t.Errorf("%s: accepted", doc)
+			continue
+		}
+		if !strings.Contains(err.Error(), "credentials in upstream URLs are not supported") || strings.Contains(err.Error(), "s3") {
+			t.Errorf("%s: error %q", doc, err)
+		}
+	}
+}
+
+func TestCheckUpstreamURL(t *testing.T) {
+	if err := CheckUpstreamURL("http://svc:s3cret@h:1"); err == nil || strings.Contains(err.Error(), "s3cret") {
+		t.Errorf("credentials: %v", err)
+	}
+	if err := CheckUpstreamURL("http://h:1/base"); err != nil {
+		t.Errorf("plain URL: %v", err)
+	}
+}

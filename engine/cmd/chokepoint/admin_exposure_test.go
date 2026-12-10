@@ -65,3 +65,33 @@ func TestRunRefusesOpenAdminOnPublicListener(t *testing.T) {
 		t.Fatalf("run with an open admin API on all interfaces: err=%v, want a refusal naming CHOKEPOINT_ADMIN_TOKEN", err)
 	}
 }
+
+// The fallback upstream follows the rules' upstream URL checks: credentials
+// are refused without being echoed.
+func TestFallbackUpstreamRefusesCredentials(t *testing.T) {
+	for _, raw := range []string{"http://user:s3cret@h:1", "http://user:s3cret@h:1/%zz"} {
+		if _, err := parseFallback(raw); err == nil || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s: err=%v, want a refusal without the secret", raw, err)
+		}
+	}
+	if u, err := parseFallback("http://h:1"); err != nil || u.Host != "h:1" {
+		t.Errorf("plain URL: %v %v", u, err)
+	}
+}
+
+func TestRunRefusesFallbackWithCredentials(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
+	done := make(chan error, 1)
+	go func() {
+		done <- run(log, "127.0.0.1:0", "/nonexistent/rules.yaml", "http://user:s3cret@h:1", time.Second, proxy.Options{},
+			redisConfig{}, adminConfig{listen: "127.0.0.1:0"}, captureConfig{})
+	}()
+	select {
+	case err := <-done:
+		if err == nil || strings.Contains(err.Error(), "s3cret") || !strings.Contains(err.Error(), "credentials") {
+			t.Fatalf("err=%v, want a refusal naming credentials without the secret", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("run started with credentials in the fallback upstream")
+	}
+}

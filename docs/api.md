@@ -31,7 +31,7 @@ State-changing endpoints and `/ws` refuse requests whose `Origin` header names a
 
 ### Credentials in upstream URLs
 
-Upstream URLs must not carry user information (`http://user:pass@host`): the proxy does not send it, so a rule set with such a URL (in `upstreams`, `endpoints` or a route's literal `upstream`) is refused with `422` and the problem `credentials in upstream URLs are not supported`, without the URL itself. The rules file is checked the same way at start-up and on `SIGHUP`. Credentials an upstream needs come from the client's own headers, which are forwarded unchanged.
+Upstream URLs must not carry user information (`http://user:pass@host`): the proxy does not send it, so a rule set with such a URL (in `upstreams`, `endpoints` or a route's literal `upstream`) is refused with `422` and the problem `credentials in upstream URLs are not supported`, without the URL itself. The rules file is checked the same way at start-up and on `SIGHUP`, and so is `CHOKEPOINT_FALLBACK_UPSTREAM` (the proxy refuses to start); a URL that does not parse is still recognised as carrying credentials when its authority holds an `@`. Credentials an upstream needs come from the client's own headers, which are forwarded unchanged.
 
 ### Versions and optimistic concurrency
 
