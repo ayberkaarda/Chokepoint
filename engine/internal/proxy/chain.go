@@ -192,6 +192,9 @@ func abortResponse(w http.ResponseWriter) {
 func (p *Proxy) route(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodConnect {
+			if ex := exchangeFrom(r.Context()); ex != nil {
+				ex.local = true
+			}
 			http.Error(w, "CONNECT is not supported", http.StatusMethodNotAllowed)
 			return
 		}
