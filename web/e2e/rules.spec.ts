@@ -24,10 +24,7 @@ test("a rule edit is validated, diffed, applied with If-Match and rolled back", 
 }) => {
   await page.goto("/rules?route=%2Forders");
   await expect(page.locator(".monaco-editor")).toBeVisible();
-  const title = page
-    .getByRole("heading", { level: 2 })
-    .filter({ hasText: /live|→/ })
-    .first();
+  const title = page.getByRole("heading", { level: 2, name: /^v\d+ (live|→ v\d+)$/ });
   await expect(title).toHaveText(/v\d+ live/);
   const live = Number(/v(\d+)/.exec((await title.textContent()) ?? "")?.[1]);
 

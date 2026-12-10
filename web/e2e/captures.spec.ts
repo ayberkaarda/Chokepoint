@@ -34,18 +34,14 @@ test("filter captures, inspect one, edit and replay it, and see the diff", async
   await expect(page.getByRole("heading", { name: "Response diff" })).toBeVisible({
     timeout: 20_000,
   });
-  await expect(page.getByRole("region", { name: "Replay response body" })).toContainText("42");
+  await expect(page.getByRole("region", { name: /^Replay.* response body$/ })).toContainText("42");
 });
 
-test("a malformed filter is reported inline", async ({ page }) => {
+test("a malformed filter is reported inline and cannot be applied", async ({ page }) => {
   await page.goto("/captures");
   const filter = page.getByLabel("Filter", { exact: true });
   await filter.fill("status:>>abc");
-  await page.getByRole("button", { name: "Apply" }).click();
-  await expect(
-    page
-      .getByText(/status/i)
-      .filter({ hasText: /invalid|malformed|not|bad|want/i })
-      .first(),
-  ).toBeVisible();
+  await expect(filter).toHaveAttribute("aria-invalid", "true");
+  await expect(page.locator("#capture-filter-problems")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Apply" })).toBeDisabled();
 });
