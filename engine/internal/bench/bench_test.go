@@ -2,6 +2,7 @@ package bench
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -90,5 +91,22 @@ func TestRunCountsResults(t *testing.T) {
 	r := Run(context.Background(), client, srv.URL, 2, 200*time.Millisecond)
 	if r.RPS <= 0 || r.Errors == 0 {
 		t.Errorf("unexpected %+v", r)
+	}
+}
+
+func TestRunBodyPostsJSON(t *testing.T) {
+	var bad atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" || string(b) != `{"a":1}` {
+			bad.Add(1)
+		}
+	}))
+	defer srv.Close()
+	client := &http.Client{Transport: &http.Transport{}, Timeout: 5 * time.Second}
+	defer client.CloseIdleConnections()
+	r := RunBody(context.Background(), client, srv.URL, 2, 100*time.Millisecond, []byte(`{"a":1}`))
+	if r.Requests == 0 || r.Errors != 0 || bad.Load() != 0 {
+		t.Errorf("result %+v, %d malformed requests", r, bad.Load())
 	}
 }

@@ -52,6 +52,11 @@ The proxy keeps the last 50 versions (`CHOKEPOINT_RULES_HISTORY`) in memory. His
 | `GET /stats/routes/{route}?window=1m` | token | Snapshot of one route |
 | `GET /stats/routes/{route}/series?seconds=60` | token | One point per second for one route |
 | `GET /ws` | token | WebSocket: one statistics frame per second |
+| `GET /captures?q=&limit=&before=` | token | Captured exchanges, newest first, filtered |
+| `GET /captures/{id}` | token | One captured exchange with headers and bodies |
+| `DELETE /captures` | token | Remove every captured exchange |
+| `POST /captures/{id}/replay` | token | Replay a captured request with optional edits; answers the new entry and a diff |
+| `GET /captures/{a}/diff/{b}` | token | Diff of the responses of two captured exchanges |
 
 ### `GET /rules`
 
@@ -163,6 +168,113 @@ A WebSocket that pushes one text frame per second and expects nothing back (a da
 ```
 
 Frames are sent just after each wall-clock second ends (about 50 ms later), so `second` describes the second that has just finished. Each frame is built once and handed to every client without waiting. A client that falls two frames behind is closed with code `1008` (policy violation) instead of slowing the others; a frame that cannot be written within 5 s also ends the connection. At most 32 clients are served at once (`CHOKEPOINT_ADMIN_WS_MAX_CLIENTS`); more get `503`. On shutdown the clients get close code `1001` (going away). Browsers cannot set an `Authorization` header on a WebSocket, so with a token configured a browser reaches `/ws` through a server-side relay such as the dashboard's server.
+
+## Captures
+
+Capture is off unless the proxy runs with `CHOKEPOINT_CAPTURE=true` (the Compose demo turns it on); while it is off every `/captures` endpoint answers `404` with `{"error": "capture is disabled"}`. The capture tap records every exchange that reaches forwarding, after route match, limiter and breaker: a request refused with `429` or `503` by those stages is counted in the statistics but not captured. Each body keeps its first `CHOKEPOINT_CAPTURE_BODY_LIMIT` bytes (default 65536) and records its real size and whether it was cut. The path, the query and the headers of both directions share a budget of `CHOKEPOINT_CAPTURE_HEADER_LIMIT` bytes per exchange (default 16384): the path and the query may use an eighth of it each and are cut beyond that, and headers that do not fit are left out whole, which sets `req_header_truncated` or `resp_header_truncated`. The store keeps the newest `CHOKEPOINT_CAPTURE_CAPACITY` exchanges (default 1000) in memory, so it holds at most capacity × (2 × body limit + header limit) of exchange data, about 144 MiB with the defaults; `CHOKEPOINT_CAPTURE_SQLITE` also writes them to a SQLite file (created with mode 0600). Header values on the redaction list are stored as `[REDACTED]` before anything is stored, so no endpoint can return them: by default `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `Api-Key`, `X-Auth-Token`, `X-Access-Token`, `X-Refresh-Token`, `X-Session-Token`, `X-Csrf-Token`, `X-Xsrf-Token`, `X-Amz-Security-Token`, `X-Goog-Api-Key`, `X-Vault-Token`, `X-Hub-Signature` and `X-Hub-Signature-256` (`CHOKEPOINT_CAPTURE_REDACT`, comma-separated, replaces the list). The values of these query parameters are redacted the same way in the stored query: `access_token`, `refresh_token`, `id_token`, `token`, `api_key`, `apikey`, `key`, `password`, `passwd`, `secret`, `client_secret`, `signature`, `sig`, `x-amz-signature`, `x-amz-security-token`, `x-amz-credential`, `x-goog-signature`, `x-goog-credential`, `session`, `sessionid` and `auth` (`CHOKEPOINT_CAPTURE_REDACT_QUERY` replaces the list). The query strings of `Referer`, `Location` and `Content-Location` values get the same query redaction. The header budget is measured after redaction, so a large redacted cookie or token costs only the marker. Bodies and paths are not redacted. A WebSocket handshake is one entry with status `101`, recorded as soon as the `101` has been relayed, with the time to upgrade as its duration; the tunnel's lifetime and bytes are not recorded. Paths are stored in their escaped form. Design: [ADR-0005](adr/0005-capture-and-replay.md).
+
+### `GET /captures?q=<filter>&limit=100&before=<id>`
+
+Summaries, newest first. `limit` is 1 to 1000 (default 100). `before` continues a listing: pass the `next_before` of the previous page. `stored` is the number of exchanges in the store, and `store` the store's counters: `len`, `capacity`, `dropped` (entries the SQLite writer refused because it was closing), `skipped` (entries the SQLite queue replaced with newer ones before a flush: the queue holds max(1024, capacity) entries and is written once per second, so the skipped ones are entries the ring has evicted too), `write_errors` (entries lost because a SQLite write failed; the proxy also logs it), `last_error` and `persistent`.
+
+Matching a filter has a time budget of 250 ms per request; the store is never locked while a filter runs, so a listing cannot hold up the data plane. When the budget runs out before the page is full the answer has `"partial": true` and `next_before` names the last entry examined: ask again with `before=<next_before>` to continue with older entries.
+
+`q` is a filter: terms separated by spaces, all of which must match (an empty filter matches everything):
+
+| Term | Matches |
+|---|---|
+| `route:/orders` | Route label, exact; `*` matches any run of characters |
+| `path:/orders/*` | Request path, exact; `*` allowed |
+| `method:POST`, `method:GET,POST` | Request method, case-insensitive; any of several |
+| `host:api.local`, `upstream:healthy` | Request host or upstream name, case-insensitive; `*` allowed |
+| `status:503`, `status:5xx`, `status:>=400` | Exact status, a status class, or a comparison (`>`, `>=`, `<`, `<=`) |
+| `latency:>300ms`, `latency:>=1s` | Duration comparison; a bare number is milliseconds |
+| `timeout`, `"order 42"` | Free text: case-insensitive substring of the path, query or either body; quote text with spaces or a colon (`\"` and `\\` escape inside quotes) |
+| `-status:2xx` | A leading `-` negates any term |
+
+A filter is at most 1024 bytes and 32 terms.
+
+```json
+{"captures": [{"id": "18a2b3c4d5e6f708", "time": "2026-12-10T10:15:02.123456789Z", "route": "/orders", "method": "POST", "host": "localhost:8080", "path": "/orders", "status": 200, "duration_ms": 1.84, "req_size": 46, "resp_size": 131, "req_truncated": false, "resp_truncated": false}], "count": 1, "stored": 214, "next_before": "…"}
+```
+
+A filter that does not parse answers `400` with the reason in `details`.
+
+### `GET /captures/{id}`
+
+One exchange. IDs are 16 hex digits that sort in capture order. A body is a string when it is UTF-8 text and otherwise base64 with `"req_body_encoding": "base64"` (or `resp_body_encoding`) next to it. `req_size` and `resp_size` are the body sizes seen; `req_truncated` and `resp_truncated` say whether the stored body is not the whole body: it was cut at the body limit or, for a request, the upstream answered before the proxy had read the body to its end (then `req_size` counts what was read). `req_header_truncated` and `resp_header_truncated` (present when true) say that the header budget cut the path, the query or a header. Request headers are the client's, before hop-by-hop removal and `X-Forwarded-*`. `upstream` is the upstream's name from the rules (for a route with a literal URL, its scheme and host); `error` says why forwarding failed, when it did, next to the status the client got (`502`, `504`, or `499` when the client left). `replay_of` names the entry a replay was made from. Unknown IDs answer `404`.
+
+```json
+{
+  "id": "18a2b3c4d5e6f708", "time": "2026-12-10T10:15:02.123456789Z", "route": "/orders", "method": "POST",
+  "host": "localhost:8080", "path": "/orders", "upstream": "healthy",
+  "req_header": {"Authorization": ["[REDACTED]"], "Content-Type": ["application/json"]},
+  "req_body": "{\"item\":\"widget\",\"qty\":2}", "req_truncated": false, "req_size": 28,
+  "status": 200, "resp_header": {"Content-Type": ["application/json"]},
+  "resp_body": "{…}", "resp_truncated": false, "resp_size": 131, "duration_ms": 1.84
+}
+```
+
+### `DELETE /captures`
+
+Removes every stored exchange (also from the SQLite file) and answers `{"cleared": 214}`. A state-changing endpoint: foreign browser origins get `403`.
+
+### `POST /captures/{id}/replay`
+
+Sends the captured request again, optionally edited, and answers the new entry and the diff of its response against the original. The body is optional; every field of it is optional too, and an absent field keeps the captured value:
+
+```json
+{
+  "method": "PUT",
+  "path": "/orders/7",
+  "query": "verbose=1",
+  "headers": {"set": {"Authorization": "Bearer …", "X-Trace": "1"}, "remove": ["X-Debug"]},
+  "body": {"item": "widget", "qty": 5}
+}
+```
+
+- `body` replaces the request body: a JSON string is sent as its text (`"body": "a=1&b=2"`, and `""` sends no body), any other JSON value as its JSON encoding. An absent `body` and `"body": null` keep the captured body. `Content-Length` is computed.
+- Each header name may appear once in `headers.set` (names are case-insensitive; `422` otherwise).
+- **Where a replay goes.** The request is built in-process and passed to the proxy's own handler, through the whole chain: the routing table in force picks the route and upstream for the method and path, and limits, breaker and faults apply as to live traffic. There is no way to name a target: `path` must be an origin-form path starting with a single `/` (absolute URLs, `//host…`, `?`, `#` and control characters are refused; send the query in `query`), and `Host` cannot be set. Framing and connection headers (`Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `Te`, `Trailer`, `Keep-Alive`, `Expect`) and forwarding headers (`Forwarded`, `X-Forwarded-*`, which would let an edit spoof the client address to the upstream and to an IP-keyed limit) cannot be set either. The same headers are dropped from the captured request and set again by the proxy where it sets them, so a replayed WebSocket handshake is a plain request and a captured `Expect: 100-continue` does not delay the replay. `CONNECT` is refused.
+- **Redacted values.** Their real values were never stored, so they cannot be replayed: redacted headers are left out and listed in `dropped_headers`, redacted query parameters are left out and listed in `dropped_query`. Supply a value under `headers.set`, or the whole query in `query`, to send one. The answer never contains redacted values, supplied ones included: the new entry is redacted like live traffic.
+- A request whose captured body is incomplete (`req_truncated`) needs a `body` in the edits, and one whose path, query or headers were cut by the header budget (`req_header_truncated`) cannot be replayed at all (`422` either way): the stored copy is not the request that was sent.
+
+The replay is recorded as a new entry with `replay_of` set. When an earlier stage answers first (an unknown path, a `429`, an open breaker) the entry is recorded all the same, with that answer.
+
+```json
+{
+  "entry": {"id": "18a2b3c4d5e6f9a0", "route": "/orders", "method": "POST", "path": "/orders", "status": 200, "duration_ms": 1.6, "replay_of": "18a2b3c4d5e6f708", "…": "…"},
+  "replay_of": "…",
+  "dropped_headers": ["Authorization"],
+  "dropped_query": null,
+  "diff": {
+    "equal": false,
+    "body": {"kind": "json", "equal": false, "from_size": 131, "to_size": 131,
+             "changes": [{"op": "change", "path": "/echo/qty", "from": 2, "to": 5}]}
+  }
+}
+```
+
+| Status | Meaning |
+|---|---|
+| `200` | Replayed (whatever the replay's own status); the body is as above |
+| `400` | The edits are not a JSON object of the fields above (unknown fields are refused) |
+| `404` | No such capture, or capture is disabled |
+| `413` | Edits larger than 1 MiB |
+| `422` | The edits are invalid (path, query, method or header problems, a header set twice, a truncated body without a replacement) or the captured request line or headers were cut; `details` lists every problem |
+| `429` | Four replays are already running; `Retry-After: 1` |
+
+Each replay is bounded by 30 s. A state-changing endpoint: foreign browser origins get `403`.
+
+### `GET /captures/{a}/diff/{b}`
+
+The diff of two entries' responses, from `a` to `b`: `{"from": "a", "to": "b", "diff": {…}}`, with `diff` as in the replay answer. Its fields:
+
+- `equal`: status, headers and body are all equal.
+- `status`: `{"from": 200, "to": 503}`, present when the statuses differ.
+- `headers`: one `{"name", "from", "to"}` per response header whose values differ (`Date` is ignored); `from` or `to` is absent when the header is missing on that side.
+- `body`: `kind` is `json` when both bodies are JSON documents, `text` for other UTF-8 text and `binary` otherwise (then only `equal` and the sizes). A JSON diff lists `changes`, each an `op` (`add`, `remove`, `change`), a JSON pointer `path` (RFC 6901; `""` is the whole document; arrays are compared by index) and the `from` and `to` values. A text diff lists `lines`, each `{"op": "equal" | "add" | "remove", "text"}` with three unchanged lines of context around each change and `{"op": "skip", "count": n}` for the unchanged lines left out. The work is bounded: each body is compared on its first 256 KiB, a JSON diff descends 32 levels (a deeper difference is one change of the whole subtree) and reports at most 200 changes, a text diff at most 400 lines, and when two long texts have little in common the differing middle is shown as removed and added as a whole (`"approximate": true`). `truncated` is set when any of these caps cut the result.
+- `body_truncated`: either stored body was cut by the capture body limit, so the body diff covers the stored part only.
 
 ## Reloading from the rules file
 

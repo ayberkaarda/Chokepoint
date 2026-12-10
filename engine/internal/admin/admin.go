@@ -1,6 +1,7 @@
 // Package admin serves the control-plane API: the versioned rule set (read,
-// replace, validate, history, rollback), per-route statistics and a
-// WebSocket stream of one statistics frame per second. See docs/api.md.
+// replace, validate, history, rollback), per-route statistics, a WebSocket
+// stream of one statistics frame per second, and the capture explorer
+// (list, inspect, replay with edits, diff). See docs/api.md.
 package admin
 
 import (
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ayberkaarda/chokepoint/engine/internal/capture"
 	"github.com/ayberkaarda/chokepoint/engine/internal/rules"
 	"github.com/ayberkaarda/chokepoint/engine/internal/stats"
 )
@@ -61,7 +63,25 @@ type Options struct {
 	// Unmatched is the stats label of requests no route matched; it is listed
 	// next to the routes in force when it has data.
 	Unmatched string
-	Log       *slog.Logger
+	// Captures is the capture store behind /captures; nil answers 404 there.
+	Captures *capture.Store
+	// Replay is the data-plane handler replays are sent through: the proxy's
+	// own, so a replay can only reach an upstream of the routing table.
+	Replay http.Handler
+	// ReplayBodyLimit caps the response body a replay keeps when an early
+	// stage answers before the capture stage (DefaultMaxEditBody when zero).
+	ReplayBodyLimit int
+	// MaxEditBody caps a replay request's edits (DefaultMaxEditBody when zero).
+	MaxEditBody int64
+	// MaxReplays caps concurrent replays; more get 429 (DefaultMaxReplays
+	// when zero).
+	MaxReplays int
+	// ReplayTimeout bounds one replay (DefaultReplayTimeout when zero).
+	ReplayTimeout time.Duration
+	// ListBudget bounds the time one GET /captures may spend matching its
+	// filter (DefaultListBudget when zero); past it the page is partial.
+	ListBudget time.Duration
+	Log        *slog.Logger
 }
 
 // API is the admin HTTP handler. It implements Drain (see server.Drainer) so
@@ -74,6 +94,8 @@ type API struct {
 	token [sha256.Size]byte
 	mux   *http.ServeMux
 	hub   *hub
+	// replays holds one token per running replay.
+	replays chan struct{}
 	// parseMu lets one rules document be decoded at a time.
 	parseMu sync.Mutex
 }
@@ -98,7 +120,22 @@ func New(store *rules.Store, st *stats.Engine, opts Options) *API {
 	if len(opts.Hosts) == 0 {
 		opts.Hosts = DefaultHosts
 	}
-	a := &API{store: store, stats: st, opts: opts, mux: http.NewServeMux()}
+	if opts.ReplayBodyLimit <= 0 {
+		opts.ReplayBodyLimit = DefaultMaxEditBody
+	}
+	if opts.MaxEditBody <= 0 {
+		opts.MaxEditBody = DefaultMaxEditBody
+	}
+	if opts.MaxReplays <= 0 {
+		opts.MaxReplays = DefaultMaxReplays
+	}
+	if opts.ReplayTimeout <= 0 {
+		opts.ReplayTimeout = DefaultReplayTimeout
+	}
+	if opts.ListBudget <= 0 {
+		opts.ListBudget = DefaultListBudget
+	}
+	a := &API{store: store, stats: st, opts: opts, mux: http.NewServeMux(), replays: make(chan struct{}, opts.MaxReplays)}
 	if opts.Token != "" {
 		a.token = sha256.Sum256([]byte(opts.Token))
 	}
@@ -119,6 +156,7 @@ func New(store *rules.Store, st *stats.Engine, opts Options) *API {
 	open("GET /stats/routes/{route}", a.routeStats)
 	open("GET /stats/routes/{route}/series", a.routeSeries)
 	guarded("GET /ws", a.serveWS)
+	a.captureRoutes()
 	a.mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 	})

@@ -173,6 +173,13 @@ services:
       # Empty leaves them open; the admin port is published on loopback only.
       CHOKEPOINT_ADMIN_TOKEN: ${CHOKEPOINT_ADMIN_TOKEN:-}
       REDIS_ADDR: redis:6379
+      # Capture explorer and replay: on for the demo, in memory only (a
+      # bounded ring; restarts clear it). CHOKEPOINT_CAPTURE=false turns it
+      # off. To persist captures in SQLite add
+      # -f deploy/docker-compose.capture-sqlite.yml.
+      CHOKEPOINT_CAPTURE: ${CHOKEPOINT_CAPTURE:-true}
+      CHOKEPOINT_CAPTURE_CAPACITY: ${CHOKEPOINT_CAPTURE_CAPACITY:-1000}
+      CHOKEPOINT_CAPTURE_BODY_LIMIT: ${CHOKEPOINT_CAPTURE_BODY_LIMIT:-65536}
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_SERVICE_NAME: chokepoint-proxy
     volumes:

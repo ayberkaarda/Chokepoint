@@ -1,0 +1,13 @@
+# Optional: persist captured exchanges in SQLite across proxy restarts.
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.capture-sqlite.yml up -d
+# The file lives in a named volume; remove it with "down -v".
+services:
+  proxy:
+    environment:
+      CHOKEPOINT_CAPTURE: "true"
+      CHOKEPOINT_CAPTURE_SQLITE: /var/lib/chokepoint/captures.db
+    volumes:
+      - captures:/var/lib/chokepoint
+
+volumes:
+  captures:

@@ -13,7 +13,7 @@
 
 </div>
 
-> **Yayın öncesi.** P0 (iskelet), P1 (iletim çekirdeği), P2 (sınırlayıcılar ve devre kesici) ve P3 (istatistik ve yönetim) fazları tamamlandı: Go modülü, Next.js pano kabuğu, demo upstream servisleri ve gözlemlenebilirlik yığınıyla Docker Compose ortamı, CI, vekilin yönlendirme, upstream havuzları, zaman aşımları, akış, WebSocket geçişi ve düzgün kapanış içeren kendi iletim döngüsü, rota başına hız sınırlama ve devre kesme, rota başına gecikme istatistikleri ve sürümlü, sıcak yenilenen kurallarıyla yönetim API'si. Aşağıda mod ya da özellik olarak anlatılan geri kalan her şey fazlara göre planlanmıştır ve henüz yazılmadı. Görseller tasarım maketidir. Bkz. [Proje durumu](#proje-durumu).
+> **Yayın öncesi.** P0 (iskelet), P1 (iletim çekirdeği), P2 (sınırlayıcılar ve devre kesici), P3 (istatistik ve yönetim) ve P4 (yakalama ve yeniden oynatma) fazları tamamlandı: Go modülü, Next.js pano kabuğu, demo upstream servisleri ve gözlemlenebilirlik yığınıyla Docker Compose ortamı, CI, vekilin yönlendirme, upstream havuzları, zaman aşımları, akış, WebSocket geçişi ve düzgün kapanış içeren kendi iletim döngüsü, rota başına hız sınırlama ve devre kesme, rota başına gecikme istatistikleri, sürümlü, sıcak yenilenen kurallarıyla yönetim API'si ve süzme, düzenleyip yeniden oynatma ve yanıt farkıyla yakalama. Aşağıda mod ya da özellik olarak anlatılan geri kalan her şey fazlara göre planlanmıştır ve henüz yazılmadı. Görseller tasarım maketidir. Bkz. [Proje durumu](#proje-durumu).
 
 **Göz atmaya değer:**
 
@@ -30,10 +30,10 @@ Kayıt P6'da gelecek.
 
 ## Özellikler
 
-Üç mod da tek bir vekil çekirdeğini ve tek bir panoyu paylaşır. Altlarındaki iletim çekirdeği yazıldı (P1); ağ geçidi özellikleri yazıldı (P2, P3), diğer modlar planlanmıştır, henüz yazılmadı; her parçayı hangi fazın getireceği [Proje durumu](#proje-durumu) bölümünde yazıyor.
+Üç mod da tek bir vekil çekirdeğini ve tek bir panoyu paylaşır. Altlarındaki iletim çekirdeği yazıldı (P1); ağ geçidi özellikleri (P2, P3) ve inceleme modu (P4) yazıldı, kaos/yük modu planlanmıştır, henüz yazılmadı; her parçayı hangi fazın getireceği [Proje durumu](#proje-durumu) bölümünde yazıyor.
 
 - **Ağ geçidi (Gateway) modu.** Yazıldı: yol segmenti sınırlarında eşleşen en uzun önekle yönlendirme (`/orders`, `/orders/1` ile eşleşir, `/orderszzz` ile eşleşmez) ve isteğe bağlı metotlar, bir upstream'in uç noktaları arasında sıralı dağıtım (round-robin), rota başına upstream hareketsizlik zaman aşımı (`504`) ve istek gövdesi boşta kalma zaman aşımı (`408`), nokta segmentli yolların `400` ile reddi, akış hâlinde ve parçalı (chunked) yanıtlar, WebSocket geçişi ve kapanışta düzgün boşaltma; kilitsiz yerel token bucket ya da tüm kopyaların paylaştığı Redis kayan penceresiyle, rota, istemci IP'si ya da başlık başına anahtarlanan hız sınırlama (`Retry-After` ve `X-RateLimit-*` ile `429`; Redis erişilemezse her kopya sınırı kendi içinde uygular); rota başına devre kesici (kapalı, açık, deneme kotalı yarı açık; açıkken `Retry-After` ile `503`, upstream'e gidilmez). Rota başına canlı istatistikler (istek hızı, 5xx oranı, saniyelik histogramlardan p50/p95/p99) REST ve saniyede bir çerçeve gönderen WebSocket üzerinden; yönetim API'siyle yeniden başlatmadan ve hiçbir isteği düşürmeden çalışma anında değiştirilen, geçmişi, geri alması ve iyimser eşzamanlılık denetimi olan sürümlü kurallar ([API](docs/api.md)).
-- **İnceleme (Inspect) modu.** İstek/yanıt çiftlerinin yakalanması, canlı akış üzerinde süzgeç (rota, durum, eşiğin üstünde gecikme, metin araması), yakalanan bir isteğin düzenlenip yeniden oynatılması ve iki yanıtın JSON farkı.
+- **İnceleme (Inspect) modu.** Yazıldı: istek/yanıt çiftlerinin yakalanması (sınırlı bellek içi halka, isteğe bağlı SQLite, sınırlanmış gövdeler, maskelenen kimlik bilgisi başlıkları, akış davranışı değişmeden), yakalananlar üzerinde bir süzgeç dili (rota, yol, metot, ana makine, upstream, durum ya da durum sınıfı, eşiğin üstünde gecikme, metin araması, olumsuzlama), yakalanan bir isteğin vekilin kendi zinciri üzerinden düzenlenip yeniden oynatılması (metot, yol, sorgu, başlıklar, gövde) ve iki yanıtın farkı: durum, başlıklar ve gövde için JSON işaretçisi yollarıyla yapısal JSON farkı ya da satır farkı ([API](docs/api.md#captures), [ADR-0005](docs/adr/0005-capture-and-replay.md)).
 - **Kaos/Yük (Chaos/Load) modu.** Kurala bağlı hata enjeksiyonu (gecikme, hata durumu, bağlantı düşürme; her biri bir olasılıkla), açık ve kapalı modeller ve rampalarla bir hedefe yük koşuları, ve istek hızını, hata oranını ve zaman içindeki gecikme dağılımını gösteren, p99'un SLO'yu aştığı noktayı işaretleyen bir koşu raporu.
 
 ## Mimari
@@ -201,7 +201,7 @@ docker build -t chokepoint-engine engine
 docker build -t chokepoint-web web
 ```
 
-Vekil ayarlarını bayraklardan ya da ortam değişkenlerinden okur: `CHOKEPOINT_LISTEN` (`:8080`), `CHOKEPOINT_ADMIN_LISTEN` (`:8081`), `CHOKEPOINT_CONFIG` (kural dosyası; varsayılanı `/etc/chokepoint/rules.yaml`, Compose `deploy/chokepoint/rules.yaml` dosyasını buraya bağlar), `CHOKEPOINT_FALLBACK_UPSTREAM`, `REDIS_ADDR`, `OTEL_EXPORTER_OTLP_ENDPOINT` ve `OTEL_SERVICE_NAME`. `OTEL_EXPORTER_OTLP_ENDPOINT` boşsa telemetri gönderimi kapalıdır. Pano yönetim API'sine `CHOKEPOINT_ADMIN_URL` üzerinden ulaşır. `CHOKEPOINT_ADMIN_TOKEN` (yalnızca ortam değişkeni; Compose bunu vekile ve panoya geçirir) tanımlıysa yönetim API'sinin `/healthz` dışındaki tüm uç noktaları bearer token ister; yönetim API'si yalnızca `CHOKEPOINT_ADMIN_HOSTS` içindeki ana makine adlarına yanıt verir (varsayılan `localhost`, `127.0.0.1`, `::1` ve `proxy`); `CHOKEPOINT_RULES_HISTORY`, `CHOKEPOINT_ADMIN_WS_MAX_CLIENTS` ve `CHOKEPOINT_ADMIN_ORIGINS` kural geçmişini, WebSocket istemci sınırını ve izin verilen tarayıcı kökenlerini ayarlar ([API](docs/api.md)). `SIGHUP` kural dosyasını yeniden okur.
+Vekil ayarlarını bayraklardan ya da ortam değişkenlerinden okur: `CHOKEPOINT_LISTEN` (`:8080`), `CHOKEPOINT_ADMIN_LISTEN` (`:8081`), `CHOKEPOINT_CONFIG` (kural dosyası; varsayılanı `/etc/chokepoint/rules.yaml`, Compose `deploy/chokepoint/rules.yaml` dosyasını buraya bağlar), `CHOKEPOINT_FALLBACK_UPSTREAM`, `REDIS_ADDR`, `OTEL_EXPORTER_OTLP_ENDPOINT` ve `OTEL_SERVICE_NAME`. `OTEL_EXPORTER_OTLP_ENDPOINT` boşsa telemetri gönderimi kapalıdır. Pano yönetim API'sine `CHOKEPOINT_ADMIN_URL` üzerinden ulaşır. `CHOKEPOINT_ADMIN_TOKEN` (yalnızca ortam değişkeni; Compose bunu vekile ve panoya geçirir) tanımlıysa yönetim API'sinin `/healthz` dışındaki tüm uç noktaları bearer token ister; yönetim API'si yalnızca `CHOKEPOINT_ADMIN_HOSTS` içindeki ana makine adlarına yanıt verir (varsayılan `localhost`, `127.0.0.1`, `::1` ve `proxy`); `CHOKEPOINT_RULES_HISTORY`, `CHOKEPOINT_ADMIN_WS_MAX_CLIENTS` ve `CHOKEPOINT_ADMIN_ORIGINS` kural geçmişini, WebSocket istemci sınırını ve izin verilen tarayıcı kökenlerini ayarlar ([API](docs/api.md)). `CHOKEPOINT_CAPTURE` yakalamayı açar (varsayılan kapalı, Compose'da açık), `CHOKEPOINT_CAPTURE_CAPACITY` (1000 alışveriş) ve `CHOKEPOINT_CAPTURE_BODY_LIMIT` (gövde başına 65536 bayt) onu sınırlar, `CHOKEPOINT_CAPTURE_SQLITE` yakalamaların kalıcı tutulacağı SQLite dosyasını belirtir (boşsa yalnızca bellekte; Compose'da `-f deploy/docker-compose.capture-sqlite.yml` ekleyin), `CHOKEPOINT_CAPTURE_HEADER_LIMIT` (alışveriş başına yol, sorgu ve başlıklar için 16384 bayt) onu ayrıca sınırlar, `CHOKEPOINT_CAPTURE_REDACT` ve `CHOKEPOINT_CAPTURE_REDACT_QUERY` maskelenen başlık ve sorgu parametresi listelerinin yerine geçer. Yakalama açıkken yönetim token'ı yoksa (Compose demosundaki gibi) yönetim adresine ulaşabilen her şey (ana makinede loopback, Compose ağında `proxy:8081`) yakalamaları okuyabilir: trafik önemliyse `CHOKEPOINT_ADMIN_TOKEN` tanımlayın. `SIGHUP` kural dosyasını yeniden okur.
 
 ## Testler ve kalite kapıları
 
@@ -243,6 +243,8 @@ P2 kopyalar arası sınırlayıcı doğruluğu, 2026-12-10 tarihinde [`scripts/b
 
 P3 yük altında sıcak yenileme, 2026-12-10 tarihinde [`scripts/bench-p3-reload.sh`](scripts/bench-p3-reload.sh) ile ölçüldü: tek bir rotaya 40 sn boyunca saniyede 2000 isteklik açık model yük gönderilirken kural seti her 250 ms'de `PUT /rules` ile değiştirildi (159 değişiklik: sınırlayıcı, devre kesici, zaman aşımı ve upstream değişimleri, eklenip kaldırılan bir rota); upstream hiçbir zaman 5xx döndürmez. 80.000 isteğin tamamı 200 aldı: vekilden **0 adet 5xx** (kapı: sıfır, **GEÇTİ**); her 20 ms'de bir değişiklikle (1999 değişiklik) yapılan zorlama koşusu da aynı sonucu verdi. Tam tablo: [docs/benchmarks/p3-hot-reload.md](docs/benchmarks/p3-hot-reload.md); tasarım: [ADR-0004](docs/adr/0004-versioned-rules-hot-reload.md).
 
+P4 yakalama ek yükü, 2026-12-10 tarihinde [`scripts/bench-p4-capture.sh`](scripts/bench-p4-capture.sh) ile ölçüldü: P1 eşiğinde (GET, 2 ms upstream, 64 bağlantı) her istek yakalanırken doğrudan erişime göre verim kaybı bellekte **%12.8**, SQLite ile %12.5 (sınır %15, **GEÇTİ**), yakalama kapalıyken %12.1. Geri yansıtılan 2 KiB'lık JSON POST gövdesiyle (raporlanır, eşik uygulanmaz) vekil yakalamasız %17.0'de, yakalamayla %17.9 (bellek) ve %19.3 (SQLite): yakalama iki gövde kopyası için bir ila iki puan ekliyor. Tam tablo: [docs/benchmarks/p4-capture-overhead.md](docs/benchmarks/p4-capture-overhead.md); tasarım: [ADR-0005](docs/adr/0005-capture-and-replay.md).
+
 ## Proje durumu
 
 | Faz | Kapsam | Durum |
@@ -251,7 +253,7 @@ P3 yük altında sıcak yenileme, 2026-12-10 tarihinde [`scripts/bench-p3-reload
 | P1 | İletim çekirdeği: dinleyici, yönlendirici, upstream havuzu, zaman aşımları, akış, başlık hijyeni, düzgün kapanış | Tamamlandı |
 | P2 | Sınırlayıcılar ve devre kesici: token bucket, Redis kayan pencere, devre kesici, özellik tabanlı testler | Tamamlandı |
 | P3 | İstatistik ve yönetim: rota başına istatistik motoru, yönetim REST ve WebSocket, sıcak yenilemeli sürümlü kurallar | Tamamlandı |
-| P4 | Yakalama ve yeniden oynatma: yakalama halkası, süzgeçler, düzenleyip yeniden oynatma, yanıt farkı | Planlandı |
+| P4 | Yakalama ve yeniden oynatma: yakalama halkası, süzgeçler, düzenleyip yeniden oynatma, yanıt farkı | Tamamlandı |
 | P5 | Hata enjeksiyonu ve yük üreteci: gecikme, durum ve düşürme hataları, açık ve kapalı modeller, rampalar, koşu raporları | Planlandı |
 | P6 | Pano ve gözlemlenebilirlik cilası: trafik duvarı, histogramlar, kural düzenleyici, yük koşusu görünümü, vekil üzerinden izler, Grafana panosu, demo kaydı, kıyaslamalar | Planlandı |
 
@@ -259,10 +261,10 @@ Güncel faz, açık pull request, son CI sonucu ve sonraki adım [docs/STATUS.md
 
 ### Bilinen sınırlamalar
 
-- **Henüz hata enjeksiyonu, yakalama ya da yük koşusu yok:** vekil yönlendirir, iletir, hız sınırlar ve devre keser; kurallardaki hata enjeksiyonları okunup doğrulanır ama P5'e kadar uygulanmaz, yakalama ve yük koşuları henüz yok. Kural sürümleri bellekte tutulur: yönetim API'siyle yapılan değişiklikler yeniden başlatmada kaybolur ve tek bir kopyaya uygulanır.
+- **Henüz hata enjeksiyonu ya da yük koşusu yok:** vekil yönlendirir, iletir, hız sınırlar, devre keser ve yakalar; kurallardaki hata enjeksiyonları okunup doğrulanır ama P5'e kadar uygulanmaz, yük koşuları henüz yok. Sınırlayıcının ya da devre kesicinin geri çevirdiği istekler yakalanmaz; maskeleme yalnızca başlıkları kapsar, gövdeleri, yolları ve sorgu dizgelerini kapsamaz. Kural sürümleri bellekte tutulur: yönetim API'siyle yapılan değişiklikler yeniden başlatmada kaybolur ve tek bir kopyaya uygulanır.
 - **Yalnızca HTTP/1.1:** HTTP/2, gRPC ve HTTPS araya girme çekirdek kapsamın dışında.
 - **Ekran görüntüsü değil, maket:** tasarım önizlemesi çalışan panoyu değil, planlanan panoyu gösterir.
-- **Kıyaslamalar iletimi, sınırlayıcı doğruluğunu ve sıcak yenilemeyi kapsıyor:** yük üreteci rakamları P5'te gelecek; rakamlar tek bir geliştirme makinesinden alındı.
+- **Kıyaslamalar iletimi, sınırlayıcı doğruluğunu, sıcak yenilemeyi ve yakalama ek yükünü kapsıyor:** yük üreteci rakamları P5'te gelecek; rakamlar tek bir geliştirme makinesinden alındı.
 
 ## Proje yapısı
 
@@ -284,9 +286,9 @@ Chokepoint/
 | Belge | İçerik |
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Bileşen ve istek akışı diyagramları, paketler, kural modeli, temel mühendislik problemleri |
-| [docs/adr/](docs/adr/) | Mimari karar kayıtları: [0001](docs/adr/0001-own-forwarding-loop.md) `httputil.ReverseProxy` yerine kendi iletim döngüsü, [0002](docs/adr/0002-benchmark-methodology.md) iletim ek yükü için kıyaslama yöntemi, [0003](docs/adr/0003-sliding-window-rate-limit.md) paylaşılan hız sınırları için Redis'te ağırlıklı kayan pencere sayacı, [0004](docs/adr/0004-versioned-rules-hot-reload.md) atomik sıcak yenilemeli sürümlü kurallar |
-| [docs/benchmarks/](docs/benchmarks/) | Kaydedilmiş kıyaslama sonuçları: [P1 iletim](docs/benchmarks/p1-forwarding.md), [P2 sınırlayıcı doğruluğu](docs/benchmarks/p2-limiter-accuracy.md), [P3 sıcak yenileme](docs/benchmarks/p3-hot-reload.md) |
-| [docs/api.md](docs/api.md) | Yönetim API'si: kurallar, sürümler, geri alma, istatistikler, WebSocket akışı, kimlik doğrulama |
+| [docs/adr/](docs/adr/) | Mimari karar kayıtları: [0001](docs/adr/0001-own-forwarding-loop.md) `httputil.ReverseProxy` yerine kendi iletim döngüsü, [0002](docs/adr/0002-benchmark-methodology.md) iletim ek yükü için kıyaslama yöntemi, [0003](docs/adr/0003-sliding-window-rate-limit.md) paylaşılan hız sınırları için Redis'te ağırlıklı kayan pencere sayacı, [0004](docs/adr/0004-versioned-rules-hot-reload.md) atomik sıcak yenilemeli sürümlü kurallar, [0005](docs/adr/0005-capture-and-replay.md) yakalama ve süreç içi yeniden oynatma |
+| [docs/benchmarks/](docs/benchmarks/) | Kaydedilmiş kıyaslama sonuçları: [P1 iletim](docs/benchmarks/p1-forwarding.md), [P2 sınırlayıcı doğruluğu](docs/benchmarks/p2-limiter-accuracy.md), [P3 sıcak yenileme](docs/benchmarks/p3-hot-reload.md), [P4 yakalama ek yükü](docs/benchmarks/p4-capture-overhead.md) |
+| [docs/api.md](docs/api.md) | Yönetim API'si: kurallar, sürümler, geri alma, istatistikler, WebSocket akışı, yakalamalar, yeniden oynatma ve fark, kimlik doğrulama |
 | [docs/STATUS.md](docs/STATUS.md) | Güncel faz, açık pull request, son CI sonucu, sonraki adım |
 
 ## Lisans

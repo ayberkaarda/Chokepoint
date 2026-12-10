@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -38,6 +39,10 @@ type exchange struct {
 	upgraded   bool // the connection was hijacked for a protocol switch (101)
 	clientGone bool // forwarding failed because the client went away
 	local      bool // the proxy refused the request itself (shutting down, no hijack)
+	// Filled by forward for the capture stage.
+	target   *url.URL          // the endpoint the request was sent to
+	err      error             // why forwarding failed, if it did
+	onSwitch func(http.Header) // called with the 101 headers once relayed
 }
 
 type exchangeKey struct{}
@@ -92,6 +97,9 @@ func (p *Proxy) observe(next http.Handler) http.Handler {
 			name = ex.route.Name
 		}
 		elapsed := time.Since(start)
+		if rp := replayFrom(r.Context()); rp != nil {
+			rp.Route = name
+		}
 		switch {
 		case p.metrics == nil:
 		case ex.upgraded:
@@ -166,6 +174,13 @@ func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (ex *exchange) markLocal() {
 	if ex != nil {
 		ex.local = true
+	}
+}
+
+// setError records why forwarding failed.
+func (ex *exchange) setError(err error) {
+	if ex != nil && ex.err == nil {
+		ex.err = err
 	}
 }
 

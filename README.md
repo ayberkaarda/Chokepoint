@@ -13,7 +13,7 @@ English | [Türkçe](README.tr.md)
 
 </div>
 
-> **Pre-release.** Phases P0 (skeleton), P1 (forwarding core), P2 (limiters and breaker) and P3 (stats and admin) are done: the Go module, the Next.js dashboard shell, the Docker Compose stack with demo upstreams and observability, CI, the proxy's own forwarding loop with routing, upstream pools, timeouts, streaming, WebSocket passthrough and graceful shutdown, per-route rate limiting and circuit breaking, per-route latency statistics, and the admin API with versioned, hot-reloaded rules. Everything else described below as a mode or a feature is planned per phase and is not built yet. The images are design mockups. See [Project status](#project-status).
+> **Pre-release.** Phases P0 (skeleton), P1 (forwarding core), P2 (limiters and breaker), P3 (stats and admin) and P4 (capture and replay) are done: the Go module, the Next.js dashboard shell, the Docker Compose stack with demo upstreams and observability, CI, the proxy's own forwarding loop with routing, upstream pools, timeouts, streaming, WebSocket passthrough and graceful shutdown, per-route rate limiting and circuit breaking, per-route latency statistics, the admin API with versioned, hot-reloaded rules, and capture with filtering, edit and replay, and response diffs. Everything else described below as a mode or a feature is planned per phase and is not built yet. The images are design mockups. See [Project status](#project-status).
 
 **Worth a look:**
 
@@ -22,7 +22,7 @@ English | [Türkçe](README.tr.md)
 - **Rules reloaded without dropping a request.** A rule change is validated and compiled into an immutable snapshot that replaces the old one whole behind an `atomic.Pointer`: requests already in flight finish on the version they started with, new requests see the new one.
 - **Percentiles without raw samples.** Each route keeps a ring of one-second histograms that merge into 1-minute and 5-minute windows, so p50/p95/p99 stay cheap at high request rates and the dashboard gets a fresh snapshot every second.
 - **Load numbers that do not lie.** The open-model load generator fires each request at its intended time and measures latency from that intended start, which corrects coordinated omission; a closed model with fixed concurrency and ramp profiles sits next to it.
-- **Captures that do not leak secrets.** The capture tap keeps request/response pairs in a bounded in-memory ring with a body size cap and a redaction list (`Authorization`, `Cookie`) applied before anything is stored.
+- **Captures that do not leak secrets.** The capture tap keeps request/response pairs in a bounded in-memory ring with a body size cap and a redaction list (`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key` and more) applied before anything is stored; a replay always goes through the proxy's own routing table, never to a host the caller names.
 
 ## Demo
 
@@ -30,10 +30,10 @@ The recording arrives in P6.
 
 ## Features
 
-All three modes share one proxy core and one dashboard. The forwarding core under them is built (P1); the gateway features are built (P2, P3), the other modes are planned, not built yet; the phase that delivers each part is listed in [Project status](#project-status).
+All three modes share one proxy core and one dashboard. The forwarding core under them is built (P1); the gateway features (P2, P3) and inspect mode (P4) are built, chaos/load mode is planned, not built yet; the phase that delivers each part is listed in [Project status](#project-status).
 
 - **Gateway mode.** Built: longest-prefix routing matched at path segment boundaries (`/orders` matches `/orders/1`, not `/orderszzz`) with optional methods, round-robin over an upstream's endpoints, per-route upstream inactivity timeout (`504`) and request body idle timeout (`408`), paths with dot segments refused with `400`, streamed and chunked responses, WebSocket passthrough, and graceful drain on shutdown; rate limiting with a lock-free local token bucket or a Redis sliding window shared by all replicas, keyed per route, client IP or header (`429` with `Retry-After` and `X-RateLimit-*`; if Redis is unavailable each replica enforces the limit locally); a circuit breaker per route (closed, open, half-open with a probe quota, `503` with `Retry-After` when open, the upstream not contacted); live per-route statistics (request rate, 5xx rate, p50/p95/p99 from one-second histograms) over REST and a one-frame-per-second WebSocket; versioned rules changed at runtime through the admin API without a restart or a failed request, with history, rollback and optimistic concurrency ([API](docs/api.md)).
-- **Inspect mode.** Capture of request/response pairs, a filter over the live stream (route, status, latency above a threshold, text search), edit and replay of a captured request, and a JSON diff of two responses.
+- **Inspect mode.** Built: capture of request/response pairs (bounded in-memory ring, optional SQLite, capped bodies, redacted credential headers, streaming unchanged), a filter language over the captures (route, path, method, host, upstream, status or status class, latency above a threshold, text search, negation), edit and replay of a captured request through the proxy's own chain (method, path, query, headers, body), and a diff of two responses: status, headers, and the body as a structural JSON diff with JSON-pointer paths or a line diff ([API](docs/api.md#captures), [ADR-0005](docs/adr/0005-capture-and-replay.md)).
 - **Chaos/Load mode.** Fault injection by rule (delay, error status, dropped connection, each with a probability), load runs against a target with open and closed models and ramps, and a run report with request rate, error rate and the latency distribution over time, marking where p99 crosses the SLO.
 
 ## Architecture
@@ -201,7 +201,7 @@ docker build -t chokepoint-engine engine
 docker build -t chokepoint-web web
 ```
 
-The proxy reads its settings from flags or the environment: `CHOKEPOINT_LISTEN` (`:8080`), `CHOKEPOINT_ADMIN_LISTEN` (`:8081`), `CHOKEPOINT_CONFIG` (rules file, default `/etc/chokepoint/rules.yaml`, which is where Compose mounts `deploy/chokepoint/rules.yaml`), `CHOKEPOINT_FALLBACK_UPSTREAM`, `REDIS_ADDR`, `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_SERVICE_NAME`. Telemetry export is off when `OTEL_EXPORTER_OTLP_ENDPOINT` is empty. The dashboard reaches the admin API through `CHOKEPOINT_ADMIN_URL`. `CHOKEPOINT_ADMIN_TOKEN` (environment only; Compose passes it to the proxy and the dashboard) requires a bearer token on every admin API endpoint except `/healthz`; the admin API answers only to the host names in `CHOKEPOINT_ADMIN_HOSTS` (default `localhost`, `127.0.0.1`, `::1` and `proxy`); `CHOKEPOINT_RULES_HISTORY`, `CHOKEPOINT_ADMIN_WS_MAX_CLIENTS` and `CHOKEPOINT_ADMIN_ORIGINS` tune the rule history, the WebSocket client cap and the allowed browser origins ([API](docs/api.md)). `SIGHUP` re-reads the rules file.
+The proxy reads its settings from flags or the environment: `CHOKEPOINT_LISTEN` (`:8080`), `CHOKEPOINT_ADMIN_LISTEN` (`:8081`), `CHOKEPOINT_CONFIG` (rules file, default `/etc/chokepoint/rules.yaml`, which is where Compose mounts `deploy/chokepoint/rules.yaml`), `CHOKEPOINT_FALLBACK_UPSTREAM`, `REDIS_ADDR`, `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_SERVICE_NAME`. Telemetry export is off when `OTEL_EXPORTER_OTLP_ENDPOINT` is empty. The dashboard reaches the admin API through `CHOKEPOINT_ADMIN_URL`. `CHOKEPOINT_ADMIN_TOKEN` (environment only; Compose passes it to the proxy and the dashboard) requires a bearer token on every admin API endpoint except `/healthz`; the admin API answers only to the host names in `CHOKEPOINT_ADMIN_HOSTS` (default `localhost`, `127.0.0.1`, `::1` and `proxy`); `CHOKEPOINT_RULES_HISTORY`, `CHOKEPOINT_ADMIN_WS_MAX_CLIENTS` and `CHOKEPOINT_ADMIN_ORIGINS` tune the rule history, the WebSocket client cap and the allowed browser origins ([API](docs/api.md)). `CHOKEPOINT_CAPTURE` turns capture on (off by default, on in Compose), `CHOKEPOINT_CAPTURE_CAPACITY` (1000 exchanges) and `CHOKEPOINT_CAPTURE_BODY_LIMIT` (65536 bytes per body) bound it, `CHOKEPOINT_CAPTURE_SQLITE` names a SQLite file to persist captures (empty keeps them in memory; in Compose add `-f deploy/docker-compose.capture-sqlite.yml`) `CHOKEPOINT_CAPTURE_HEADER_LIMIT` (16384 bytes of path, query and headers per exchange) bounds it further, and `CHOKEPOINT_CAPTURE_REDACT` and `CHOKEPOINT_CAPTURE_REDACT_QUERY` replace the lists of redacted headers and query parameters. With capture on and no admin token, as in the Compose demo, anything that can reach the admin address (loopback on the host, `proxy:8081` on the Compose network) can read the captures: set `CHOKEPOINT_ADMIN_TOKEN` when the traffic matters. `SIGHUP` re-reads the rules file.
 
 ## Testing and quality gates
 
@@ -243,6 +243,8 @@ P2 limiter accuracy across replicas, recorded on 2026-12-10 with [`scripts/bench
 
 P3 hot reload under load, recorded on 2026-12-10 with [`scripts/bench-p3-reload.sh`](scripts/bench-p3-reload.sh): 2000 req/s of open-model load to one route for 40 s while the rule set is replaced through `PUT /rules` every 250 ms (159 changes: limiter, breaker, timeout and upstream toggles, a route added and removed), against an upstream that never answers 5xx. All 80,000 requests were answered 200: **0 5xx** from the proxy (gate: zero, **PASS**); a stress run with a change every 20 ms (1999 changes) gave the same result. Full table: [docs/benchmarks/p3-hot-reload.md](docs/benchmarks/p3-hot-reload.md); design: [ADR-0004](docs/adr/0004-versioned-rules-hot-reload.md).
 
+P4 capture overhead, recorded on 2026-12-10 with [`scripts/bench-p4-capture.sh`](scripts/bench-p4-capture.sh): the P1 gate (GET, 2 ms upstream, 64 connections) with every request captured costs **12.8%** of direct throughput in memory and 12.5% with SQLite (limit 15%, **PASS**), against 12.1% with capture off. With a 2 KiB JSON POST body echoed back (reported, not gated) the proxy is already at 17.0% without capture and at 17.9% (memory) and 19.3% (SQLite) with it: capture adds one to two points for the two body copies. Full table: [docs/benchmarks/p4-capture-overhead.md](docs/benchmarks/p4-capture-overhead.md); design: [ADR-0005](docs/adr/0005-capture-and-replay.md).
+
 ## Project status
 
 | Phase | Scope | Status |
@@ -251,7 +253,7 @@ P3 hot reload under load, recorded on 2026-12-10 with [`scripts/bench-p3-reload.
 | P1 | Forwarding core: listener, router, upstream pool, timeouts, streaming, header hygiene, graceful shutdown | Done |
 | P2 | Limiters and breaker: token bucket, Redis sliding window, circuit breaker, property tests | Done |
 | P3 | Stats and admin: per-route stats engine, admin REST and WebSocket, versioned rules with hot reload | Done |
-| P4 | Capture and replay: capture ring, filters, edit and replay, response diff | Planned |
+| P4 | Capture and replay: capture ring, filters, edit and replay, response diff | Done |
 | P5 | Fault injection and load generator: delay, status and drop faults, open and closed models, ramps, run reports | Planned |
 | P6 | Dashboard and observability polish: traffic wall, histograms, rule editor, load run view, traces through the proxy, Grafana dashboard, demo recording, benchmarks | Planned |
 
@@ -259,10 +261,10 @@ The current phase, open pull request, last CI result and next step are tracked i
 
 ### Known limitations
 
-- **No faults, capture or load runs yet:** the proxy routes, forwards, rate-limits and breaks circuits; faults in the rules are parsed and validated but not enforced until P5, and capture and load runs do not exist yet. Rule versions live in memory: changes made through the admin API are lost on restart and apply to one replica.
+- **No faults or load runs yet:** the proxy routes, forwards, rate-limits, breaks circuits and captures; faults in the rules are parsed and validated but not enforced until P5, and load runs do not exist yet. Requests refused by the limiter or breaker are not captured, and redaction covers headers only, not bodies, paths or query strings. Rule versions live in memory: changes made through the admin API are lost on restart and apply to one replica.
 - **HTTP/1.1 only:** HTTP/2, gRPC and HTTPS interception are out of the core scope.
 - **Mockups, not screenshots:** the design preview shows the planned dashboard, not the running one.
-- **Benchmarks cover forwarding, limiter accuracy and hot reload:** load generator numbers follow in P5, and the numbers come from one development machine.
+- **Benchmarks cover forwarding, limiter accuracy, hot reload and capture overhead:** load generator numbers follow in P5, and the numbers come from one development machine.
 
 ## Project structure
 
@@ -284,9 +286,9 @@ Chokepoint/
 | Document | Contents |
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Component and request sequence diagrams, packages, rule model, core engineering problems |
-| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-own-forwarding-loop.md) own forwarding loop instead of `httputil.ReverseProxy`, [0002](docs/adr/0002-benchmark-methodology.md) benchmark methodology for forwarding overhead, [0003](docs/adr/0003-sliding-window-rate-limit.md) weighted sliding-window counter in Redis for shared rate limits, [0004](docs/adr/0004-versioned-rules-hot-reload.md) versioned rules with atomic hot reload |
-| [docs/benchmarks/](docs/benchmarks/) | Recorded benchmark results: [P1 forwarding](docs/benchmarks/p1-forwarding.md), [P2 limiter accuracy](docs/benchmarks/p2-limiter-accuracy.md), [P3 hot reload](docs/benchmarks/p3-hot-reload.md) |
-| [docs/api.md](docs/api.md) | Admin API: rules, versions, rollback, statistics, WebSocket stream, authentication |
+| [docs/adr/](docs/adr/) | Architecture decision records: [0001](docs/adr/0001-own-forwarding-loop.md) own forwarding loop instead of `httputil.ReverseProxy`, [0002](docs/adr/0002-benchmark-methodology.md) benchmark methodology for forwarding overhead, [0003](docs/adr/0003-sliding-window-rate-limit.md) weighted sliding-window counter in Redis for shared rate limits, [0004](docs/adr/0004-versioned-rules-hot-reload.md) versioned rules with atomic hot reload, [0005](docs/adr/0005-capture-and-replay.md) capture and in-process replay |
+| [docs/benchmarks/](docs/benchmarks/) | Recorded benchmark results: [P1 forwarding](docs/benchmarks/p1-forwarding.md), [P2 limiter accuracy](docs/benchmarks/p2-limiter-accuracy.md), [P3 hot reload](docs/benchmarks/p3-hot-reload.md), [P4 capture overhead](docs/benchmarks/p4-capture-overhead.md) |
+| [docs/api.md](docs/api.md) | Admin API: rules, versions, rollback, statistics, WebSocket stream, captures, replay and diff, authentication |
 | [docs/STATUS.md](docs/STATUS.md) | Current phase, open pull request, last CI result, next step |
 
 ## License

@@ -42,6 +42,7 @@ func main() {
 	probeURL := flag.String("reload-probe", "", "open-loop mode with -reload-admin: data-plane URL requested after every applied rule change")
 	reloadExpect := flag.String("reload-expect", "", "comma-separated status the probe must return after each -reload-rules document, in order")
 	statsRoute := flag.String("stats-route", "", "open-loop mode with -reload-admin: after the run, read this route's counts from the proxy's own stats")
+	bodySize := flag.Int("body-size", 0, "closed-loop mode: POST a JSON document of about this many bytes instead of GET")
 	seed := flag.Uint64("seed", 0, "open-loop mode: non-zero draws Poisson arrivals from this seed; 0 spaces them evenly")
 	flag.Parse()
 	if *conc < 1 || *dur <= 0 || *warmup < 0 || *warmup >= *dur {
@@ -92,7 +93,7 @@ func main() {
 		return
 	}
 
-	r := bench.Run(context.Background(), client, *url, *conc, *dur)
+	r := bench.RunBody(context.Background(), client, *url, *conc, *dur, jsonBody(*bodySize))
 	if *asJSON {
 		_ = json.NewEncoder(os.Stdout).Encode(r)
 		return
@@ -179,4 +180,14 @@ func runWithReloads(client *http.Client, spec bench.RateSpec, admin string, ever
 		}
 	}
 	_ = json.NewEncoder(os.Stdout).Encode(rep)
+}
+
+// jsonBody returns a JSON object of about n bytes, or nil when n <= 0.
+func jsonBody(n int) []byte {
+	if n <= 0 {
+		return nil
+	}
+	const head, tail = `{"item":"widget","qty":2,"pad":"`, `"}`
+	pad := max(n-len(head)-len(tail), 0)
+	return []byte(head + strings.Repeat("x", pad) + tail)
 }

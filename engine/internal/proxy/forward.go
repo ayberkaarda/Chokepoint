@@ -24,6 +24,9 @@ var hopHeaders = []string{
 // errUpstreamTimeout is the cancellation cause when a route's upstream timeout fires.
 var errUpstreamTimeout = errors.New("upstream timeout")
 
+// errNoUpstream is recorded when the matched route has no usable endpoint.
+var errNoUpstream = errors.New("no upstream")
+
 // NewTransport returns the pooled upstream transport: HTTP/1.1 keep-alive with
 // a deep idle pool per host, bounded dial and TLS handshakes, and a hard
 // ceiling on the wait for response headers (routes set tighter limits).
@@ -38,10 +41,13 @@ func NewTransport() *http.Transport {
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: 5 * time.Minute,
-		ExpectContinueTimeout: time.Second,
-		DisableCompression:    true,
-		WriteBufferSize:       32 << 10,
-		ReadBufferSize:        32 << 10,
+		// The response headers are held in memory (and captured): 1 MiB,
+		// not the 10 MiB default.
+		MaxResponseHeaderBytes: 1 << 20,
+		ExpectContinueTimeout:  time.Second,
+		DisableCompression:     true,
+		WriteBufferSize:        32 << 10,
+		ReadBufferSize:         32 << 10,
 	}
 }
 
@@ -55,9 +61,14 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 	if rt != nil && rt.Pool != nil {
 		target = rt.Pool.Next()
 	}
+	ex := exchangeFrom(r.Context())
 	if target == nil {
+		ex.setError(errNoUpstream)
 		http.Error(w, "no upstream", http.StatusBadGateway)
 		return
+	}
+	if ex != nil {
+		ex.target = target
 	}
 
 	ctx, cancel := context.WithCancelCause(r.Context())
@@ -145,8 +156,9 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	if err := copyResponse(w, resp); err != nil {
+		ex.setError(err)
 		if r.Context().Err() != nil {
-			exchangeFrom(r.Context()).markClientGone()
+			ex.markClientGone()
 		} else {
 			p.log.WarnContext(r.Context(), "copy response", "err", err)
 		}
@@ -159,6 +171,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Proxy) upstreamError(ctx context.Context, w http.ResponseWriter, r *http.Request, body *clientBody, target *url.URL, err error) {
+	exchangeFrom(r.Context()).setError(err)
 	// Failures of the client's own body come first: a stalled body also
 	// cancels the request context (the server treats the read deadline as a
 	// dead connection), and neither case is the upstream's fault.

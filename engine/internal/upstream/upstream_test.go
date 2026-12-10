@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -211,5 +212,27 @@ func TestHealthyFixedLatency(t *testing.T) {
 	opts.Latency = -time.Millisecond
 	if _, err := New(opts); err == nil {
 		t.Error("negative latency accepted")
+	}
+}
+
+func TestEchoesJSONBody(t *testing.T) {
+	h := newService(t, DefaultOptions(ModeHealthy)).Handler()
+	for _, tc := range []struct{ ct, body, want string }{
+		{"application/json", `{"qty":2}`, `{"qty":2}`},
+		{"application/json; charset=utf-8", `[1]`, `[1]`},
+		{"application/json", `{"qty":`, ``},
+		{"text/plain", `{"qty":2}`, ``},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/orders", strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", tc.ct)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var rep reply
+		if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil {
+			t.Fatal(err)
+		}
+		if string(rep.Echo) != tc.want {
+			t.Errorf("%s %s: echo %q, want %q", tc.ct, tc.body, rep.Echo, tc.want)
+		}
 	}
 }
