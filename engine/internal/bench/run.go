@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -12,6 +13,12 @@ import (
 // aggregate. Every request carries a context cancelled when dur elapses, so a
 // hung upstream cannot keep Run alive past the deadline.
 func Run(parent context.Context, client *http.Client, url string, conc int, dur time.Duration) Result {
+	return RunBody(parent, client, url, conc, dur, nil)
+}
+
+// RunBody is Run with requests that POST body as application/json; a nil
+// body sends GET requests without one.
+func RunBody(parent context.Context, client *http.Client, url string, conc int, dur time.Duration, body []byte) Result {
 	ctx, cancel := context.WithTimeout(parent, dur)
 	defer cancel()
 
@@ -25,10 +32,17 @@ func Run(parent context.Context, client *http.Client, url string, conc int, dur 
 			defer wg.Done()
 			for ctx.Err() == nil {
 				t0 := time.Now()
-				req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+				method, rd := http.MethodGet, io.Reader(http.NoBody)
+				if body != nil {
+					method, rd = http.MethodPost, bytes.NewReader(body)
+				}
+				req, err := http.NewRequestWithContext(ctx, method, url, rd)
 				if err != nil {
 					errCounts[i]++
 					continue
+				}
+				if body != nil {
+					req.Header.Set("Content-Type", "application/json")
 				}
 				resp, err := client.Do(req)
 				if err != nil {
