@@ -255,13 +255,23 @@ func (a *API) parseRules(w http.ResponseWriter, body []byte) (*config.Config, *i
 	case err == nil:
 		return cfg, base, true
 	case errors.As(err, &invalid) && invalid.Decode:
-		writeError(w, http.StatusBadRequest, "rules document does not decode as YAML or JSON", invalid.Problems...)
+		writeInvalid(w, http.StatusBadRequest, "rules document does not decode as YAML or JSON", invalid)
 	case errors.As(err, &invalid):
-		writeError(w, http.StatusUnprocessableEntity, "invalid rules", invalid.Problems...)
+		writeInvalid(w, http.StatusUnprocessableEntity, "invalid rules", invalid)
 	default:
 		writeError(w, http.StatusBadRequest, err.Error())
 	}
 	return nil, nil, false
+}
+
+// writeInvalid answers an invalid rules document: every problem in details,
+// and those that concern a known field again in problems with its path.
+func writeInvalid(w http.ResponseWriter, code int, msg string, invalid *rules.InvalidError) {
+	body := errorBody{Error: msg, Details: invalid.Problems}
+	for _, p := range invalid.Located {
+		body.Problems = append(body.Problems, fieldProblem{Path: p.Path, Message: p.Message})
+	}
+	writeJSON(w, code, body)
 }
 
 // ifMatch parses If-Match: "<n>", the strong entity tag of GET /rules (a
