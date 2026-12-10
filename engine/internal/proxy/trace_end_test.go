@@ -151,7 +151,7 @@ func TestClientSpanNameHasNoCredentials(t *testing.T) {
 			t.Errorf("span name %q carries credentials", s.Name())
 		}
 		for _, kv := range s.Attributes() {
-			if strings.Contains(kv.Value.Emit(), "s3cr3t") {
+			if strings.Contains(kv.Value.String(), "s3cr3t") {
 				t.Errorf("attribute %s carries credentials", kv.Key)
 			}
 		}
