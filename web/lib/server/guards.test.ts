@@ -6,6 +6,7 @@ import {
   checkJsonContentType,
   checkReadSite,
   checkSameOrigin,
+  exposureProblem,
   hostAllowed,
   hostName,
 } from "./guards";
@@ -191,5 +192,23 @@ describe("read check", () => {
     }
     expect(checkReadSite(h({ host: "dash.example" })).ok).toBe(false);
     expect(checkReadSite(h({})).ok).toBe(false);
+  });
+});
+
+describe("exposure check", () => {
+  it("names the problem when bound beyond loopback with nothing configured", () => {
+    expect(exposureProblem({ HOSTNAME: "0.0.0.0" })).toMatch(/0\.0\.0\.0/);
+    expect(exposureProblem({})).toMatch(/0\.0\.0\.0/);
+    expect(exposureProblem({ HOSTNAME: "0.0.0.0", CHOKEPOINT_WEB_HOSTS: "*" })).toBeDefined();
+    expect(exposureProblem({ HOSTNAME: "127.0.0.1" })).toBeUndefined();
+    expect(
+      exposureProblem({ HOSTNAME: "0.0.0.0", CHOKEPOINT_WEB_HOSTS: "dash.lab" }),
+    ).toBeUndefined();
+    expect(
+      exposureProblem({ HOSTNAME: "::", CHOKEPOINT_WEB_ORIGINS: "https://dash.lab" }),
+    ).toBeUndefined();
+    expect(
+      exposureProblem({ HOSTNAME: "0.0.0.0", CHOKEPOINT_WEB_IN_CONTAINER: "1" }),
+    ).toBeUndefined();
   });
 });

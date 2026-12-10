@@ -1,4 +1,5 @@
 import "server-only";
+import { exposureProblem } from "./guards";
 
 // Server-side access to the admin API. The bearer token lives only in the
 // server's environment and is added here; nothing in this module is ever
@@ -12,9 +13,25 @@ export function adminWsUrl(): string {
   return adminBase().replace(/^http/, "ws") + "/ws";
 }
 
+let warned = false;
+
+/**
+ * The token header, unless the dashboard is reachable from the network with
+ * no host names configured (see exposureProblem): then nothing, with one
+ * error in the log saying why.
+ */
 export function authHeaders(): Record<string, string> {
   const token = process.env.CHOKEPOINT_ADMIN_TOKEN;
-  return token ? { Authorization: `Bearer ${token}` } : {};
+  if (!token) return {};
+  const problem = exposureProblem();
+  if (problem) {
+    if (!warned) {
+      warned = true;
+      console.error(`chokepoint-web: ${problem}`);
+    }
+    return {};
+  }
+  return { Authorization: `Bearer ${token}` };
 }
 
 export async function adminFetch(path: string, init: RequestInit = {}): Promise<Response> {
