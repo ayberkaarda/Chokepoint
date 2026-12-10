@@ -186,10 +186,15 @@ func abortResponse(w http.ResponseWriter) {
 	panic(http.ErrAbortHandler)
 }
 
-// route matches the request against the table in force. It answers 400 for
-// paths with dot segments and 404 when nothing (not even a fallback) applies.
+// route matches the request against the table in force. It answers 405 for
+// CONNECT (the proxy does not tunnel), 400 for paths with dot segments (see
+// hasDotSegment) and 404 when nothing (not even a fallback) applies.
 func (p *Proxy) route(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			http.Error(w, "CONNECT is not supported", http.StatusMethodNotAllowed)
+			return
+		}
 		if hasDotSegment(r.URL.EscapedPath()) {
 			http.Error(w, "invalid path", http.StatusBadRequest)
 			return

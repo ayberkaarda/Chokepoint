@@ -127,7 +127,7 @@ routes:
     hedge: { after: p95, max_extra: 1, budget_ratio: 0.05 }
 ```
 
-- `match` selects a route by path prefix and methods.
+- `match` selects a route by path prefix and methods. Before matching, the data plane refuses `CONNECT` with `405` (it does not tunnel) and answers `400` for a path that has a `.` or `..` segment as any upstream might read it: the path is split on `/`, and each segment is checked as sent and after each of up to four rounds of percent-decoding, split again on `/` and `\` (so `%2F`, `%5C` and a literal backslash count) with a `;` path parameter cut off. `/a/../b`, `/a/%2e%2e/b`, `/a%2F..%2Fb`, `/a%5C..`, `/a/..;/b` and `/a/%252e%252e/b` are refused; an encoded slash that forms no dot segment (`/files/a%2Fb`) is forwarded unchanged.
 - `rate_limit` picks the algorithm (`token_bucket` locally or `sliding_window` in Redis), the limit, the window and the key the limit is counted per.
 - `breaker` opens when the error rate over the rolling window crosses `error_rate` after at least `min_requests`, stays open for `open_for`, then lets a quota of probes through half-open.
 - `faults` are applied in order, each with its own probability: `delay` (`ms`, optional `jitter_ms`), `status` (`code`, optional `body`) or `drop`.

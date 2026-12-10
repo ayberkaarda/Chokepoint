@@ -280,8 +280,20 @@ func TestDotSegmentsRefused(t *testing.T) {
 		{"/public/./x", http.StatusBadRequest},
 		{"/public/%2e%2e/admin", http.StatusBadRequest},
 		{"/public/..", http.StatusBadRequest},
-		{"/files/a%2F..%2Fb", http.StatusOK}, // encoded slash: one segment, passed as is
+		{"/files/a%2F..%2Fb", http.StatusBadRequest}, // an encoded slash must not hide a ".." segment
+		{"/search%2f..%2f..%2fpayments", http.StatusBadRequest},
+		{"/x%2f..%2flimited", http.StatusBadRequest},
+		{"/files/a%5C..%5Cb", http.StatusBadRequest},
+		{"/files/%252e%252e/b", http.StatusBadRequest},
+		{"/files/a%252F..%252Fb", http.StatusBadRequest},
+		{"/api/..;/admin", http.StatusBadRequest},
+		{"/api/.;x/admin", http.StatusBadRequest},
+		{"/api/..%3Bx/admin", http.StatusBadRequest},
+		{"/api/..%5C/admin", http.StatusBadRequest},
+		{"/files/a%2Fb", http.StatusOK}, // an encoded slash inside a segment is passed as is
+		{"/files/a%252Fb", http.StatusOK},
 		{"/files/..x/.y", http.StatusOK},
+		{"/files/a;v=1/b", http.StatusOK},
 	} {
 		_, _ = io.WriteString(conn, "GET "+c.path+" HTTP/1.1\r\nHost: x\r\n\r\n")
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -1151,5 +1163,39 @@ func TestUpstreamErrorDoesNotSmuggleTheUpload(t *testing.T) {
 	}
 	if n := smuggled.Load(); n != 0 {
 		t.Errorf("%d smuggled requests reached the upstream", n)
+	}
+}
+
+// The proxy does not tunnel: CONNECT is refused instead of being forwarded to
+// the upstream as an ordinary request.
+func TestConnectRefused(t *testing.T) {
+	hits := make(chan string, 4)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits <- r.Method
+	}))
+	defer up.Close()
+	p := routeProxy(t, up.URL, config.Route{}, Options{})
+	front := httptest.NewServer(p)
+	defer front.Close()
+	for _, target := range []string{"example.com:443", "/x"} {
+		conn, err := net.Dial("tcp", front.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.WriteString(conn, "CONNECT "+target+" HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		_ = conn.Close()
+		if err != nil {
+			t.Fatalf("CONNECT %s: %v", target, err)
+		}
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("CONNECT %s: status %d, want 405", target, resp.StatusCode)
+		}
+	}
+	select {
+	case m := <-hits:
+		t.Errorf("upstream saw a %s request", m)
+	default:
 	}
 }

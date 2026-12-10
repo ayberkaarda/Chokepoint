@@ -188,23 +188,86 @@ func (t *Table) Match(method, path string) *Route {
 	return t.fallback
 }
 
+// maxUnescapeDepth bounds how many layers of percent-encoding hasDotSegment
+// peels off a segment ("%25252e" is three layers over ".").
+const maxUnescapeDepth = 4
+
 // hasDotSegment reports whether the escaped path contains a "." or ".."
-// segment, including percent-encoded ones such as "%2e%2e". Such paths are
-// refused rather than cleaned: an upstream may resolve "/public/../admin" to
-// "/admin" while the proxy applied the /public route's policies. Segments are
-// split on literal slashes only, so an encoded slash (%2F) never creates one.
+// segment as any upstream might read it. Such paths are refused rather than
+// cleaned: an upstream may resolve "/public/../admin" to "/admin" while the
+// proxy applied the /public route's policies.
+//
+// The path is split on literal slashes, and each segment is checked as is and
+// after each of up to maxUnescapeDepth rounds of percent-decoding (so "%2e%2e",
+// "%252e%252e" and deeper forms count). In every form the segment is split
+// again on "/" and "\" (decoded "%2F", "%5C", or a literal backslash), and
+// each part is cut at its first ";" (a path parameter, as in "..;x"). A part
+// equal to "." or ".." makes the path refused. An encoded slash inside a
+// segment that forms no dot segment ("/files/a%2Fb") is allowed and passed on
+// unchanged.
 func hasDotSegment(escapedPath string) bool {
-	for rest := escapedPath; rest != ""; {
-		var seg string
-		seg, rest, _ = strings.Cut(rest, "/")
-		if strings.Contains(seg, "%") {
-			if u, err := url.PathUnescape(seg); err == nil {
-				seg = u
+	for _, seg := range strings.Split(escapedPath, "/") {
+		for depth := 0; ; depth++ {
+			if hasDotPart(seg) {
+				return true
 			}
+			if depth == maxUnescapeDepth {
+				break
+			}
+			dec, changed := unescapeLenient(seg)
+			if !changed {
+				break
+			}
+			seg = dec
 		}
-		if seg == "." || seg == ".." {
+	}
+	return false
+}
+
+// hasDotPart reports whether one segment, split on "/" and "\" and with path
+// parameters cut off, has a "." or ".." part.
+func hasDotPart(seg string) bool {
+	for _, part := range strings.FieldsFunc(seg, func(r rune) bool { return r == '/' || r == '\\' }) {
+		part, _, _ = strings.Cut(part, ";")
+		if part == "." || part == ".." {
 			return true
 		}
 	}
 	return false
+}
+
+// unescapeLenient decodes every valid %XX sequence in s and leaves invalid
+// ones as they are, the way a lenient upstream would. It reports whether
+// anything was decoded.
+func unescapeLenient(s string) (string, bool) {
+	if !strings.Contains(s, "%") {
+		return s, false
+	}
+	var b strings.Builder
+	changed := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) && isHex(s[i+1]) && isHex(s[i+2]) {
+			b.WriteByte(unhex(s[i+1])<<4 | unhex(s[i+2]))
+			i += 2
+			changed = true
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String(), changed
+}
+
+func isHex(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
+}
+
+func unhex(c byte) byte {
+	switch {
+	case c <= '9':
+		return c - '0'
+	case c <= 'F':
+		return c - 'A' + 10
+	default:
+		return c - 'a' + 10
+	}
 }
