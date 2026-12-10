@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -105,6 +107,11 @@ func Decode(data []byte, extra ...string) (*Config, map[string]*yaml.Node, error
 				msgs[i] = p.Message
 			}
 			de.Err = &yaml.TypeError{Errors: msgs}
+		} else {
+			// An error of a custom decoder (Upstream's unknown field) names
+			// a line of the re-encoded tree too.
+			de.Problems = locate(root, raw, []string{err.Error()})
+			de.Err = errors.New(de.Problems[0].Message)
 		}
 		return nil, nil, de
 	}
@@ -171,11 +178,6 @@ func locate(root *yaml.Node, raw []byte, errs []string) []Problem {
 	if enc.Kind == yaml.DocumentNode && len(enc.Content) == 1 {
 		enc = enc.Content[0]
 	}
-	type place struct {
-		path  string
-		line  int
-		value string // the scalar value at path, if it is one
-	}
 	// Every key (and sequence item) per re-encoded line, in document
 	// order: in flow style one line holds several.
 	at := map[int][]place{}
@@ -210,39 +212,109 @@ func locate(root *yaml.Node, raw []byte, errs []string) []Problem {
 		}
 	}
 	walk(enc, root, "")
+	used := map[*place]bool{}
 	out := make([]Problem, 0, len(errs))
 	for _, msg := range errs {
 		pr := Problem{Message: msg}
 		var line int
-		if _, err := fmt.Sscanf(msg, "line %d:", &line); err == nil {
-			if pls := at[line]; len(pls) > 0 {
-				// The decoder quotes the offending value (`many`) or names the
-				// unknown field; prefer the place that matches it.
-				pl := pls[0]
-				for _, c := range pls {
-					if (c.value != "" && strings.Contains(msg, "`"+c.value+"`")) ||
-						strings.HasSuffix(c.path, "."+fieldInMessage(msg)) {
-						pl = c
-						break
-					}
-				}
-				pr.Path = pl.path
-				pr.Message = fmt.Sprintf("line %d:%s", pl.line, msg[len(fmt.Sprintf("line %d:", line)):])
+		if _, err := fmt.Sscanf(msg, "line %d:", &line); err != nil {
+			out = append(out, pr)
+			continue
+		}
+		rest := msg[len(fmt.Sprintf("line %d:", line)):]
+		pls := at[line]
+		// The decoder reports errors in document order and quotes the
+		// offending value (`many`) or names the unknown field: take the
+		// first place not used yet that matches the value, the field and
+		// the target type (a duration error names a duration field). Each
+		// place answers one error, so identical values and a document on
+		// one line are told apart.
+		var pl *place
+		for i := range pls {
+			c := &pls[i]
+			if used[c] || !c.matches(msg) {
+				continue
 			}
+			pl = c
+			break
+		}
+		switch {
+		case pl != nil:
+			used[pl] = true
+			pr.Path = pl.path
+			pr.Message = fmt.Sprintf("line %d:%s", pl.line, rest)
+		case sameLine(pls):
+			pr.Message = fmt.Sprintf("line %d:%s", pls[0].line, rest)
+		default:
+			// Unsure which line of the original it was: leave the line out
+			// rather than name a wrong one.
+			pr.Message = strings.TrimSpace(rest)
 		}
 		out = append(out, pr)
 	}
 	return out
 }
 
-// fieldInMessage returns X of a decoder message "field X not found", or "".
-func fieldInMessage(msg string) string {
+// place is a key or sequence item of the re-encoded document.
+type place struct {
+	path  string
+	line  int    // in the original document
+	value string // the scalar value at path, if it is one
+}
+
+// matches reports whether a decoder message can be about p.
+func (p *place) matches(msg string) bool {
+	if f, ok := fieldInMessage(msg); ok {
+		return p.path == f || strings.HasSuffix(p.path, "."+f)
+	}
+	if p.value == "" || !strings.Contains(msg, "`"+p.value+"`") {
+		return false
+	}
+	return strings.Contains(msg, "into time.Duration") == durationField(p.path)
+}
+
+func sameLine(pls []place) bool {
+	for _, p := range pls {
+		if p.line != pls[0].line {
+			return false
+		}
+	}
+	return len(pls) > 0
+}
+
+// durationField reports whether the last segment of path is a field of
+// type time.Duration in the rule model.
+func durationField(path string) bool {
+	last := path[strings.LastIndexByte(path, '.')+1:]
+	if i := strings.IndexByte(last, '['); i >= 0 {
+		last = last[:i]
+	}
+	return durationFields()[last]
+}
+
+var durationFields = sync.OnceValue(func() map[string]bool {
+	out := map[string]bool{}
+	for _, t := range []reflect.Type{
+		reflect.TypeOf(Route{}), reflect.TypeOf(RateLimit{}), reflect.TypeOf(Breaker{}),
+		reflect.TypeOf(Retry{}), reflect.TypeOf(Hedge{}),
+	} {
+		for _, f := range ruleFields(t) {
+			if f.typ == durationType {
+				out[f.name] = true
+			}
+		}
+	}
+	return out
+})
+
+// fieldInMessage returns X of a decoder message "field X not found".
+func fieldInMessage(msg string) (string, bool) {
 	_, rest, ok := strings.Cut(msg, " field ")
-	if !ok {
-		return "\x00"
+	if !ok || !strings.Contains(rest, " not found") {
+		return "", false
 	}
 	name, _, _ := strings.Cut(rest, " ")
-	return name
+	return name, true
 }
 
 // PathOf extracts the field path a validation problem names, such as

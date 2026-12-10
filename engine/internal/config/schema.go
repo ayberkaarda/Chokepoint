@@ -14,12 +14,17 @@ import (
 const SchemaID = "https://github.com/ayberkaarda/chokepoint/rules.schema.json"
 
 // durationPattern matches a Go duration string such as "250ms" or "1m30s"
-// (time.ParseDuration); negative durations are never valid in rules.
-const durationPattern = `^(0|(([0-9]+(\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$`
+// (time.ParseDuration, which also accepts a leading plus sign); negative
+// durations are never valid in rules.
+const durationPattern = `^\+?(0|(([0-9]+(\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$`
+
+// urlPattern matches what validateURL accepts: an http or https scheme in
+// any case (url.Parse lowers it) and a host.
+const urlPattern = `^[hH][tT][tT][pP]([sS])?://[^/?#]+`
 
 // hedgeAfterPattern matches a hedge delay: a percentile p50 to p99.9 or a
 // duration (see ParseHedgeAfter, which also bounds both).
-const hedgeAfterPattern = `^([pP](5[0-9]|[6-8][0-9]|9[0-9])(\.[0-9]+)?|(([0-9]+(\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$`
+const hedgeAfterPattern = `^([pP]((5[0-9]|[6-8][0-9]|9[0-8])(\.[0-9]*)?|99(\.([0-8][0-9]*|90*)?)?)|\+?(([0-9]+(\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$`
 
 // schemaField documents one field of the rule model: its description and the
 // JSON Schema keywords that constrain it beyond its Go type. Keys of
@@ -36,8 +41,8 @@ var fieldDocs = map[string]schemaField{
 	"Config.upstreams": {"Named upstreams that routes refer to by name.", map[string]any{"maxProperties": MaxUpstreams}},
 	"Config.routes":    {"Routes, matched by the longest path prefix at a segment boundary.", map[string]any{"maxItems": MaxRoutes}},
 
-	"Upstream.url":       {"Base URL of a single endpoint (http or https).", map[string]any{"pattern": "^https?://[^/]+"}},
-	"Upstream.endpoints": {"Base URLs of several endpoints, used in round-robin order.", map[string]any{"maxItems": MaxEndpoints, "items": map[string]any{"type": "string", "pattern": "^https?://[^/]+"}}},
+	"Upstream.url":       {"Base URL of a single endpoint (http or https).", map[string]any{"pattern": urlPattern}},
+	"Upstream.endpoints": {"Base URLs of several endpoints, used in round-robin order.", map[string]any{"maxItems": MaxEndpoints, "items": map[string]any{"type": "string", "pattern": urlPattern}}},
 
 	"Route.match":        {"Which requests the route applies to.", nil},
 	"Route.upstream":     {"Name of an entry in upstreams, or an absolute http(s) URL.", map[string]any{"minLength": 1}},
@@ -116,8 +121,10 @@ var (
 // from the Config structs and the limits of this package. Documents that
 // pass Validate pass the schema; the schema cannot express the checks that
 // span fields (upstream names resolve, no two routes share a prefix and
-// methods, jitter_ms at most ms), which Validate and POST /rules/validate
-// still make.
+// methods, jitter_ms at most ms) or bound values inside a string (a fixed
+// hedge delay of at most 60s, ms plus jitter_ms), which Validate and POST
+// /rules/validate still make. TestSchemaAgreesWithValidateOnEdges holds
+// both sides to the same answer on the edge cases of each pattern.
 func Schema() []byte {
 	schemaOnce.Do(func() {
 		b, err := json.MarshalIndent(buildSchema(), "", "  ")
@@ -147,7 +154,7 @@ func buildSchema() map[string]any {
 		defs[t.Name()] = objectSchema(t)
 	}
 	up := objectSchema(reflect.TypeOf(Upstream{}))
-	upURL := map[string]any{"type": "string", "pattern": "^https?://[^/]+"}
+	upURL := map[string]any{"type": "string", "pattern": urlPattern}
 	defs["Upstream"] = map[string]any{
 		"description": typeDocs["Upstream"].desc,
 		"oneOf": []any{

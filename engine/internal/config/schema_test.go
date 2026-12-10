@@ -213,3 +213,32 @@ func TestSchemaRefusesWhatValidateRefuses(t *testing.T) {
 		})
 	}
 }
+
+// Edge cases where the schema and the validator must agree both ways.
+func TestSchemaAgreesWithValidateOnEdges(t *testing.T) {
+	s := compiledSchema(t)
+	doc := func(timeout, url string) string {
+		return "upstreams:\n  a: { url: \"" + url + "\" }\nroutes:\n  - match: { path_prefix: /x }\n    upstream: a\n    timeout: \"" + timeout + "\"\n"
+	}
+	for _, c := range []struct{ timeout, url string }{
+		{"+1s", "http://a:1"}, {"1s", "HTTP://a:1"}, {"1s", "Https://a"}, {"0", "http://a"},
+		{".5s", "http://a"}, {"1h30m", "http://a/base"}, {"1.5h", "http://a?x=1"},
+		{"-1s", "http://a"}, {"1d", "http://a"}, {"10", "http://a"}, {"00", "http://a"},
+		{"1s", "ftp://a"}, {"1s", "http:///x"}, {"1s", "http://"},
+	} {
+		d := doc(c.timeout, c.url)
+		_, perr := Parse(strings.NewReader(d))
+		serr := s.Validate(instance(t, d))
+		if (perr == nil) != (serr == nil) {
+			t.Errorf("timeout %q url %q: Parse error %v, schema error %v", c.timeout, c.url, perr, serr)
+		}
+	}
+	for _, after := range []string{"p50", "P95", "p50.", "p99", "p99.9", "p99.90", "p49", "p99.91", "p99.95", "p100", "+50ms", "50ms", "-5ms", "soon"} {
+		d := "routes:\n  - match: { path_prefix: /x, method: [GET] }\n    upstream: http://a\n    hedge: { after: \"" + after + "\" }\n"
+		_, perr := Parse(strings.NewReader(d))
+		serr := s.Validate(instance(t, d))
+		if (perr == nil) != (serr == nil) {
+			t.Errorf("hedge after %q: Parse error %v, schema error %v", after, perr, serr)
+		}
+	}
+}
