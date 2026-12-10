@@ -15,9 +15,9 @@ exporters:
     # OpenMetrics exposition carries exemplars: histogram samples recorded
     # under a sampled span keep its trace_id, which Grafana links to Tempo.
     enable_open_metrics: true
-    resource_to_telemetry_conversion:
-      enabled: true
-  otlp/tempo:
+    # Series of different services stay apart through the job and instance
+    # labels the exporter derives from service.name and service.instance.id.
+  otlp_grpc/tempo:
     endpoint: tempo:4317
     tls:
       insecure: true
@@ -32,7 +32,7 @@ service:
     traces:
       receivers: [otlp]
       processors: [batch]
-      exporters: [otlp/tempo]
+      exporters: [otlp_grpc/tempo]
     metrics:
       receivers: [otlp]
       processors: [batch]
