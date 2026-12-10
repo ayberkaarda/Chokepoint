@@ -2,11 +2,11 @@
 
 | Item | State |
 |---|---|
-| Current phase | P2, limiters and breaker: complete (pull request pending) |
-| Branch | `feat/p2-limiters-breaker` |
-| Open pull request | P2 limiters and breaker, pending |
-| Last CI result | P1 (#2) merged with CI green; P2 pending |
-| Next step | Merge P2 when CI is green, then start P3: stats and admin (per-route stats engine, admin REST and WebSocket, versioned rules with hot reload; accept: a rule change under 2k rps load causes zero 5xx from the proxy itself). |
+| Current phase | P3, stats and admin: complete (pull request pending) |
+| Branch | `feat/p3-stats-admin` |
+| Open pull request | P3 stats and admin, pending |
+| Last CI result | P2 (#3) merged with CI green; P3 pending |
+| Next step | Merge P3 when CI is green, then start P4: capture and replay (capture ring, filters by route, status, latency and text, edit and replay, response diff). |
 
 ## Done
 
@@ -15,6 +15,8 @@
 
 - **P2, limiters and breaker:** lock-free local token bucket (GCRA form, bounded per-key buckets); Redis weighted sliding-window counter in one Lua round trip on the Redis clock, falling back to a per-replica token bucket (never unlimited) on error, timeout or pool exhaustion, with a one-second back-off, metric and rate-limited log; keys normalised to a bounded digest, IPv6 keyed per /64, local keys in sharded LRUs ([ADR-0003](adr/0003-sliding-window-rate-limit.md)); circuit breaker with rolling buckets, a half-open probe quota and an ignore outcome (client-abandoned requests and the proxy's own refusals free their slot without counting), outcomes settled when the status is known; limiter (`429` + `Retry-After`, `X-RateLimit-*`) and breaker (`503` + `Retry-After`, upstream not contacted) stages built per route with the routing table, carried over on reload when a route is unchanged; metrics `chokepoint_ratelimit_rejected_total`, `chokepoint_ratelimit_backend_errors_total`, `chokepoint_breaker_state`; property tests against a real Redis (CI runs a Redis service); Redis auth/TLS/pool settings; the load driver ships in a separate `bench` image target. An independent review's 18 findings were fixed with regression tests. Acceptance: two replicas sharing a 100 rps limit admitted 100.00 req/s (even arrivals) and 99.97 req/s (Poisson) under 400 req/s ([results](benchmarks/p2-limiter-accuracy.md)).
 
+- **P3, stats and admin:** per-route stats engine (a ring of one-second log-linear latency histograms per route, relative error at most 1/64, no raw samples, lock-free and allocation-free recording; windows up to 5 minutes merged on read) fed by the observe stage under the metric route label; versioned rule store with a bounded in-memory history (50 versions), validation, atomic swap with limiter and breaker carry-over, optimistic concurrency (`If-Match` or `base_version`, `409` when stale, `428` when missing), rollback as a new version and reload from the rules file on `SIGHUP`; stats rings and cached metric labels of removed routes are dropped on reload; admin REST API (rules, validate, versions, rollback, stats, per-second series) with one error shape, and a WebSocket pushing one stats frame per second with slow clients dropped, an origin check and a client cap; a `Host` allowlist against DNS rebinding, an optional bearer token (`CHOKEPOINT_ADMIN_TOKEN`) on every endpoint but `/healthz`, credentials in upstream URLs redacted from API output, strict size-capped rule decoding (no YAML aliases, no unknown fields); snapshots and frames cover complete seconds only; an independent review's 13 findings were fixed with regression tests ([API](api.md), [ADR-0004](adr/0004-versioned-rules-hot-reload.md)). Acceptance: 2000 req/s of open-model load to `/hot` for 40 s while the rule set is replaced through `PUT /rules` every 250 ms (159 changes) and, in a stress run, every 20 ms (1999 changes): 80,000 of 80,000 requests answered 200 in each run, **0 5xx**, no transport errors, and the proxy's own stats for `/hot` counted every request across all reloads ([results](benchmarks/p3-hot-reload.md)).
+
 ## Not enforced yet
 
-`faults` (P5) are parsed and validated but pass requests through unchanged; capture (P4) and load runs (P5) do not exist yet. Rules are loaded at start-up only until the admin API's hot reload arrives in P3 (the swap itself, with policy state carry-over, is in place).
+`faults` (P5) are parsed and validated but pass requests through unchanged; capture (P4) and load runs (P5) do not exist yet. Rule versions are kept in memory only: API changes are lost on restart and apply to the replica that received them.
