@@ -133,7 +133,10 @@ export function TimeChart({
     let fmt: (v: number) => string;
     if (p.y.kind === "log") {
       ys = log(p.y.domain, [y1, y0]);
-      ticks = logTicks(p.y.domain);
+      const all = logTicks(p.y.domain);
+      // Keep log ticks at least ~28 px apart.
+      const every = Math.max(1, Math.ceil((all.length * 28) / Math.max(1, p.height)));
+      ticks = all.filter((_, k) => (all.length - 1 - k) % every === 0);
       fmt = msTick;
     } else {
       const all = p.series.flatMap((se) => se.points.map((pt) => pt.y ?? 0));

@@ -44,6 +44,12 @@ export function histogramDomain(buckets: Bucket[]): [number, number] {
   return [lo, hi];
 }
 
+function labelAnchor(x: number, width: number, room: number) {
+  if (x > width - room / 2) return "end";
+  if (x < room / 2) return "start";
+  return "middle";
+}
+
 export function Histogram({
   buckets,
   p50,
@@ -71,6 +77,8 @@ export function Histogram({
     faultFrom !== undefined && total > 0
       ? data.filter((d) => d.lo >= faultFrom).reduce((a, d) => a + d.count, 0) / total
       : 0;
+  // p50 and p99 labels close together are pushed apart (left / right).
+  const close = p50 !== undefined && p99 !== undefined && Math.abs(xs(p99) - xs(p50)) < 90;
   const faultBins = data.filter(
     (d) => faultFrom !== undefined && d.lo >= faultFrom && d.count > max * 0.02,
   );
@@ -104,31 +112,43 @@ export function Histogram({
                 />
               );
             })}
-            {[
-              { v: p50, label: "p50" },
-              { v: p99, label: "p99" },
-            ].map(({ v, label }) =>
+            {[p50, p99].map((v, k) =>
               v !== undefined && v > 0 ? (
-                <g key={label}>
-                  <line
-                    x1={xs(v)}
-                    x2={xs(v)}
-                    y1={top - 8}
-                    y2={top + plotH}
-                    stroke="var(--ink)"
-                    strokeWidth={1}
-                    strokeDasharray="3 3"
-                  />
-                  <text
-                    x={xs(v)}
-                    y={top - 12}
-                    className={s.histLabel}
-                    fill="var(--ink)"
-                    textAnchor={xs(v) > width - 60 ? "end" : xs(v) < 40 ? "start" : "middle"}
-                  >
-                    {label} {msText(v)}
-                  </text>
-                </g>
+                <line
+                  key={k}
+                  x1={xs(v)}
+                  x2={xs(v)}
+                  y1={top - 8}
+                  y2={top + plotH}
+                  stroke="var(--ink)"
+                  strokeWidth={1}
+                  strokeDasharray="3 3"
+                />
+              ) : null,
+            )}
+            {(close
+              ? [
+                  {
+                    x: (xs(p50!) + xs(p99!)) / 2,
+                    text: `p50 ${msText(p50)} · p99 ${msText(p99)}`,
+                  },
+                ]
+              : [
+                  { x: p50 ? xs(p50) : undefined, text: `p50 ${msText(p50)}` },
+                  { x: p99 ? xs(p99) : undefined, text: `p99 ${msText(p99)}` },
+                ]
+            ).map((l) =>
+              l.x !== undefined ? (
+                <text
+                  key={l.text}
+                  x={Math.min(Math.max(l.x, 0), width)}
+                  y={top - 12}
+                  className={s.histLabel}
+                  fill="var(--ink)"
+                  textAnchor={labelAnchor(l.x, width, close ? 130 : 60)}
+                >
+                  {l.text}
+                </text>
               ) : null,
             )}
             {faultPeak && faultLabel && (

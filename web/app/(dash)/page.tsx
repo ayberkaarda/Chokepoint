@@ -1,10 +1,7 @@
-import { Page } from "@/components/shell/page";
-import { PageHeader } from "@/components/ui/ui";
+import { FlowScreen } from "@/components/flow/flow-screen";
+
+export const metadata = { title: "Traffic flow" };
 
 export default function FlowPage() {
-  return (
-    <Page>
-      <PageHeader title="Traffic flow" />
-    </Page>
-  );
+  return <FlowScreen />;
 }
