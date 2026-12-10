@@ -89,6 +89,9 @@ func Capture(sink CaptureSink, bodyLimit int) Middleware {
 				if ex.err != nil {
 					e.Error = ex.err.Error()
 				}
+				if len(ex.faults) > 0 {
+					e.Fault = strings.Join(ex.faults, ",")
+				}
 				if sc := trace.SpanContextFromContext(r.Context()); sc.IsValid() {
 					e.TraceID = sc.TraceID().String()
 				}
