@@ -17,9 +17,12 @@ type Middleware func(http.Handler) http.Handler
 type Stages struct {
 	Limiter Middleware
 	Breaker Middleware
-	Faults  Middleware
-	// Capture wraps the forwarding step and so sees the upstream response.
+	// Capture wraps the fault stage and the forwarding step, so it sees the
+	// upstream response and any response a fault produced.
 	Capture Middleware
+	// Faults runs inside the breaker and the capture tap: what it injects
+	// looks to them like the upstream's own behaviour.
+	Faults Middleware
 }
 
 // Chain returns h wrapped so that mws run in the given order (mws[0] first).
@@ -39,6 +42,7 @@ type exchange struct {
 	upgraded   bool // the connection was hijacked for a protocol switch (101)
 	clientGone bool // forwarding failed because the client went away
 	local      bool // the proxy refused the request itself (shutting down, no hijack)
+	dropped    bool // a fault closed the client connection without an answer
 	// Filled by forward for the capture stage.
 	target   *url.URL          // the endpoint the request was sent to
 	err      error             // why forwarding failed, if it did
@@ -72,6 +76,24 @@ func LocalRefusal(ctx context.Context) bool {
 	return false
 }
 
+// MarkDropped records that the connection of the request carrying ctx is
+// being closed on purpose without an answer (a drop fault). Call it before
+// the connection is hijacked: the request is then recorded with
+// StatusDropped.
+func MarkDropped(ctx context.Context) {
+	if ex := exchangeFrom(ctx); ex != nil {
+		ex.dropped = true
+	}
+}
+
+// Dropped reports whether MarkDropped was called for the request carrying ctx.
+func Dropped(ctx context.Context) bool {
+	if ex := exchangeFrom(ctx); ex != nil {
+		return ex.dropped
+	}
+	return false
+}
+
 // observe is the outermost stage: it records the status, duration and route of
 // every request once the rest of the chain is done.
 func (p *Proxy) observe(next http.Handler) http.Handler {
@@ -86,6 +108,8 @@ func (p *Proxy) observe(next http.Handler) http.Handler {
 		switch {
 		case ex.upgraded:
 			code = http.StatusSwitchingProtocols
+		case ex.dropped:
+			code = StatusDropped
 		case ex.clientGone, sw.code == 0 && errors.Is(r.Context().Err(), context.Canceled):
 			// Forwarding broke off because the client left, or nothing was
 			// written before it did. A response that was delivered in full keeps

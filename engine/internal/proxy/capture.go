@@ -18,7 +18,9 @@ type CaptureSink interface {
 	Add(e capture.Entry) string
 }
 
-// Capture returns the capture stage. It wraps forwarding: request and
+// Capture returns the capture stage. It wraps the fault stage and forwarding
+// (an injected answer is recorded like an upstream one, a drop with
+// StatusDropped): request and
 // response bodies are teed into buffers that keep the first bodyLimit bytes
 // and count the rest, so streaming is unchanged (every write and flush goes
 // straight through). When forwarding is done the exchange is handed to sink:
@@ -105,6 +107,8 @@ func Capture(sink CaptureSink, bodyLimit int) Middleware {
 			switch {
 			case ex.upgraded: // the 101 could not be relayed
 				status = http.StatusSwitchingProtocols
+			case ex.dropped:
+				status = StatusDropped
 			case ex.clientGone, status == 0 && errors.Is(r.Context().Err(), context.Canceled):
 				status = StatusClientClosedRequest
 			case status == 0:

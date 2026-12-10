@@ -583,11 +583,11 @@ func TestStagesRunInOrder(t *testing.T) {
 		}
 	}
 	p := routeProxy(t, up.URL, config.Route{}, Options{Stages: Stages{
-		Limiter: stage("limiter"), Breaker: stage("breaker"), Faults: stage("faults"), Capture: stage("capture"),
+		Limiter: stage("limiter"), Breaker: stage("breaker"), Capture: stage("capture"), Faults: stage("faults"),
 	}})
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
-	if got := strings.Join(order, ","); got != "limiter,breaker,faults,capture" || rec.Body.String() != "ok" {
+	if got := strings.Join(order, ","); got != "limiter,breaker,capture,faults" || rec.Body.String() != "ok" {
 		t.Errorf("order %q, body %q", got, rec.Body.String())
 	}
 }
