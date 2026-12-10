@@ -29,6 +29,7 @@ const (
 	OutcomeUpstreamError = "upstream_error" // 502 or 504, forwarding failed
 	OutcomeClientGone    = "client_gone"    // the client left first (499)
 	OutcomeRefused       = "refused"        // the proxy refused for a reason of its own
+	OutcomeCut           = "cut"            // the answer broke off after its status was relayed
 )
 
 // Span attribute keys set by the proxy. Standard keys (http.route,
@@ -228,7 +229,13 @@ func finishServerSpan(r *http.Request, ex *exchange, route string, code int) {
 	if ex.err != nil && !ex.clientGone {
 		s.RecordError(ex.err)
 	}
-	if code >= 500 && code < 600 {
+	switch {
+	case ex.cut != 0:
+		// The status was relayed, then the body broke off: an error whatever
+		// its cause; the recorded status (502, or 408 or 400 for the client's
+		// body) is the span's http.response.status_code.
+		s.SetStatus(codes.Error, "response cut")
+	case code >= 500 && code < 600:
 		s.SetStatus(codes.Error, "")
 	}
 }
@@ -241,6 +248,8 @@ func outcomeOf(ex *exchange, code int) string {
 		return OutcomeUpgraded
 	case ex.clientGone || code == StatusClientClosedRequest:
 		return OutcomeClientGone
+	case ex.cut != 0:
+		return OutcomeCut
 	case ex.local:
 		return OutcomeRefused
 	case ex.err != nil:

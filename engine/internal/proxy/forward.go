@@ -13,10 +13,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
 )
 
 // hopHeaders are connection-specific and never forwarded (RFC 9110 section 7.6.1).
@@ -119,8 +115,9 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 	}
 	if span != nil {
 		// The client span ends once the answer has been relayed (or the
-		// tunnel closed), so it covers the response body too.
-		defer endClientSpan(span, ctx, resp, err, "")
+		// tunnel closed), so it covers the response body too, and a body
+		// that broke off marks it failed.
+		defer func() { endClientSpan(span, ctx, resp, err, "") }()
 	}
 	if err != nil {
 		p.upstreamError(ctx, w, r, body, target.Host, err)
@@ -132,7 +129,7 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
-	p.writeResponse(w, r, resp, ex, body)
+	err = p.writeResponse(w, r, resp, ex, body)
 }
 
 // outboundHeader returns the header sent upstream: the client's header
@@ -188,8 +185,9 @@ func outbound(ctx context.Context, r *http.Request, target *url.URL, h http.Head
 // writeResponse relays the upstream response: headers without hop-by-hop
 // fields and the proxy's own markers, the status, the body (streamed) and
 // the trailers. body is the client's request body while it is still being
-// streamed upstream (nil when there is none or it was read in advance).
-func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, ex *exchange, body *clientBody) {
+// streamed upstream (nil when there is none or it was read in advance). It
+// returns the error when the upstream's body broke off, for the client span.
+func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http.Response, ex *exchange, body *clientBody) error {
 	removeHopHeaders(resp.Header)
 	stripProxyMarkers(resp.Header)
 	h := w.Header()
@@ -212,15 +210,15 @@ func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http
 		// a stalled body also cancels the request context, so it comes first.
 		case body != nil && body.timedOut.Load():
 			p.cutResponse(r, ex, err, http.StatusRequestTimeout)
-			return
+			return nil
 		case r.Context().Err() != nil:
 			ex.markClientGone()
 		case body != nil && body.failed.Load():
 			p.cutResponse(r, ex, err, http.StatusBadRequest)
-			return
+			return nil
 		case errors.As(err, &cut):
 			p.cutResponse(r, ex, err, http.StatusBadGateway)
-			return // no trailers: the body did not end
+			return err // no trailers: the body did not end
 		default:
 			p.log.WarnContext(r.Context(), "copy response", "err", err)
 		}
@@ -230,6 +228,7 @@ func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http
 	for k, vs := range resp.Trailer {
 		h[k] = vs
 	}
+	return nil
 }
 
 // cutResponse records a response that broke off after its status was relayed:
@@ -239,12 +238,7 @@ func (p *Proxy) cutResponse(r *http.Request, ex *exchange, err error, status int
 	if status != http.StatusBadGateway {
 		ex.markLocal()
 	}
-	ex.markCut(status)
-	span := trace.SpanFromContext(r.Context())
-	span.RecordError(err)
-	span.SetStatus(codes.Error, "response cut")
-	// The span's HTTP status is the one relayed; this is the one recorded.
-	span.SetAttributes(attribute.Int("chokepoint.recorded_status", status))
+	ex.markCut(status) // the server span records it (finishServerSpan)
 	p.log.WarnContext(r.Context(), "response cut", "err", err, "recorded_status", status)
 }
 

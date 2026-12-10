@@ -342,7 +342,9 @@ func (p *Proxy) forwardResilient(w http.ResponseWriter, r *http.Request, rt *Rou
 		return
 	}
 	defer func() { _ = a.resp.Body.Close() }()
-	p.writeResponse(w, r, a.resp, ex, nil) // the body was read in advance
+	if err := p.writeResponse(w, r, a.resp, ex, nil); err != nil { // the body was read in advance
+		a.err = err // the winner's client span ends failed
+	}
 	// Credit the retry budget once the response was delivered whole: one cut
 	// mid-stream is a failure although its status was healthy.
 	if a.resp.StatusCode < 500 && rs.retryBudget != nil && (ex == nil || ex.cut == 0) {
