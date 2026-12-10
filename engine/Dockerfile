@@ -28,7 +28,10 @@ ENTRYPOINT ["/usr/local/bin/bench"]
 # also accept -healthcheck <url> for shell-less probes.
 # Runtime image (the default target): proxy and demo upstream only.
 FROM alpine:3.22 AS runtime
-RUN addgroup -S chokepoint && adduser -S -G chokepoint -H -s /sbin/nologin chokepoint
+# /var/lib/chokepoint holds the optional capture database; a named volume
+# mounted there inherits the ownership set here.
+RUN addgroup -S chokepoint && adduser -S -G chokepoint -H -s /sbin/nologin chokepoint && \
+    install -d -o chokepoint -g chokepoint -m 0750 /var/lib/chokepoint
 COPY --from=build /out/chokepoint /out/upstream /usr/local/bin/
 USER chokepoint
 EXPOSE 8080 8081 9001 9002 9003 9004

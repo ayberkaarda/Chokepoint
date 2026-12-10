@@ -21,6 +21,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/ayberkaarda/chokepoint/engine/internal/admin"
+	"github.com/ayberkaarda/chokepoint/engine/internal/capture"
 	"github.com/ayberkaarda/chokepoint/engine/internal/config"
 	"github.com/ayberkaarda/chokepoint/engine/internal/envflag"
 	"github.com/ayberkaarda/chokepoint/engine/internal/limiter"
@@ -50,6 +51,13 @@ func main() {
 	history := flag.Int("rules-history", envflag.Int("CHOKEPOINT_RULES_HISTORY", rules.DefaultHistory), "rule versions kept in memory for GET /rules/versions and rollback")
 	wsClients := flag.Int("admin-ws-max-clients", envflag.Int("CHOKEPOINT_ADMIN_WS_MAX_CLIENTS", admin.DefaultMaxClients), "concurrent WebSocket clients on the admin API")
 	hosts := flag.String("admin-hosts", envflag.String("CHOKEPOINT_ADMIN_HOSTS", strings.Join(admin.DefaultHosts, ",")), "comma-separated Host names (patterns such as *.example.com) the admin API answers to; others get 403 (defeats DNS rebinding)")
+	captureOn := flag.Bool("capture", envflag.Bool("CHOKEPOINT_CAPTURE", false), "record proxied requests and responses for the capture explorer and replay (headers on the redact list are masked)")
+	captureCap := flag.Int("capture-capacity", envflag.Int("CHOKEPOINT_CAPTURE_CAPACITY", defaultCaptureCapacity), "captured exchanges kept; the oldest are dropped first")
+	captureBody := flag.Int("capture-body-limit", envflag.Int("CHOKEPOINT_CAPTURE_BODY_LIMIT", defaultCaptureBodyLimit), "bytes of each request and response body kept per exchange; the rest is counted, not stored")
+	captureDB := flag.String("capture-sqlite", envflag.String("CHOKEPOINT_CAPTURE_SQLITE", ""), "SQLite file that persists captured exchanges across restarts; empty keeps them in memory only")
+	captureRedact := flag.String("capture-redact", envflag.String("CHOKEPOINT_CAPTURE_REDACT", ""), "comma-separated header names whose values are masked in captures; empty uses the built-in list")
+	captureRedactQuery := flag.String("capture-redact-query", envflag.String("CHOKEPOINT_CAPTURE_REDACT_QUERY", ""), "comma-separated query parameter names whose values are masked in captures; empty uses the built-in list")
+	captureHeaders := flag.Int("capture-header-limit", envflag.Int("CHOKEPOINT_CAPTURE_HEADER_LIMIT", capture.DefaultHeaderLimit), "bytes of path, query and headers (both directions) kept per exchange; what does not fit is left out and flagged")
 	origins := flag.String("admin-origins", envflag.String("CHOKEPOINT_ADMIN_ORIGINS", ""), "comma-separated extra browser origin hosts (patterns such as *.example.com) allowed to call state-changing admin endpoints and /ws")
 	flag.Parse()
 
@@ -74,10 +82,66 @@ func main() {
 		// The token comes from the environment only, never from a flag.
 		token: os.Getenv("CHOKEPOINT_ADMIN_TOKEN"),
 	}
-	if err := run(log, *listen, *rulesPath, *fallback, *grace, opts, rc, ac); err != nil {
+	cc := captureConfig{
+		enabled: *captureOn, capacity: *captureCap, bodyLimit: *captureBody,
+		sqlite: *captureDB, redact: splitList(*captureRedact), redactQuery: splitList(*captureRedactQuery),
+		headerLimit: *captureHeaders,
+	}
+	if err := run(log, *listen, *rulesPath, *fallback, *grace, opts, rc, ac, cc); err != nil {
 		log.Error("exit", "err", err)
 		os.Exit(1)
 	}
+}
+
+// Capture defaults: enough for an interactive session without holding much
+// memory: at most capacity × (2 × body limit + header limit) of entry data,
+// about 144 MiB with these values.
+const (
+	defaultCaptureCapacity  = 1000
+	defaultCaptureBodyLimit = 64 << 10
+)
+
+type captureConfig struct {
+	enabled     bool
+	capacity    int
+	bodyLimit   int
+	sqlite      string
+	redact      []string
+	redactQuery []string
+	headerLimit int
+}
+
+// newCaptureStore opens the capture store, or returns nil when capture is off.
+func newCaptureStore(log *slog.Logger, cc captureConfig) (*capture.Store, error) {
+	if !cc.enabled {
+		return nil, nil
+	}
+	if cc.capacity < 1 || cc.bodyLimit < 0 || cc.headerLimit < capture.MinHeaderLimit {
+		return nil, fmt.Errorf("capture: capacity must be at least 1, the body limit at least 0 and the header limit at least %d, got %d, %d and %d",
+			capture.MinHeaderLimit, cc.capacity, cc.bodyLimit, cc.headerLimit)
+	}
+	opts := []capture.Option{
+		capture.WithCapacity(cc.capacity), capture.WithBodyLimit(cc.bodyLimit), capture.WithHeaderLimit(cc.headerLimit),
+	}
+	if len(cc.redact) > 0 {
+		opts = append(opts, capture.WithRedact(cc.redact...))
+	}
+	if len(cc.redactQuery) > 0 {
+		opts = append(opts, capture.WithRedactQuery(cc.redactQuery...))
+	}
+	if cc.sqlite != "" {
+		opts = append(opts, capture.WithSQLite(cc.sqlite, capture.WithLogger(log)))
+	}
+	// Open reports a SQLite file that cannot be opened or read: start-up
+	// fails rather than run without the persistence that was asked for.
+	st, err := capture.Open(opts...)
+	if err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("capture sqlite %s: %w", cc.sqlite, err)
+	}
+	log.Info("capture enabled", "capacity", cc.capacity, "body_limit", cc.bodyLimit, "header_limit", cc.headerLimit,
+		"max_memory_mib", cc.capacity*(2*cc.bodyLimit+cc.headerLimit)>>20, "sqlite", cc.sqlite != "")
+	return st, nil
 }
 
 type adminConfig struct {
@@ -141,7 +205,7 @@ func newRedis(rc redisConfig) *redis.Client {
 	return redis.NewClient(opts)
 }
 
-func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Duration, opts proxy.Options, rc redisConfig, ac adminConfig) error {
+func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Duration, opts proxy.Options, rc redisConfig, ac adminConfig, cc captureConfig) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// Registered before anything else so that an early SIGHUP is queued for
@@ -202,6 +266,14 @@ func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Durati
 	stages := pol.Stages()
 	st := stats.New()
 	opts.Stages.Limiter, opts.Stages.Breaker, opts.Policies = stages.Limiter, stages.Breaker, pol
+	captures, err := newCaptureStore(log, cc)
+	if err != nil {
+		return err
+	}
+	if captures != nil {
+		defer func() { _ = captures.Close() }()
+		opts.Stages.Capture = proxy.Capture(captures, cc.bodyLimit)
+	}
 	opts.Fallback, opts.Metrics, opts.Log, opts.Tracing, opts.Stats = fallbackURL, metrics, log, enabled, st
 	p := proxy.New(nil, opts)
 	defer p.CloseIdleConnections()
@@ -233,6 +305,7 @@ func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Durati
 	api := admin.New(store, st, admin.Options{
 		Token: ac.token, Hosts: ac.hosts, MaxClients: ac.wsClients, OriginPatterns: ac.origins,
 		Unmatched: proxy.UnmatchedRoute, Log: log,
+		Captures: captures, Replay: p, ReplayBodyLimit: cc.bodyLimit,
 	})
 	return server.Run(ctx, log, grace,
 		server.New(listen, p.Handler()),
