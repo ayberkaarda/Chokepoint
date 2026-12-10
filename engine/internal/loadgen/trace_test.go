@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -81,10 +82,53 @@ func TestRunIsTraced(t *testing.T) {
 			t.Errorf("traceparent %s not seen by the target", want)
 		}
 	}
+	// Every request carries a traceparent: the sampled ones with flag 01,
+	// the others with flag 00 so the proxy does not record them either.
 	mu.Lock()
 	defer mu.Unlock()
-	if len(parents) != len(reqs) {
-		t.Errorf("target saw %d traceparents for %d sampled requests", len(parents), len(reqs))
+	sampled := 0
+	for tp := range parents {
+		if strings.HasSuffix(tp, "-01") {
+			sampled++
+		} else if !strings.HasSuffix(tp, "-00") {
+			t.Errorf("traceparent %q", tp)
+		}
+	}
+	if len(parents) != 150 || sampled != len(reqs) {
+		t.Errorf("target saw %d traceparents (%d sampled) for 150 requests and %d spans", len(parents), sampled, len(reqs))
+	}
+}
+
+// The per-second cap is exact under contention and starts over each second.
+func TestSampleCapIsExact(t *testing.T) {
+	rt := &runTracer{}
+	for sec := int64(100); sec < 103; sec++ {
+		var wg sync.WaitGroup
+		var got atomic.Int64
+		for range 64 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 50 {
+					if rt.sampleAt(sec) {
+						got.Add(1)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if got.Load() != TracedPerSecond {
+			t.Errorf("second %d: %d sampled, want %d", sec, got.Load(), TracedPerSecond)
+		}
+	}
+	if rt.sampleAt(101) {
+		t.Error("a stale second was sampled after a later one")
+	}
+}
+
+func TestRunSpanPathHasNoQuery(t *testing.T) {
+	if got := pathOnly("/reports?token=s3cr3t"); got != "/reports" {
+		t.Errorf("pathOnly = %q", got)
 	}
 }
 

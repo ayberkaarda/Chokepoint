@@ -2,7 +2,9 @@ package loadgen
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -16,7 +18,9 @@ import (
 // most this many per wall-clock second, the first ones of each second. A run
 // at thousands of requests per second would otherwise flood the trace
 // backend, and the sampled requests are enough to follow one through the
-// proxy to the upstream.
+// proxy to the upstream. The other requests carry a traceparent with the
+// sampled flag off, so parent-based samplers downstream (the proxy's
+// default) do not record them either.
 const TracedPerSecond = 10
 
 const tracerName = "github.com/ayberkaarda/chokepoint/engine/internal/loadgen"
@@ -29,9 +33,12 @@ type runTracer struct {
 	tracer trace.Tracer
 	span   trace.Span
 	link   trace.Link
-	window atomic.Int64 // Unix second the count belongs to
-	count  atomic.Int64
+	// slot packs the Unix second (high bits) and the requests sampled in it
+	// (low countBits), updated with one compare-and-swap so the cap is exact.
+	slot atomic.Int64
 }
+
+const countBits = 20
 
 var propagator propagation.TextMapPropagator = propagation.TraceContext{}
 
@@ -43,7 +50,7 @@ func newRunTracer(tp trace.TracerProvider, id string, c *compiled) *runTracer {
 	kv := []attribute.KeyValue{
 		attribute.String("chokepoint.run.id", id),
 		attribute.String("http.request.method", c.method),
-		attribute.String("url.path", c.sc.Path),
+		attribute.String("url.path", pathOnly(c.sc.Path)), // the query may carry credentials
 		attribute.Int("chokepoint.run.stages", len(c.sc.Stages)),
 	}
 	if c.sc.Name != "" {
@@ -87,17 +94,41 @@ func (t *runTracer) sample() bool {
 	if t == nil {
 		return false
 	}
-	now := time.Now().Unix()
-	if w := t.window.Load(); w != now && t.window.CompareAndSwap(w, now) {
-		t.count.Store(0)
+	return t.sampleAt(time.Now().Unix())
+}
+
+func (t *runTracer) sampleAt(now int64) bool {
+	for {
+		cur := t.slot.Load()
+		sec, n := cur>>countBits, cur&(1<<countBits-1)
+		switch {
+		case sec > now:
+			return false // a later second is already counting
+		case sec < now:
+			n = 0
+		case n >= TracedPerSecond:
+			return false
+		}
+		if t.slot.CompareAndSwap(cur, now<<countBits|(n+1)) {
+			return true
+		}
 	}
-	return t.count.Add(1) <= TracedPerSecond
 }
 
 // start begins the client span of a sampled request and injects its
-// traceparent into req's header; nil when the request is not sampled.
+// traceparent into req's header; nil when the request is not sampled. An
+// unsampled request gets a traceparent of its own with the sampled flag
+// off. It does nothing when t is nil (tracing off).
 func (t *runTracer) start(req *http.Request, intended time.Time) trace.Span {
+	if t == nil {
+		return nil
+	}
 	if !t.sample() {
+		var sc trace.SpanContextConfig
+		_, _ = cryptorand.Read(sc.TraceID[:])
+		_, _ = cryptorand.Read(sc.SpanID[:])
+		ctx := trace.ContextWithSpanContext(req.Context(), trace.NewSpanContext(sc))
+		propagator.Inject(ctx, propagation.HeaderCarrier(req.Header))
 		return nil
 	}
 	ctx, span := t.tracer.Start(req.Context(), req.Method+" loadgen",
@@ -110,6 +141,11 @@ func (t *runTracer) start(req *http.Request, intended time.Time) trace.Span {
 		))
 	propagator.Inject(ctx, propagation.HeaderCarrier(req.Header))
 	return span
+}
+
+func pathOnly(p string) string {
+	path, _, _ := strings.Cut(p, "?")
+	return path
 }
 
 // finish ends a request's span (nil when it was not sampled).
