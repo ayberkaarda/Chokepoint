@@ -71,7 +71,7 @@ routes:
   # that take 300 ms. Hedged after the route's p95, those requests are
   # answered by their copy. Measured with two such upstreams (the hedge goes
   # to the other one) and budget_ratio 0.1, p99 dropped from about 300 ms to
-  # about 23 ms for about 2% extra upstream load (docs/benchmarks/m7-hedging.md);
+  # about 23 ms for about 5% extra upstream load (docs/benchmarks/m7-hedging.md);
   # this single-upstream demo with a 5% budget is not measured. Failed
   # attempts are retried within a budget.
   - match: { path_prefix: /catalog, method: [GET, HEAD] }
