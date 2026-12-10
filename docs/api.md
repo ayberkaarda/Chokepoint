@@ -31,7 +31,7 @@ State-changing endpoints and `/ws` refuse requests whose `Origin` header names a
 
 ### Credentials in upstream URLs
 
-Rules may carry credentials in upstream URLs (`http://user:pass@host`). The API never returns them: in every rules document it serves, the user information is replaced by `xxxxx` (`http://xxxxx@host`). The rules in force keep the real values. A document read from the API can be sent back unchanged: on `PUT /rules` (and `POST /rules/validate`) a URL whose user information is exactly `xxxxx` gets the real credentials of the base version restored, from the upstream of the same name (or, for a route's literal upstream URL, from the routes) with the same redacted URL. A placeholder that matches no stored URL (a new upstream, a changed host) is refused with `400`; send the real credentials then.
+Upstream URLs must not carry user information (`http://user:pass@host`): the proxy does not send it, so a rule set with such a URL (in `upstreams`, `endpoints` or a route's literal `upstream`) is refused with `422` and the problem `credentials in upstream URLs are not supported`, without the URL itself. The rules file is checked the same way at start-up and on `SIGHUP`. Credentials an upstream needs come from the client's own headers, which are forwarded unchanged.
 
 ### Versions and optimistic concurrency
 
@@ -105,7 +105,7 @@ curl -X PUT localhost:8081/rules \
 | Status | Meaning |
 |---|---|
 | `200` | Applied; the body is the new version (as `GET /rules`), `ETag` its number |
-| `400` | The body does not decode as YAML or JSON, has no `routes` field, carries a credential placeholder that matches no stored URL, or `If-Match` / `base_version` is malformed |
+| `400` | The body does not decode as YAML or JSON, has no `routes` field, or `If-Match` / `base_version` is malformed |
 | `409` | The base version is not current; `ETag` names the current one |
 | `413` | Body larger than 256 KiB |
 | `422` | The rules decode but are invalid; `details` lists every problem |

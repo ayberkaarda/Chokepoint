@@ -19,8 +19,8 @@ const SchemaID = "https://github.com/ayberkaarda/chokepoint/rules.schema.json"
 const durationPattern = `^\+?(0|(([0-9]+(\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+)$`
 
 // urlPattern matches what validateURL accepts: an http or https scheme in
-// any case (url.Parse lowers it) and a host.
-const urlPattern = `^[hH][tT][tT][pP]([sS])?://[^/?#]+`
+// any case (url.Parse lowers it) and a host without user information.
+const urlPattern = `^[hH][tT][tT][pP]([sS])?://[^/?#@]+([/?#].*)?$`
 
 // hedgeAfterPattern matches a hedge delay: a percentile p50 to p99.9 or a
 // duration (see ParseHedgeAfter, which also bounds both).

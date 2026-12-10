@@ -199,6 +199,10 @@ func TestValidateErrors(t *testing.T) {
 		{"bad endpoint", "upstreams: { a: { endpoints: [http://ok:1, 'nope'] } }", "upstreams.a"},
 		{"negative timeout", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, timeout: -1s }]", "timeout must not be negative"},
 		{"negative body timeout", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, body_timeout: -1s }]", "body_timeout must not be negative"},
+		{"credentials in upstream url", "upstreams: { a: { url: 'http://svc:hunter2@a:1' } }", "upstreams.a: credentials in upstream URLs are not supported"},
+		{"user in endpoint", "upstreams: { a: { endpoints: [http://ok:1, 'http://token@b:1'] } }", "upstreams.a: credentials in upstream URLs are not supported"},
+		{"credentials in route upstream", "routes: [{ match: { path_prefix: / }, upstream: 'http://u:p@a:1' }]", "routes[0]: upstream: credentials in upstream URLs are not supported"},
+		{"credentials in route upstream with named upstreams", "upstreams: { a: http://a:1 }\nroutes: [{ match: { path_prefix: / }, upstream: 'http://u:p@a:1' }]", "credentials in upstream URLs are not supported"},
 		{"bad duration", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, breaker: { error_rate: 0.5, min_requests: 1, open_for: soon } }]", "decode rules"},
 	}
 	for _, tt := range tests {

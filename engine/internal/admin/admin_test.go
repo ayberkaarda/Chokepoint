@@ -607,37 +607,6 @@ func TestHostAllowlist(t *testing.T) {
 	}
 }
 
-func TestRulesOutputRedactsCredentials(t *testing.T) {
-	f := newFixture(t, Options{})
-	doc := `
-upstreams:
-  orders: { url: "http://svc:hunter2@orders.internal:9001" }
-  pool: { endpoints: ["http://tokenuser@a.internal:1", "http://b.internal:1"] }
-routes:
-  - { match: { path_prefix: /orders }, upstream: orders }
-  - { match: { path_prefix: /raw }, upstream: "http://raw:s3cr3t@raw.internal:2" }
-`
-	resp, body := f.do(t, call{method: "PUT", path: "/rules", body: doc, header: map[string]string{"If-Match": `"1"`}})
-	for _, p := range []string{"", "/rules", "/rules?format=yaml", "/rules/versions/2", "/rules/versions/2?format=yaml"} {
-		if p != "" {
-			resp, body = f.do(t, call{method: "GET", path: p})
-		}
-		expect(t, resp, body, http.StatusOK)
-		for _, secret := range []string{"hunter2", "svc", "tokenuser", "s3cr3t", "raw:"} {
-			if strings.Contains(string(body), secret) {
-				t.Errorf("%q leaks %q: %s", p, secret, body)
-			}
-		}
-		if !strings.Contains(string(body), "xxxxx@orders.internal:9001") {
-			t.Errorf("%q: redacted URL missing: %s", p, body)
-		}
-	}
-	// The rules in force keep the credentials.
-	if got := f.apply.last().Upstreams["orders"].URL; got != "http://svc:hunter2@orders.internal:9001" {
-		t.Errorf("applied upstream = %q", got)
-	}
-}
-
 func TestIfMatchStrict(t *testing.T) {
 	f := newFixture(t, Options{})
 	for _, tag := range []string{`W/"1"`, `"1`, `1"`, `""1""`, `"1", "2"`, `*`, `"-1"`, `"+1"`, `" 1"`} {
@@ -848,49 +817,25 @@ routes:
   - { match: { path_prefix: /raw }, upstream: "http://raw:s3cr3t@raw.internal:2" }
 `
 
-func TestRedactedRoundTripKeepsCredentials(t *testing.T) {
+func TestCredentialsInUpstreamURLsRefused(t *testing.T) {
 	f := newFixture(t, Options{})
-	resp, body := f.do(t, call{method: "PUT", path: "/rules", body: credRules, header: map[string]string{"If-Match": `"1"`}})
-	expect(t, resp, body, http.StatusOK)
-	want := func(version int) {
-		t.Helper()
-		cfg := f.apply.last()
-		if cfg.Version != version || cfg.Upstreams["orders"].URL != "http://svc:hunter2@orders.internal:9001" ||
-			cfg.Upstreams["pool"].Endpoints[1] != "http://tok@a.internal:1" || cfg.Routes[2].Upstream != "http://raw:s3cr3t@raw.internal:2" {
-			t.Fatalf("credentials lost in version %d: %+v", version, cfg)
-		}
-	}
-	// YAML round trip.
-	resp, yamlDoc := f.do(t, call{method: "GET", path: "/rules?format=yaml"})
-	expect(t, resp, yamlDoc, http.StatusOK)
-	resp, body = f.do(t, call{method: "PUT", path: "/rules", body: string(yamlDoc), header: map[string]string{"If-Match": `"2"`}})
-	expect(t, resp, body, http.StatusOK)
-	want(3)
-	// JSON round trip of the "rules" object.
-	_, body = f.do(t, call{method: "GET", path: "/rules"})
-	raw := decode[map[string]json.RawMessage](t, body)["rules"]
-	resp, body = f.do(t, call{method: "PUT", path: "/rules", body: string(raw), header: map[string]string{"If-Match": `"3"`}})
-	expect(t, resp, body, http.StatusOK)
-	want(4)
-	// validate accepts the placeholder for stored URLs too.
-	resp, body = f.do(t, call{method: "POST", path: "/rules/validate", body: string(raw)})
-	expect(t, resp, body, http.StatusOK)
-
-	// A placeholder that matches no stored URL (a new host, or a new
-	// upstream) is refused, never applied as a credential.
-	for _, doc := range []string{
-		strings.Replace(string(yamlDoc), "orders.internal:9001", "other.internal:9001", 1),
-		"upstreams: {new: {url: 'http://xxxxx@new.internal:1'}}\nroutes: []",
-		"routes: [{match: {path_prefix: /n}, upstream: 'http://xxxxx@n.internal:1'}]",
+	for _, c := range []call{
+		{method: "PUT", path: "/rules", body: credRules, header: map[string]string{"If-Match": `"1"`}},
+		{method: "POST", path: "/rules/validate", body: credRules},
 	} {
-		resp, body = f.do(t, call{method: "PUT", path: "/rules", body: doc, header: map[string]string{"If-Match": `"4"`}})
-		expect(t, resp, body, http.StatusBadRequest)
-		if !strings.Contains(string(body), "placeholder") {
-			t.Errorf("body = %s", body)
+		resp, body := f.do(t, c)
+		expect(t, resp, body, http.StatusUnprocessableEntity)
+		if n := strings.Count(string(body), "credentials in upstream URLs are not supported"); n < 3 {
+			t.Errorf("%s %s: %d credential problems, want one per URL: %s", c.method, c.path, n, body)
+		}
+		for _, secret := range []string{"hunter2", "s3cr3t", "tok@"} {
+			if strings.Contains(string(body), secret) {
+				t.Errorf("%s %s: answer echoes %q: %s", c.method, c.path, secret, body)
+			}
 		}
 	}
-	if f.store.Current().Number != 4 {
-		t.Error("a refused placeholder changed the rules")
+	if f.store.Current().Number != 1 {
+		t.Error("rules with credentials were applied")
 	}
 }
 
