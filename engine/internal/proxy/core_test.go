@@ -164,7 +164,7 @@ func TestClientBodyEOFIsSticky(t *testing.T) {
 	if got, err := io.ReadAll(b); err != nil || string(got) != "payload" {
 		t.Fatalf("read %q, %v", got, err)
 	}
-	if n, err := b.Read(make([]byte, 8)); n != 0 || err != io.EOF {
+	if n, err := b.Read(make([]byte, 8)); n != 0 || !errors.Is(err, io.EOF) {
 		t.Errorf("read after the end = %d, %v; want 0, io.EOF", n, err)
 	}
 	if b.failed.Load() || b.timedOut.Load() {
