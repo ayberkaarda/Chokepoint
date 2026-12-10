@@ -46,6 +46,9 @@ func TestRunRateCountsOutcomes(t *testing.T) {
 	if r.AdmittedRPS != float64(r.Admitted) {
 		t.Errorf("rps %v over a 1s measured window, want %d", r.AdmittedRPS, r.Admitted)
 	}
+	if r.Codes["200"] != r.Admitted || r.Codes["429"] != r.Limited || r.ServerErrors != 0 {
+		t.Errorf("codes %v, server errors %d", r.Codes, r.ServerErrors)
+	}
 }
 
 func TestRunRateSkipsBeyondInFlight(t *testing.T) {
