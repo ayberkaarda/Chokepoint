@@ -125,8 +125,9 @@ func TestRetryReachesAnotherEndpoint(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || body != "ok" {
 			t.Fatalf("got %d %q", resp.StatusCode, body)
 		}
-		if a := resp.Header.Get(AttemptsHeader); a != "" && a != "2" {
-			t.Errorf("%s = %q", AttemptsHeader, a)
+		// Values, not Get: a forged upstream copy would sit behind the proxy's.
+		if v := resp.Header.Values(AttemptsHeader); len(v) > 1 || (len(v) == 1 && v[0] != "2") {
+			t.Errorf("%s = %q", AttemptsHeader, v)
 		}
 	}
 	// Every request that met the failing endpoint was retried on the other.
