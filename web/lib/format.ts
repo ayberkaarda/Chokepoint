@@ -9,6 +9,9 @@ export interface Figure {
 /** Milliseconds as "41 ms", "352 ms", "1.21 s", "0.3 ms". */
 export function ms(v: number | undefined | null): Figure {
   if (v === undefined || v === null || !Number.isFinite(v)) return { value: "–", unit: "" };
+  // Values that round up to 1000 ms are shown in seconds ("1 s", not "1000 ms");
+  // below that, rounding never crosses a unit.
+  if (v >= 999.5 && v < 1000) v = 1000;
   if (v >= 1000) return { value: trim(v / 1000, v >= 10_000 ? 1 : 2), unit: "s" };
   if (v >= 100) return { value: String(Math.round(v)), unit: "ms" };
   if (v >= 10) return { value: trim(v, 0), unit: "ms" };
