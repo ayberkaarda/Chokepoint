@@ -8,11 +8,42 @@ x-upstream: &upstream
 
 services:
   redis:
-    image: redis:7.4.1-alpine
+    image: redis:8.12.2-alpine
+    # Redis requires a password. It comes from REDIS_PASSWORD; when that is
+    # unset a random one is generated on the first start and kept in the
+    # redis-auth volume, which only Redis and the proxy mount (there is no
+    # fixed default). The config file keeps it out of the command line.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        umask 077
+        f=/run/redis-auth/password
+        p="$${REDIS_PASSWORD:-}"
+        case "$$p" in
+          *[!A-Za-z0-9._~+=/-]*)
+            echo "REDIS_PASSWORD may use only letters, digits and ._~+=/-" >&2
+            exit 1 ;;
+        esac
+        if [ -n "$$p" ]; then
+          printf '%s' "$$p" > "$$f"
+        elif [ ! -s "$$f" ]; then
+          od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > "$$f"
+        fi
+        chmod 0444 "$$f"
+        p="$$(cat "$$f")"
+        mkdir -p /usr/local/etc/redis
+        printf 'protected-mode yes\nrequirepass %s\n' "$$p" > /usr/local/etc/redis/redis.conf
+        exec docker-entrypoint.sh redis-server /usr/local/etc/redis/redis.conf
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    volumes:
+      - redis-auth:/run/redis-auth
     ports:
       - "127.0.0.1:6379:6379"
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/redis-auth/password)\" redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -110,8 +141,8 @@ services:
     # Contrib image is minimal (no shell); wrap it on alpine so wget exists for the healthcheck.
     build:
       dockerfile_inline: |
-        FROM otel/opentelemetry-collector-contrib:0.111.0 AS collector
-        FROM alpine:3.20
+        FROM otel/opentelemetry-collector-contrib:0.166.0 AS collector
+        FROM alpine:3.25.0
         COPY --from=collector /otelcol-contrib /otelcol-contrib
         USER 10001
         ENTRYPOINT ["/otelcol-contrib"]
@@ -133,11 +164,12 @@ services:
       retries: 12
 
   prometheus:
-    image: prom/prometheus:v2.55.1
+    image: prom/prometheus:v3.16.0
+    # No --web.enable-lifecycle: nothing needs /-/reload or /-/quit, and on
+    # loopback any local page could otherwise POST to them.
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
-      - --web.enable-lifecycle
       # Keep the exemplars (trace IDs) the collector exposes with histogram samples.
       - --enable-feature=exemplar-storage
     volumes:
@@ -151,7 +183,17 @@ services:
       retries: 12
 
   tempo:
-    image: grafana/tempo:2.6.1
+    # The Tempo image has no shell or wget since 2.7; wrap the binary on
+    # alpine, as for the collector, so the healthcheck can run.
+    build:
+      dockerfile_inline: |
+        FROM grafana/tempo:2.10.11 AS tempo
+        FROM alpine:3.25.0
+        COPY --from=tempo /tempo /tempo
+        RUN install -d -o 10001 -g 10001 /var/tempo
+        USER 10001:10001
+        ENTRYPOINT ["/tempo"]
+    image: chokepoint-tempo:dev
     command: ["-config.file=/etc/tempo/tempo.yaml"]
     volumes:
       - ./observability/tempo.yaml:/etc/tempo/tempo.yaml:ro
@@ -165,7 +207,7 @@ services:
       start_period: 15s
 
   grafana:
-    image: grafana/grafana:11.3.1
+    image: grafana/grafana:13.4.0
     # The admin password comes from GRAFANA_ADMIN_PASSWORD; when it is unset
     # a random one is generated at every start (there is no admin:admin).
     entrypoint:
@@ -207,7 +249,16 @@ services:
 
   proxy:
     <<: *upstream
-    command: ["/usr/local/bin/chokepoint"]
+    # REDIS_PASSWORD when set, otherwise the password Redis generated.
+    command:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$${REDIS_PASSWORD:-}" ]; then
+          REDIS_PASSWORD="$$(cat /run/redis-auth/password)" || exit 1
+          export REDIS_PASSWORD
+        fi
+        exec /usr/local/bin/chokepoint
     environment:
       CHOKEPOINT_LISTEN: ":8080"
       CHOKEPOINT_ADMIN_LISTEN: ":8081"
@@ -221,6 +272,7 @@ services:
       # loopback; containers on the Compose network can still reach it.
       CHOKEPOINT_ADMIN_INSECURE: "true"
       REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       # Capture explorer and replay: on for the demo, in memory only (a
       # bounded ring; restarts clear it). CHOKEPOINT_CAPTURE=false turns it
       # off. To persist captures in SQLite add
@@ -242,6 +294,7 @@ services:
       OTEL_SERVICE_NAME: chokepoint-proxy
     volumes:
       - ./chokepoint/rules.yaml:/etc/chokepoint/rules.yaml:ro
+      - redis-auth:/run/redis-auth:ro
     ports:
       - "8080:8080"
       - "127.0.0.1:8081:8081"
@@ -317,3 +370,6 @@ services:
       timeout: 3s
       retries: 20
       start_period: 10s
+
+volumes:
+  redis-auth:

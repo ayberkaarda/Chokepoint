@@ -21,13 +21,16 @@ import (
 // under test.
 const RedisEnv = "CHOKEPOINT_TEST_REDIS"
 
+// RedisPasswordEnv names the password of that Redis (empty: no AUTH).
+const RedisPasswordEnv = "CHOKEPOINT_TEST_REDIS_PASSWORD"
+
 func testRedis(t *testing.T) *redis.Client {
 	t.Helper()
 	addr := os.Getenv(RedisEnv)
 	if addr == "" {
 		t.Skipf("%s not set; skipping tests against a real Redis", RedisEnv)
 	}
-	c := redis.NewClient(&redis.Options{Addr: addr, DisableIdentity: true})
+	c := redis.NewClient(&redis.Options{Addr: addr, Password: os.Getenv(RedisPasswordEnv), DisableIdentity: true})
 	t.Cleanup(func() { _ = c.Close() })
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -186,7 +189,7 @@ func TestSlidingWindowSteadyOverloadAccuracy(t *testing.T) {
 // share one limit through Redis, using the Redis server clock.
 func TestSlidingWindowSharedAcrossClients(t *testing.T) {
 	c1 := testRedis(t)
-	c2 := redis.NewClient(&redis.Options{Addr: os.Getenv(RedisEnv), DisableIdentity: true})
+	c2 := redis.NewClient(&redis.Options{Addr: os.Getenv(RedisEnv), Password: os.Getenv(RedisPasswordEnv), DisableIdentity: true})
 	defer func() { _ = c2.Close() }()
 	name := uniqueName(t)
 	a := NewSlidingWindowCounter(c1, name, 50, time.Minute)
@@ -452,7 +455,7 @@ func TestSlidingWindowPoolTimeoutNoBackoff(t *testing.T) {
 		t.Skipf("%s not set", RedisEnv)
 	}
 	c := redis.NewClient(&redis.Options{
-		Addr: addr, DisableIdentity: true, MaxRetries: -1, ContextTimeoutEnabled: true,
+		Addr: addr, Password: os.Getenv(RedisPasswordEnv), DisableIdentity: true, MaxRetries: -1, ContextTimeoutEnabled: true,
 		PoolSize: 1, PoolTimeout: 20 * time.Millisecond,
 	})
 	defer func() { _ = c.Close() }()
@@ -461,7 +464,7 @@ func TestSlidingWindowPoolTimeoutNoBackoff(t *testing.T) {
 	held := make(chan error, 1)
 	go func() { held <- c.BLPop(context.Background(), 5*time.Second, list).Err() }()
 	defer func() {
-		r := redis.NewClient(&redis.Options{Addr: addr, DisableIdentity: true})
+		r := redis.NewClient(&redis.Options{Addr: addr, Password: os.Getenv(RedisPasswordEnv), DisableIdentity: true})
 		defer func() { _ = r.Close() }()
 		_ = r.RPush(context.Background(), list, "go").Err()
 		if err := <-held; err != nil {

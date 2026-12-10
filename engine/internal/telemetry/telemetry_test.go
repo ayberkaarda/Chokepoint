@@ -192,11 +192,11 @@ func TestTracerProviderLimitsSpanSize(t *testing.T) {
 	}
 	size := 0
 	for _, kv := range spans[0].Attributes {
-		size += len(kv.Value.Emit())
+		size += len(kv.Value.String())
 	}
 	for _, e := range spans[0].Events {
 		for _, kv := range e.Attributes {
-			size += len(kv.Value.Emit())
+			size += len(kv.Value.String())
 		}
 	}
 	t.Logf("retained attribute bytes of one span: %d (%d attributes, %d events)", size, len(spans[0].Attributes), len(spans[0].Events))

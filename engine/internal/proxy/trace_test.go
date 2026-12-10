@@ -484,7 +484,7 @@ func TestSpanAttributesBounded(t *testing.T) {
 	for _, s := range waitSpans(t, rec, 2) {
 		n := 0
 		for _, kv := range s.Attributes() {
-			v := kv.Value.Emit()
+			v := kv.Value.String()
 			if len(v) > MaxSpanAttrLen {
 				t.Errorf("%s span: %s is %d bytes, want at most %d", s.SpanKind(), kv.Key, len(v), MaxSpanAttrLen)
 			}
@@ -519,7 +519,7 @@ func TestSpanAttributesBounded(t *testing.T) {
 		for _, e := range s.Events() {
 			events++
 			for _, kv := range e.Attributes {
-				if n := len(kv.Value.Emit()); n > MaxSpanAttrLen {
+				if n := len(kv.Value.String()); n > MaxSpanAttrLen {
 					t.Errorf("%s span: event %s attribute %s is %d bytes", s.SpanKind(), e.Name, kv.Key, n)
 				}
 			}

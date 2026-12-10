@@ -439,7 +439,7 @@ func TestTwoProxiesShareRedisLimit(t *testing.T) {
 	}}
 	var fs []*fixture
 	for i := 0; i < 2; i++ {
-		rdb := redis.NewClient(&redis.Options{Addr: addr, DisableIdentity: true})
+		rdb := redis.NewClient(&redis.Options{Addr: addr, Password: os.Getenv("CHOKEPOINT_TEST_REDIS_PASSWORD"), DisableIdentity: true})
 		t.Cleanup(func() { _ = rdb.Close() })
 		fs = append(fs, newFixture(t, cfg, Options{Redis: rdb}))
 	}

@@ -118,7 +118,7 @@ A local bucket enforces the limit per replica, so two replicas admit about twice
 
 - CPU: $CPU
 - Docker: $DOCKER
-- Images: \`chokepoint-engine:dev\` and \`chokepoint-bench:dev\` (Go $GOV), \`redis:7.4.1-alpine\`
+- Images: \`chokepoint-engine:dev\` and \`chokepoint-bench:dev\` (Go $GOV), \`redis:8.12.2-alpine\`
 
 ## Reproduce
 
