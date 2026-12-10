@@ -9,20 +9,25 @@
 #                                  throwaway Compose project, run the demo, then
 #                                  remove every container, network and volume of it
 #   scripts/demo-p5.sh --short     a 15 s ramp (CI); the default ramp lasts 40 s
+#   scripts/demo-p5.sh --no-compare
+#                                  skip the last step, which runs the ramp a second time
+#                                  and compares the two runs (JSON and HTML report)
 #
 # Env: ADMIN_URL, CHOKEPOINT_ADMIN_TOKEN, DEMO_PROJECT, REPORT_OUT (file for the
-# final report JSON), RAMP_FROM, RAMP_TO, RAMP_SECONDS, SLO_MS
+# final report JSON), COMPARE_OUT (file for the HTML comparison), RAMP_FROM,
+# RAMP_TO, RAMP_SECONDS, SLO_MS
 # Needs curl; python3 (optional) prints the per-second table.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ADMIN="${ADMIN_URL:-http://localhost:8081}"
 PROJECT="${DEMO_PROJECT:-chokepoint-p5demo}"
-COMPOSE=0
+COMPOSE=0 COMPARE=1
 FROM="${RAMP_FROM:-50}" TO="${RAMP_TO:-800}" SECONDS_RAMP="${RAMP_SECONDS:-40}" SLO_MS="${SLO_MS:-250}"
 for arg in "$@"; do
   case "$arg" in
     --compose) COMPOSE=1 ;;
+    --no-compare) COMPARE=0 ;;
     --short) FROM="${RAMP_FROM:-100}" TO="${RAMP_TO:-700}" SECONDS_RAMP="${RAMP_SECONDS:-15}" ;;
     *) echo "unknown argument: $arg" >&2; exit 2 ;;
   esac
@@ -165,3 +170,46 @@ if (( SUST_INT < 200 || SUST_INT > 450 || SUST_INT > KNEE_INT )); then
   exit 1
 fi
 echo "ok   breaking point ($CONFIDENCE confidence): goodput fell short of the offered rate at second ${KNEE_SEC}, ${KNEE_RPS} req/s offered (last ok ${KNEE_OK} req/s, peak goodput ${PEAK} req/s); max sustainable rate with p99 <= ${SLO_MS} ms: ${MAX_SUST} req/s"
+
+[[ "$COMPARE" == 1 ]] || exit 0
+
+# Comparative report (M4): run the same ramp again and compare the two runs,
+# as one would before and after a rule change. On an unchanged stack the
+# breaking point must reproduce.
+echo "== 4. wait for the upstream to drain, then run the same ramp again"
+sleep 12
+START="$(admin -X POST "$ADMIN/loadgen/runs" -H 'Content-Type: application/json' --data "$SCENARIO")"
+ID_B="$(echo "$START" | field id)"
+[[ -n "$ID_B" ]] || { echo "FAIL: no run id in $START" >&2; exit 1; }
+for _ in $(seq 1 $((SECONDS_RAMP + 60))); do
+  sleep 1
+  STATUS_B="$(admin "$ADMIN/loadgen/runs/$ID_B" | field status)"
+  [[ "$STATUS_B" == "running" ]] || break
+done
+[[ "$STATUS_B" == "completed" ]] || { echo "FAIL: run $ID_B ended as '$STATUS_B'" >&2; exit 1; }
+echo "   run $ID_B completed"
+
+echo "== 5. GET /loadgen/compare?a=$ID&b=$ID_B"
+CMP="$(admin "$ADMIN/loadgen/compare?a=$ID&b=$ID_B")"
+KNEE_D="$(echo "$CMP" | grep -o '"knee_offered_rps":{[^}]*}' || true)"
+[[ -n "$KNEE_D" ]] || { echo "FAIL: the comparison has no knee delta: $CMP" | head -c 2000 >&2; exit 1; }
+KNEE_A="$(echo "$KNEE_D" | field a)" KNEE_B="$(echo "$KNEE_D" | field b)" KNEE_PCT="$(echo "$KNEE_D" | field delta_pct)"
+P99_D="$(echo "$CMP" | grep -o '"latency_p99_ms":{[^}]*}' | head -n1)"
+echo "   knee A ${KNEE_A} req/s, B ${KNEE_B} req/s (${KNEE_PCT}%); overall p99 A $(echo "$P99_D" | field a) ms, B $(echo "$P99_D" | field b) ms"
+PCT_INT="${KNEE_PCT%%.*}"; PCT_INT="${PCT_INT#-}"
+if (( PCT_INT > 20 )); then
+  echo "FAIL: the knee moved by ${KNEE_PCT}% between two runs of the same ramp" >&2
+  exit 1
+fi
+
+echo "== 6. GET /loadgen/compare.html?a=$ID&b=$ID_B (self-contained HTML report)"
+HTML_FILE="${COMPARE_OUT:-$(mktemp)}"
+HEADERS="$(curl -fsS --max-time 15 "${AUTH[@]}" -D - -o "$HTML_FILE" "$ADMIN/loadgen/compare.html?a=$ID&b=$ID_B")"
+echo "$HEADERS" | grep -qi '^content-type: text/html' || { echo "FAIL: not HTML: $HEADERS" >&2; exit 1; }
+echo "$HEADERS" | grep -qi "^content-security-policy: default-src 'none'" || { echo "FAIL: no strict CSP: $HEADERS" >&2; exit 1; }
+if grep -qi '<script' "$HTML_FILE" || [[ "$(grep -c '<svg ' "$HTML_FILE")" -lt 3 ]]; then
+  echo "FAIL: the HTML report has a script or lacks its charts" >&2
+  exit 1
+fi
+echo "ok   comparison: the knee reproduced within ${KNEE_PCT}% (A ${KNEE_A}, B ${KNEE_B} req/s); HTML report $(wc -c < "$HTML_FILE") bytes, strict CSP, no scripts${COMPARE_OUT:+, saved to $COMPARE_OUT}"
+[[ -n "${COMPARE_OUT:-}" ]] || rm -f "$HTML_FILE"
