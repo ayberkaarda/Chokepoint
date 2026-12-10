@@ -176,6 +176,10 @@ export function ReplayView({ id }: { id: string }) {
     } catch (e) {
       if (e instanceof AdminError) {
         if (e.status === 429) setProblems(["Four replays are already running. Retry in a second."]);
+        else if (e.status === 404)
+          setProblems([
+            "This exchange has left the capture store (the ring keeps only the newest entries), so it can no longer be replayed. Pick a newer capture, or raise CHOKEPOINT_CAPTURE_CAPACITY.",
+          ]);
         else setProblems(e.details.length ? e.details : [e.message]);
       } else {
         setProblems([e instanceof Error ? e.message : String(e)]);

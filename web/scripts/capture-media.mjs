@@ -68,12 +68,15 @@ async function screens() {
   // Let the histogram fill with the fault and the metrics catch up.
   await sleep(25_000);
 
-  const shot = async (name, url, prepare) => {
-    await page.goto(base + url, { waitUntil: "domcontentloaded" });
-    await sleep(6000);
+  // The capture ring turns over in seconds under demo traffic: a URL may be a
+  // function so its capture id is chosen just before the page opens.
+  const shot = async (name, url, prepare, fullPage = true, wait = 6000) => {
+    const u = typeof url === "function" ? await url() : url;
+    await page.goto(base + u, { waitUntil: "domcontentloaded" });
+    await sleep(wait);
     if (prepare) await prepare(page);
     await page.mouse.move(0, 0);
-    await page.screenshot({ path: path.join(out, name), fullPage: true });
+    await page.screenshot({ path: path.join(out, name), fullPage });
     console.log("saved", name);
   };
 
@@ -87,19 +90,23 @@ async function screens() {
     await draftRuleEdit(p);
     await sleep(2500);
   });
+  const held = () => latestCapture(page, "route:/orders method:POST latency:>250ms");
   await shot(
     "04-capture-explorer.png",
-    "/captures?q=" + encodeURIComponent("route:/orders method:POST"),
-    async (p) => {
-      await p.getByRole("row").nth(1).click();
-      await sleep(1500);
-    },
+    async () => `/captures?q=${encodeURIComponent("route:/orders")}&id=${await held()}`,
+    undefined,
+    false,
   );
-  const id = await latestCapture(page, "route:/orders method:POST latency:>250ms");
-  await shot("05-replay-diff.png", `/captures/${id}`, async (p) => {
-    await editAndReplay(p);
-    await sleep(2500);
-  });
+  await shot(
+    "05-replay-diff.png",
+    async () => `/captures/${await held()}`,
+    async (p) => {
+      await editAndReplay(p);
+      await sleep(2500);
+    },
+    true,
+    2500,
+  );
   await shot("06-load-run.png", "/load");
   await browser.close();
 }
@@ -128,14 +135,11 @@ async function draftRuleEdit(page) {
 
 /** In the replay drawer: change the order's quantity and replay. */
 async function editAndReplay(page) {
-  const body = page.getByRole("textbox", { name: /body/i });
+  const body = page.locator("#replay-body");
   const text = await body.inputValue();
   await body.fill(text.replace(/"qty":\s*\d+/, '"qty": 5'));
   await page.getByRole("button", { name: "Replay request" }).click();
-  await page
-    .getByText(/changed/)
-    .first()
-    .waitFor({ timeout: 15000 });
+  await page.getByRole("heading", { name: "Response diff" }).waitFor({ timeout: 15000 });
 }
 
 async function frames() {
