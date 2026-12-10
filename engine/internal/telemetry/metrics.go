@@ -83,3 +83,20 @@ func (m *RequestMetrics) option(route string, code int) metric.MeasurementOption
 	o, _ := m.attrs.LoadOrStore(k, metric.WithAttributeSet(attribute.NewSet(kv...)))
 	return o.(metric.MeasurementOption)
 }
+
+// Prune drops the cached attribute options of every route for which keep
+// returns false. The cache is filled on demand from route labels, so without
+// pruning it would grow with every route a hot reload ever introduced. Call
+// it after a rule change with the routes still in force. A request still in
+// flight on a removed route may add its entry back; the next Prune removes it.
+func (m *RequestMetrics) Prune(keep func(route string) bool) {
+	if m == nil {
+		return
+	}
+	m.attrs.Range(func(k, _ any) bool {
+		if !keep(k.(attrKey).route) {
+			m.attrs.Delete(k)
+		}
+		return true
+	})
+}

@@ -46,6 +46,7 @@ type Proxy struct {
 	transport http.RoundTripper
 	idle      interface{ CloseIdleConnections() }
 	metrics   *telemetry.RequestMetrics
+	stats     Recorder
 	log       *slog.Logger
 	tracing   bool
 	chain     http.Handler
@@ -59,7 +60,11 @@ type Options struct {
 	// Transport carries upstream requests; nil uses NewTransport().
 	Transport http.RoundTripper
 	Metrics   *telemetry.RequestMetrics
-	Log       *slog.Logger
+	// Stats, when set, receives every finished request (except upgraded
+	// connections, whose lifetime is not a latency) under the same route
+	// label as Metrics.
+	Stats Recorder
+	Log   *slog.Logger
 	// UpstreamTimeout (upstream inactivity before response headers) and
 	// BodyTimeout (idle gap while reading the request body) are the route
 	// defaults; zero picks DefaultUpstreamTimeout and DefaultBodyTimeout,
@@ -75,6 +80,12 @@ type Options struct {
 	// Policies, when set, builds per-route policy state (Route.Policy) each
 	// time a table is compiled; the Stages read it with RouteFrom.
 	Policies Policies
+}
+
+// Recorder receives one sample per finished request; the stats engine
+// implements it.
+type Recorder interface {
+	Record(route string, status int, d time.Duration)
 }
 
 // New builds a proxy serving cfg.
@@ -93,6 +104,7 @@ func New(cfg *config.Config, opts Options) *Proxy {
 		},
 		transport: opts.Transport,
 		metrics:   opts.Metrics,
+		stats:     opts.Stats,
 		log:       opts.Log,
 		tracing:   opts.Tracing,
 		policies:  opts.Policies,

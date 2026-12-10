@@ -121,3 +121,37 @@ func TestRequestMetrics(t *testing.T) {
 		t.Errorf("metrics found = %v", found)
 	}
 }
+
+func TestPruneDropsRemovedRoutes(t *testing.T) {
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(sdkmetric.NewManualReader()))
+	defer func() { _ = mp.Shutdown(context.Background()) }()
+	m, err := NewRequestMetrics(mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm, err := NewPolicyMetrics(mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range []string{"/a", "/b"} {
+		m.Record(context.Background(), r, 200, time.Millisecond)
+		pm.Rejected(context.Background(), r)
+	}
+	keep := func(r string) bool { return r == "/a" }
+	m.Prune(keep)
+	pm.Prune(keep)
+
+	routes := map[string]bool{}
+	m.attrs.Range(func(k, _ any) bool { routes[k.(attrKey).route] = true; return true })
+	if !routes["/a"] || routes["/b"] {
+		t.Errorf("request metric cache routes = %v, want only /a", routes)
+	}
+	if _, ok := pm.attrs.Load("/b"); ok {
+		t.Error("policy metric cache still holds /b")
+	}
+	if _, ok := pm.attrs.Load("/a"); !ok {
+		t.Error("policy metric cache lost /a")
+	}
+	var nilM *RequestMetrics
+	nilM.Prune(keep) // must not panic
+}

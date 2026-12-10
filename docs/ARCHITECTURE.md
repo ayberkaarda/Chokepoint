@@ -2,7 +2,7 @@
 
 Chokepoint is one reverse proxy core used three ways from one dashboard: as a gateway (routing, rate limiting, circuit breaking, live percentiles, hot-reloaded rules), as an inspector (capture, filter, edit and replay, diff) and as a chaos and load studio (fault injection, load runs, breaking-point reports).
 
-This document describes the target design. The forwarding core (P1), the rate limiters and the circuit breaker (P2) are built; the other components arrive phase by phase as listed in the [README](../README.md#project-status).
+This document describes the target design. The forwarding core (P1), the rate limiters and the circuit breaker (P2), and the stats engine, admin API and versioned hot-reloaded rules (P3) are built; the other components arrive phase by phase as listed in the [README](../README.md#project-status).
 
 ## Components
 
@@ -47,7 +47,7 @@ flowchart LR
   Proxy -.-> OTEL
 ```
 
-The middleware chain runs in a fixed order: an outermost observe stage (status, duration and route of every request, recorded once the rest of the chain is done), route match, then the rate limiter, circuit breaker, fault injector and capture tap slots, and finally the forwarding step. The capture tap wraps the forwarding step, so it sees the upstream response. The observe, route match and forward stages arrived in P1, the rate limiter and circuit breaker stages in P2; the fault injector and capture tap slots pass requests through unchanged until P5 and P4 plug them in. The proxy exports traces and metrics over OTLP to an OpenTelemetry Collector, which fans out to Prometheus (metrics) and Tempo (traces); Grafana reads both through provisioned data sources and dashboards.
+The middleware chain runs in a fixed order: an outermost observe stage (status, duration and route of every request, recorded once the rest of the chain is done), route match, then the rate limiter, circuit breaker, fault injector and capture tap slots, and finally the forwarding step. The capture tap wraps the forwarding step, so it sees the upstream response. The observe stage also feeds the per-route stats engine (P3). The observe, route match and forward stages arrived in P1, the rate limiter and circuit breaker stages in P2; the fault injector and capture tap slots pass requests through unchanged until P5 and P4 plug them in. The proxy exports traces and metrics over OTLP to an OpenTelemetry Collector, which fans out to Prometheus (metrics) and Tempo (traces); Grafana reads both through provisioned data sources and dashboards.
 
 ## Critical path: a request through the chain with a hot-reloaded rule
 
@@ -86,10 +86,11 @@ The Go module is `github.com/ayberkaarda/chokepoint/engine`. Binaries live under
 | `internal/limiter` | `TokenBucket` (lock-free on atomics; per-key buckets in sharded LRUs, at most 65,536 keys) and `SlidingWindowCounter` (Redis Lua script, one round trip, local token bucket fallback with back-off when Redis cannot decide; [ADR-0003](adr/0003-sliding-window-rate-limit.md)) |
 | `internal/breaker` | Closed / open / half-open state machine with rolling buckets and a half-open probe quota |
 | `internal/policy` | Builds each route's limiter and breaker when the routing table is compiled and provides the limiter (`429`) and breaker (`503`) chain stages |
-| `internal/stats` | Per-route ring of one-second histograms, merged for 1-minute and 5-minute windows |
+| `internal/stats` | Per-route ring of one-second log-linear latency histograms (relative error at most 1/64, no raw samples), merged on read for windows up to 5 minutes; lock-free and allocation-free on the record path |
 | `internal/capture` | Bounded ring buffer, body size cap, header redaction list (`Authorization`, `Cookie`), optional SQLite store |
 | `internal/loadgen` | Open-model scheduler that fires at intended times and measures from the intended start; closed-model workers; ramp profiles |
-| `internal/admin` | REST and WebSocket API, rule versions, run reports |
+| `internal/admin` | REST and WebSocket API ([reference](api.md)): rules, versions, rollback, statistics, a one-frame-per-second stats stream; run reports later |
+| `internal/rules` | Versioned rule store: validates, numbers and applies rule sets, keeps a bounded in-memory history, optimistic concurrency ([ADR-0004](adr/0004-versioned-rules-hot-reload.md)) |
 | `internal/config` | Rule parsing, validation and compilation into an immutable snapshot |
 | `internal/telemetry` | OpenTelemetry setup (OTLP/HTTP), disabled cleanly when no endpoint is configured |
 
@@ -97,7 +98,7 @@ The dashboard in `web/` (Next.js) is planned to hold the traffic sparkline wall,
 
 ## Rule model
 
-Rules are a versioned document (YAML or JSON). A new version is validated and compiled as a whole, then swapped in atomically.
+Rules are a versioned document (YAML or JSON). A new version is validated and compiled as a whole, then swapped in atomically. Version numbers are assigned by the proxy (the `version` field of a submitted document is ignored).
 
 ```yaml
 version: 42
@@ -125,6 +126,14 @@ Per-route policy state is built while the routing table is compiled and stored i
 - **Rate limiter stage.** The key selector picks the bucket: empty for one bucket per route, `ip` for the connection's peer address with IPv6 reduced to its /64 (`X-Forwarded-For` is ignored because clients can forge it), or `header:<Name>` (requests without the header share one bucket). Long key values are replaced by a fixed-size digest before they reach memory or Redis. `token_bucket` is local to each replica; `sliding_window` is shared by all replicas through Redis (`REDIS_ADDR`) with a single-round-trip Lua script that reads the Redis clock. A rejected request gets `429` with `Retry-After`; decided responses carry `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (replacing any the upstream sent). When Redis fails, exceeds `CHOKEPOINT_REDIS_TIMEOUT` (default 100 ms) or has no free pooled connection, a local per-key token bucket with the same limit decides instead (the limit then holds per replica), the request is counted in `chokepoint_ratelimit_backend_errors_total`, and after a backend failure Redis is skipped for one second. `REDIS_USERNAME`, `REDIS_PASSWORD`, `REDIS_TLS` and `CHOKEPOINT_REDIS_POOL_SIZE` configure the client; the script needs a single Redis node (standalone or Sentinel). Without `REDIS_ADDR`, `sliding_window` routes use a local token bucket. Design and accuracy: [ADR-0003](adr/0003-sliding-window-rate-limit.md).
 - **Circuit breaker stage.** While a route's breaker is open the request gets `503` with `Retry-After` and the upstream is not contacted. Otherwise the request is forwarded and its outcome recorded as soon as the response status is known (headers written or `101` hijack), so a long stream or WebSocket tunnel never holds a half-open probe slot for its lifetime. A failure is a `5xx` caused by the upstream, sent by it or generated by the proxy (`502`, `504`); `4xx` and `101` are successes; requests that end without a status (the client left, `499`) and the proxy's own refusals (shutting down, upgrade impossible) are ignored: they free their slot without being counted. After `open_for` the breaker lets a quota of probes through half-open and closes when they succeed.
 - **Metrics.** `chokepoint_ratelimit_rejected_total{route}`, `chokepoint_ratelimit_backend_errors_total` and `chokepoint_breaker_state{route}` (0 closed, 1 open, 2 half-open, observed from the live routes only, so removed routes disappear), next to the P1 request metrics.
+
+## Versioned rules and hot reload
+
+The rules file is version 1 (or its own `version`) at start-up. `PUT /rules` on the admin API, `POST /rules/rollback/{n}` and `SIGHUP` (re-read the file) each apply a new version: the rule store validates it, assigns the next number, compiles the routing table and stores it in the proxy's `atomic.Pointer`, then forgets per-route state of removed routes (stats rings, cached metric labels). Requests in flight keep the route they matched, with its timeouts, pool, limiter and breaker. A write names the version it is based on (`If-Match` or `base_version`) and is refused with `409` when another write came first. The last 50 versions are kept in memory, not persisted: a restart starts from the rules file. Details: [ADR-0004](adr/0004-versioned-rules-hot-reload.md); acceptance (2000 req/s with a rule change every 250 ms, no 5xx): [benchmark](benchmarks/p3-hot-reload.md).
+
+## Statistics and the admin API
+
+Every finished request (not upgraded tunnels) is recorded by the stats engine under its route label, the same label the metrics use: the route's path prefix, or `unmatched`. Each route keeps a ring of one-second slots with counts, status classes, the exact maximum and a log-linear latency histogram; a window snapshot (count, 5xx, request rate, error rate, p50/p95/p99, max, a coarse histogram and status classes) merges the slots on read. The admin API serves snapshots and per-second series over REST and pushes one frame per second over a WebSocket, with slow clients dropped instead of blocking the others. Every endpoint but `/healthz` checks the `Host` header against an allowlist (against DNS rebinding) and requires a bearer token when `CHOKEPOINT_ADMIN_TOKEN` is set; state-changing endpoints and the WebSocket refuse foreign browser origins; credentials in upstream URLs are redacted from every rules document served; rules documents are decoded strictly (no YAML aliases, no unknown fields) and size-capped; Compose binds the admin port to loopback. Snapshots and frames cover complete seconds only. Reference: [docs/api.md](api.md).
 
 ## Core engineering problems
 

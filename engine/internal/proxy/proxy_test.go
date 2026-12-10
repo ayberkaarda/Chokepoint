@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -176,5 +178,50 @@ func TestJoinPath(t *testing.T) {
 		if got := joinPath(in[0], in[1]); got != want {
 			t.Errorf("joinPath(%q, %q) = %q, want %q", in[0], in[1], got, want)
 		}
+	}
+}
+
+type recorded struct {
+	route string
+	code  int
+}
+
+type fakeRecorder struct {
+	mu  sync.Mutex
+	got []recorded
+}
+
+func (f *fakeRecorder) Record(route string, status int, d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if d < 0 {
+		route += " (negative duration)"
+	}
+	f.got = append(f.got, recorded{route, status})
+}
+
+func TestStatsRecorderSeesEveryRequest(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer up.Close()
+	rec := &fakeRecorder{}
+	p := New(&config.Config{Routes: []config.Route{{Match: config.Match{PathPrefix: "/a"}, Upstream: up.URL}}},
+		Options{Stats: rec})
+	defer p.CloseIdleConnections()
+	front := httptest.NewServer(p.Handler())
+	defer front.Close()
+	for _, path := range []string{"/a/1", "/b"} {
+		resp, err := front.Client().Get(front.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	want := []recorded{{"/a", http.StatusAccepted}, {UnmatchedRoute, http.StatusNotFound}}
+	if len(rec.got) != 2 || rec.got[0] != want[0] || rec.got[1] != want[1] {
+		t.Errorf("recorded %v, want %v", rec.got, want)
 	}
 }

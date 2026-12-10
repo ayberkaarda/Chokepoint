@@ -5,6 +5,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,6 +27,10 @@ type RateResult struct {
 	Limited  int64 `json:"limited"`  // 429
 	Other    int64 `json:"other"`    // any other status
 	Errors   int64 `json:"errors"`   // transport errors
+	// ServerErrors counts 5xx responses (a subset of Other).
+	ServerErrors int64 `json:"server_errors"`
+	// Codes counts responses by status code ("0" for codes outside 100..599).
+	Codes map[string]int64 `json:"codes"`
 	// AdmittedRPS is Admitted divided by the measured (post warm-up) time.
 	AdmittedRPS float64 `json:"admitted_rps"`
 	// AdmittedPerTarget splits Admitted by target, in Targets order.
@@ -69,6 +74,7 @@ func RunRate(parent context.Context, client *http.Client, spec RateSpec) RateRes
 	perSecond := make([]atomic.Int64, seconds)
 	perTarget := make([]atomic.Int64, len(targets))
 	var admitted, limited, other, errs, sent, skipped atomic.Int64
+	var codes [600]atomic.Int64
 
 	ctx, cancel := context.WithTimeout(parent, dur+5*time.Second)
 	defer cancel()
@@ -125,6 +131,11 @@ func RunRate(parent context.Context, client *http.Client, spec RateSpec) RateRes
 			if !count {
 				return
 			}
+			if resp.StatusCode >= 100 && resp.StatusCode < len(codes) {
+				codes[resp.StatusCode].Add(1)
+			} else {
+				codes[0].Add(1)
+			}
 			switch {
 			case resp.StatusCode >= 200 && resp.StatusCode < 300:
 				admitted.Add(1)
@@ -144,6 +155,15 @@ func RunRate(parent context.Context, client *http.Client, spec RateSpec) RateRes
 	res.Sent, res.Skipped = sent.Load(), skipped.Load()
 	res.Admitted, res.Limited, res.Other, res.Errors = admitted.Load(), limited.Load(), other.Load(), errs.Load()
 	res.AdmittedRPS = float64(res.Admitted) / measured.Seconds()
+	res.Codes = map[string]int64{}
+	for code := range codes {
+		if n := codes[code].Load(); n > 0 {
+			res.Codes[strconv.Itoa(code)] = n
+			if code >= 500 {
+				res.ServerErrors += n
+			}
+		}
+	}
 	for i := range perTarget {
 		res.AdmittedPerTarget[i] = perTarget[i].Load()
 	}

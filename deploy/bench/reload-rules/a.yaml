@@ -1,0 +1,19 @@
+# Hot reload benchmark, rule set A (also the start-up rules). The load goes to
+# /hot, present in every set; the sets differ in /hot's timeouts, upstream
+# definition and policies, a limiter on /other and the /extra route.
+version: 1
+
+upstreams:
+  main: { url: "http://upstream:9001" }
+
+routes:
+  - match: { path_prefix: /hot }
+    upstream: main
+    timeout: 5s
+
+  - match: { path_prefix: /other }
+    upstream: main
+    rate_limit: { algo: token_bucket, limit: 10, window: 1s }
+
+  - match: { path_prefix: /extra }
+    upstream: main

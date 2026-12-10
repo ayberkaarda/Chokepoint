@@ -1,6 +1,8 @@
 package config
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,20 +51,95 @@ func TestLoadFixture(t *testing.T) {
 	}
 }
 
-// TestLoadDeployRules keeps the engine loader and the shipped default rules in step.
+// TestLoadDeployRules keeps the strict loader and every shipped rules file
+// (the default rules and the benchmark rules) in step.
 func TestLoadDeployRules(t *testing.T) {
-	path := filepath.Join("..", "..", "..", "deploy", "chokepoint", "rules.yaml")
-	if _, err := os.Stat(path); err != nil {
-		t.Skipf("default rules not present: %v", err)
+	deploy := filepath.Join("..", "..", "..", "deploy")
+	if _, err := os.Stat(filepath.Join(deploy, "chokepoint", "rules.yaml")); err != nil {
+		t.Skipf("deploy rules not present: %v", err)
 	}
-	cfg, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load(%s): %v", path, err)
-	}
-	for i, r := range cfg.Routes {
-		if _, ok := cfg.UpstreamURL(r.Upstream); !ok {
-			t.Errorf("routes[%d]: upstream %q does not resolve", i, r.Upstream)
+	var paths []string
+	for _, pattern := range []string{"chokepoint/*.yaml", "bench/*rules*.yaml", "bench/reload-rules/*.yaml"} {
+		m, err := filepath.Glob(filepath.Join(deploy, pattern))
+		if err != nil {
+			t.Fatal(err)
 		}
+		paths = append(paths, m...)
+	}
+	if len(paths) < 5 {
+		t.Fatalf("found only %v", paths)
+	}
+	for _, path := range paths {
+		cfg, err := Load(path)
+		if err != nil {
+			t.Errorf("Load(%s): %v", path, err)
+			continue
+		}
+		for i, r := range cfg.Routes {
+			if _, ok := cfg.UpstreamURL(r.Upstream); !ok {
+				t.Errorf("%s: routes[%d]: upstream %q does not resolve", path, i, r.Upstream)
+			}
+		}
+	}
+}
+
+func TestParseStrict(t *testing.T) {
+	for name, doc := range map[string]string{
+		"unknown route field":    "routes: [{match: {path_prefix: /a}, upstream: 'http://a:1', rate_limt: {}}]",
+		"unknown upstream field": "upstreams: {a: {url: 'http://a:1', endpoint: x}}",
+		"alias":                  "upstreams: {a: &u {url: 'http://a:1'}, b: *u}\nroutes: []",
+		"two documents":          "routes: []\n---\nroutes: []",
+		"unknown JSON field":     `{"routes": [], "extra": 1}`,
+	} {
+		var de *DecodeError
+		if _, err := Parse(strings.NewReader(doc)); !errors.As(err, &de) {
+			t.Errorf("%s: %v, want a DecodeError", name, err)
+		}
+	}
+	if cfg, err := Parse(strings.NewReader("# only a comment\n")); err != nil || len(cfg.Routes) != 0 {
+		t.Errorf("comment-only document: %v %v", cfg, err)
+	}
+	cfg, extras, err := Decode([]byte("base_version: 3\nroutes: []"), "base_version")
+	if err != nil || len(cfg.Routes) != 0 || extras["base_version"] == nil || extras["base_version"].Value != "3" {
+		t.Errorf("extra key: %v %v", extras, err)
+	}
+}
+
+func TestValidateLimits(t *testing.T) {
+	many := func(n int, f func(i int) string) string {
+		var b strings.Builder
+		for i := range n {
+			b.WriteString(f(i))
+		}
+		return b.String()
+	}
+	for name, c := range map[string]struct {
+		doc, want string
+	}{
+		"routes": {"routes:\n" + many(MaxRoutes+1, func(i int) string {
+			return fmt.Sprintf("  - {match: {path_prefix: /r%d}, upstream: 'http://a:1'}\n", i)
+		}), "at most 1000 allowed"},
+		"upstreams": {"upstreams:\n" + many(MaxUpstreams+1, func(i int) string {
+			return fmt.Sprintf("  u%d: 'http://a:1'\n", i)
+		}), "at most 1000 allowed"},
+		"endpoints": {"upstreams: {u: [" + strings.TrimSuffix(many(MaxEndpoints+1, func(int) string { return "'http://a:1'," }), ",") + "]}", "at most 64 allowed"},
+		"faults": {"routes: [{match: {path_prefix: /a}, upstream: 'http://a:1', faults: [" +
+			strings.TrimSuffix(many(MaxFaults+1, func(int) string { return "{type: drop, probability: 0.1}," }), ",") + "]}]", "at most 16 allowed"},
+		"methods": {"routes: [{match: {path_prefix: /a, method: [" +
+			strings.TrimSuffix(many(MaxMethods+1, func(int) string { return "GET," }), ",") + "]}, upstream: 'http://a:1'}]", "at most 16 methods"},
+	} {
+		_, err := Parse(strings.NewReader(c.doc))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v, want %q", name, err, c.want)
+		}
+	}
+	// Problems beyond MaxProblems are counted in one last entry.
+	_, err := Parse(strings.NewReader("routes:\n" + many(80, func(i int) string {
+		return fmt.Sprintf("  - {match: {path_prefix: p%d}, upstream: 'http://a:1'}\n", i)
+	})))
+	var j interface{ Unwrap() []error }
+	if !errors.As(err, &j) || len(j.Unwrap()) != MaxProblems+1 || j.Unwrap()[MaxProblems].Error() != "…and 30 more problems" {
+		t.Errorf("capped problems: %v", err)
 	}
 }
 

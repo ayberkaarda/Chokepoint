@@ -1,0 +1,18 @@
+# Hot reload benchmark, rule set B: /hot moves to a second upstream
+# definition (same endpoint, new pool), gets shorter timeouts and a breaker;
+# /other loses its limiter; /extra is removed.
+version: 1
+
+upstreams:
+  main: { url: "http://upstream:9001" }
+  alt: { endpoints: ["http://upstream:9001"] }
+
+routes:
+  - match: { path_prefix: /hot }
+    upstream: alt
+    timeout: 3s
+    body_timeout: 2s
+    breaker: { error_rate: 0.5, min_requests: 100, open_for: 5s }
+
+  - match: { path_prefix: /other }
+    upstream: main
