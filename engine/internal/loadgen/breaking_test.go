@@ -490,3 +490,151 @@ func TestBreakingPointOfTheRecordedRampExactly(t *testing.T) {
 		t.Errorf("sustainable %+v", s)
 	}
 }
+
+// steps is a stepped ramp from 50 req/s, +40 every stepS seconds, against
+// a target whose goodput is flat at 300 req/s; each step is its own stage
+// when separate is set.
+func steps(n, stepS int, separate bool) []bpSecond {
+	var out []bpSecond
+	for t := range n {
+		off := float64(50 + 40*(t/stepS))
+		s := bpSecond{t: t, open: true, offered: off, good: min(off, 300)}
+		if separate {
+			s.stage = t / stepS
+		} else {
+			s.step = t / stepS
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func TestBreakingPointSteppedRamps(t *testing.T) {
+	// 330 req/s is kept up (91 %), 370 is not (81 %): the knee is the
+	// first second of the 370 step, not the end of the 330 one.
+	for _, c := range []struct {
+		name            string
+		stepS           int
+		separate        bool
+		wantS, wantStep int
+	}{
+		{"4 s steps in one stage", 4, false, 32, 8},
+		{"4 s stages", 4, true, 32, 8},
+		{"3 s stages", 3, true, 24, 8},
+		{"2 s stages", 2, true, 16, 8},
+	} {
+		bp := detectBreakingPoint(steps(15*c.stepS, c.stepS, c.separate), nil)
+		if !bp.Detected {
+			t.Errorf("%s: no knee: %s", c.name, bp.Reason)
+			continue
+		}
+		k := bp.Knee
+		if k.OfferedRPS != 370 || k.Second != c.wantS || k.LastOKOfferedRPS != 330 || (k.Step != c.wantStep && k.Stage != c.wantStep) {
+			t.Errorf("%s: knee %+v, want 370 req/s at second %d after 330", c.name, k, c.wantS)
+		}
+		if bp.Confidence != ConfidenceHigh && bp.Confidence != ConfidenceMedium {
+			t.Errorf("%s: confidence %s (%s)", c.name, bp.Confidence, bp.Reason)
+		}
+	}
+}
+
+func TestBreakingPointLagFromSecondsThatKeptUp(t *testing.T) {
+	// A ramp that starts just below the capacity of 280 req/s: four
+	// seconds at 10 ms, then a collapse with 4 s medians. The lag must not
+	// come from the collapse.
+	var secs []bpSecond
+	for t := range 40 {
+		off := math.Round(250 + 9.75*float64(t))
+		s := bpSecond{t: t, open: true, offered: off, good: math.Round(collapse(280)(t, off)), p50: 10, hasP50: true}
+		if off > 280 {
+			s.p50, s.errRate = 4000, 0.5
+		}
+		secs = append(secs, s)
+	}
+	bp := detectBreakingPoint(secs, nil)
+	if bp.LagS != 0 || !bp.Detected || bp.Knee.OfferedRPS < 280 || bp.Knee.OfferedRPS > 300 || bp.Knee.BaselineS != 4 || bp.Knee.LastOKOfferedRPS != 279 {
+		t.Fatalf("%+v %+v", bp, bp.Knee)
+	}
+}
+
+func TestBreakingPointFractionalLag(t *testing.T) {
+	// With a 0.5 s lag the answers due in second t are half of t's offered
+	// count and half of t-1's: the knee's rate is that mix, not t's own.
+	bp := detectBreakingPoint(lagged(0.5), nil)
+	if bp.LagS != 0.5 || !bp.Detected || bp.Knee.Second != 22 || bp.Knee.OfferedRPS != 453.5 || bp.Knee.LastOKOfferedRPS != 434.5 {
+		t.Fatalf("%+v %+v", bp, bp.Knee)
+	}
+}
+
+func TestBreakingPointWarmUpResetsTheBaseline(t *testing.T) {
+	// Kept up for 3 s, short for 5 (a warm-up), kept up for 4, then short
+	// to the end: two smoothed seconds kept up after the warm-up, fewer
+	// than the baseline, so no knee (the 2 before the warm-up do not count).
+	good := func(t int, off float64) float64 {
+		switch {
+		case t < 3, t >= 8 && t < 12:
+			return off
+		}
+		return off / 4
+	}
+	bp := detectBreakingPoint(curve(30, func(int) float64 { return 200 }, good, nil), nil)
+	if bp.Detected || !strings.Contains(bp.Reason, "never settled") {
+		t.Fatalf("%+v %+v", bp, bp.Knee)
+	}
+}
+
+func TestBreakingPointShortAtBothEnds(t *testing.T) {
+	// Short for 24 s, kept up for 4, short in the last 2: too few seconds
+	// kept up for a baseline, so not "short only in the last seconds".
+	good := func(t int, off float64) float64 {
+		if t >= 24 && t < 28 {
+			return off
+		}
+		return off * 0.3
+	}
+	bp := detectBreakingPoint(curve(30, func(int) float64 { return 200 }, good, nil), nil)
+	if bp.Detected || strings.Contains(bp.Reason, "only in the last") || !strings.Contains(bp.Reason, "never settled") {
+		t.Fatalf("%+v", bp)
+	}
+}
+
+func TestBreakingPointLagNeedsSecondsThatKeptUp(t *testing.T) {
+	// Only two seconds kept up (at 1.5 s), too few to estimate a lag from.
+	secs := curve(30, func(int) float64 { return 300 }, func(t int, off float64) float64 {
+		if t < 2 {
+			return off
+		}
+		return off / 10
+	}, nil)
+	for i := range secs {
+		secs[i].p50, secs[i].hasP50 = 1500, true
+		if i >= 2 {
+			secs[i].errRate = 0.9
+		}
+	}
+	if bp := detectBreakingPoint(secs, nil); bp.LagS != 0 {
+		t.Fatalf("lag %v from two seconds", bp.LagS)
+	}
+}
+
+func TestBreakingPointLastSecondsAcrossAGap(t *testing.T) {
+	// Short in the last 2 s of an open stage and in the 2 s of a later one,
+	// with a closed stage between them: short only in the last 2 s (the
+	// earlier dip is a blip), not in the last 4.
+	var secs []bpSecond
+	for t := range 32 {
+		s := bpSecond{t: t, open: true, offered: 100, good: 100}
+		switch {
+		case t >= 20 && t < 30:
+			s.stage, s.open = 1, false
+		case t >= 30:
+			s.stage, s.good = 2, 30
+		case t >= 18:
+			s.good = 30
+		}
+		secs = append(secs, s)
+	}
+	if bp := detectBreakingPoint(secs, nil); bp.Detected || !strings.Contains(bp.Reason, "only in the last 2 s") {
+		t.Fatalf("%+v", bp)
+	}
+}
