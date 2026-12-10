@@ -8,8 +8,12 @@ The proxy serves its control plane on the admin address (`CHOKEPOINT_ADMIN_LISTE
 - Every error has the same shape, with `details` present when there is more to say (for example every validation problem):
 
   ```json
-  {"error": "invalid rules", "details": ["routes[0]: match.path_prefix must start with /", "routes[0]: upstream is required"]}
+  {"error": "invalid rules", "details": ["routes[0]: match.path_prefix must start with /", "routes[0]: upstream is required"],
+   "problems": [{"path": "routes[0].match.path_prefix", "message": "routes[0]: match.path_prefix must start with /"},
+                {"path": "routes[0].upstream", "message": "routes[0]: upstream is required"}]}
   ```
+
+  For a rules document, `problems` repeats the problems of `details` that concern a known field, with its path (`routes[1].rate_limit.window`, `upstreams.orders`), so an editor can point at it. A document that does not decode (`400`) gets them too: an unknown field (`routes[0].rate_limt`) or a value of the wrong type, with the line of the document as sent. Problems that concern no single field are only in `details`.
 
 - Responses carry `Cache-Control: no-store`.
 
@@ -151,13 +155,17 @@ Applies version `n`'s rules again as a new version (source `rollback`), with `If
       "route": "/orders", "window_s": 60, "count": 1200, "errors": 12, "rps": 20.0, "error_rate": 0.01,
       "p50_ms": 12.3, "p95_ms": 48.1, "p99_ms": 97.4, "max_ms": 210.6,
       "buckets": [{"le_ms": 1.024, "count": 3}, {"le_ms": 2.048, "count": 40}],
-      "codes": {"2xx": 1188, "5xx": 12}
+      "codes": {"2xx": 1188, "5xx": 12},
+      "stages": {"limited": 30, "shed": 0, "faults": {"delay": 118, "status": 0, "drop": 0}, "retries": 2, "hedges": 9},
+      "breaker": {"state": "closed", "retry_in_s": 0}
     }
   ]
 }
 ```
 
 `errors` counts `5xx` answers; `codes` counts by status class (`1xx` to `5xx`, `other` for statuses outside 100 to 599). `499`, recorded when the client left before the response was complete, is counted as `4xx`. `buckets` is a coarse latency histogram of at most 40 non-empty buckets, each counting latencies below `le_ms` and at or above the previous bound. Percentiles come from per-second log-linear histograms with a relative error of at most 1/64; a percentile at or above about 68.7 s (the histogram's last bucket) is reported as the exact maximum. Upgraded connections (WebSocket tunnels) are not part of the statistics, since their lifetime is not a latency.
+
+`stages` counts what the chain stages decided over the same window: `limited` requests refused with `429` by the rate limiter, `shed` requests refused with `503` by an open circuit breaker (the upstream not contacted), `faults` injected by type, `retries` and `hedges` sent to the upstream. Refused requests are also in `count` and `codes`; retries and hedges are extra upstream attempts of requests counted once. `breaker` is the route's circuit breaker right now: `state` (`closed`, `open` or `half_open`) and, while open, `retry_in_s`, the whole seconds until it lets probes through (as in `Retry-After`); it is absent for a route without a breaker (two routes with the same prefix and other methods report one of them).
 
 ### `GET /stats/routes/{route}` and `…/series`
 
@@ -166,7 +174,7 @@ Applies version `n`'s rules again as a new version (source `rollback`), with `If
 `…/series?seconds=60` (1 to 300, default 60) answers one point per second, oldest first and ending with the last complete second; seconds without traffic are zero:
 
 ```json
-{"route": "/orders", "points": [{"time": "2026-12-10T10:15:02Z", "count": 20, "errors": 0, "p50_ms": 11.9, "p99_ms": 80.2}]}
+{"route": "/orders", "points": [{"time": "2026-12-10T10:15:02Z", "count": 20, "errors": 0, "p50_ms": 11.9, "p95_ms": 41.0, "p99_ms": 80.2}]}
 ```
 
 ### `GET /ws`
@@ -181,11 +189,11 @@ A WebSocket that pushes one text frame per second and expects nothing back (a da
   "routes": [{"route": "/orders", "second": { "…": "snapshot of the last complete second" }, "minute": { "…": "snapshot of the last 60 complete seconds" }}],
   "runs": [{"id": "68264d1889c80b70", "name": "degrading ramp", "status": "running", "elapsed_s": 17.4, "duration_s": 40,
             "stage": 0, "step": 0, "offered_rps": 378, "achieved_rps": 333, "latency_p99_ms": 262.144, "error_rate": 0,
-            "sent": 3712, "missed": 0, "slo_crossed": false}]
+            "in_flight": 12, "queue_depth": 0, "sent": 3712, "missed": 0, "slo_crossed": false}]
 }
 ```
 
-`runs` lists the [load runs](#load-runs) in progress, with figures for the last complete second and totals so far; it is absent when no run is in progress.
+Both snapshots carry `stages` and `breaker` as in `GET /stats`. `runs` lists the [load runs](#load-runs) in progress, with figures for the last complete second (`in_flight` and `queue_depth` are that second's peaks, see the series below) and totals so far; it is absent when no run is in progress.
 
 Frames are sent just after each wall-clock second ends (about 50 ms later), so `second` describes the second that has just finished. Each frame is built once and handed to every client without waiting. A client that falls two frames behind is closed with code `1008` (policy violation) instead of slowing the others; a frame that cannot be written within 5 s also ends the connection. At most 32 clients are served at once (`CHOKEPOINT_ADMIN_WS_MAX_CLIENTS`); more get `503`. On shutdown the clients get close code `1001` (going away). Browsers cannot set an `Authorization` header on a WebSocket, so with a token configured a browser reaches `/ws` through a server-side relay such as the dashboard's server.
 
@@ -209,16 +217,17 @@ Matching a filter has a time budget of 250 ms per request; the store is never lo
 | `host:api.local`, `upstream:healthy` | Request host or upstream name, case-insensitive; `*` allowed |
 | `status:503`, `status:5xx`, `status:>=400` | Exact status, a status class, or a comparison (`>`, `>=`, `<`, `<=`) |
 | `latency:>300ms`, `latency:>=1s` | Duration comparison; a bare number is milliseconds |
+| `fault:delay`, `fault:status`, `fault:drop`, `fault:any` | An injected fault of that kind, or of any kind |
 | `timeout`, `"order 42"` | Free text: case-insensitive substring of the path, query or either body; quote text with spaces or a colon (`\"` and `\\` escape inside quotes) |
 | `-status:2xx` | A leading `-` negates any term |
 
 A filter is at most 1024 bytes and 32 terms.
 
 ```json
-{"captures": [{"id": "18a2b3c4d5e6f708", "time": "2026-12-10T10:15:02.123456789Z", "route": "/orders", "method": "POST", "host": "localhost:8080", "path": "/orders", "status": 200, "duration_ms": 1.84, "req_size": 46, "resp_size": 131, "req_truncated": false, "resp_truncated": false}], "count": 1, "stored": 214, "next_before": "…"}
+{"captures": [{"id": "18a2b3c4d5e6f708", "time": "2026-12-10T10:15:02.123456789Z", "route": "/orders", "method": "POST", "host": "localhost:8080", "path": "/orders", "status": 200, "duration_ms": 1.84, "req_size": 46, "resp_size": 131, "req_truncated": false, "resp_truncated": false, "upstream": "healthy", "fault": "delay", "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736"}], "count": 1, "stored": 214, "next_before": "…"}
 ```
 
-A filter that does not parse answers `400` with the reason in `details`.
+A filter that does not parse answers `400` with the reason in `details`. A summary's `upstream` (the upstream's name), `fault` (the kinds of the faults injected, comma-separated in rule order, such as `delay` or `delay,status`) and `trace_id` are present when they have a value; the full entry carries them too.
 
 ### `GET /captures/{id}`
 
@@ -415,7 +424,8 @@ The run's report. While the run is going, the series ends with the last complete
   "series": [
     {"t": 17, "time": "2026-12-10T04:24:28.503Z", "stage": 0, "step": 0, "offered": 378, "sent": 378, "missed": 0, "late": 8,
      "expired": 0, "responses": 378, "codes": {"2xx": 378}, "errors": {}, "error_rate": 0, "achieved_rps": 310, "goodput_rps": 310,
-     "latency_ms": {"p50": 27.0, "p90": "…", "p95": "…", "p99": 262.144, "max": "…"}, "service_ms": { "…": "…" }}
+     "latency_ms": {"p50": 27.0, "p90": "…", "p95": "…", "p99": 262.144, "max": "…"}, "service_ms": { "…": "…" },
+     "in_flight": 9, "queue_depth": 0}
   ],
   "slo": {
     "percentile": 99, "latency_ms": 250, "sustain_s": 2, "crossed": true, "second": 17, "time": "2026-12-10T04:24:28.503Z",
@@ -436,6 +446,8 @@ The run's report. While the run is going, the series ends with the last complete
 - `codes` counts answers by status class (`1xx`..`5xx`, `other`); `errors` counts `4xx`, `5xx` and `other` answers, `timeout` (including `expired`), `connection` failures and `missed` sends; `error_rate` is errors over responses plus missed sends. Missed sends were never sent and have no latency: while a second or stage has any, its percentiles are a lower bound.
 - `achieved_rps`: in the summary, HTTP answers (any status) per second of the run; in a series point, the answers that arrived during that wall-clock second. A point's `goodput_rps` counts those of them with a status below 400.
 - A series point's outcomes and latencies belong to the second its requests were **scheduled** in, so a slow second is charged to the offered rate that caused it. `t` is the second since the run started; points after the last stage carry only answers that arrived late.
+- `in_flight` is the most requests the generator had sent and not yet seen answered during that second, and `queue_depth` the most open-model sends waiting for an in-flight slot (sampled every 100 ms): a queue that grows means `max_in_flight` is the bottleneck, not the target.
+- `progress` of a finished run keeps the figures of its last second with traffic (the trailing seconds that only waited for late answers are skipped), so a completed or stopped run still shows the rate, p99 and in-flight count it ended on.
 - `latency_ms` is measured from the intended send time (coordinated omission corrected), `service_ms` from the actual send; durations are float milliseconds, percentiles as in the statistics (relative error at most 1/64, exact `max`).
 - `slo.crossed` is true when a second's percentile went above `latency_ms` and stayed above it for `sustain_s` seconds with responses (or until the last second with responses of a finished run; seconds without responses neither confirm nor end it); `second`, `time`, `stage`, `step`, `offered_rps` (offered in that second) and `value_ms` describe the first such second. `last_ok_offered_rps` is the highest offered count of a second within the SLO before it. `slo.stages` judges each phase over all its requests.
 - `breaking_point` ([ADR-0007](adr/0007-breaking-point-detection.md)) is computed from the open-model seconds within the planned duration that offered load (`points`). `lag_s` is the unloaded latency (10th percentile of the per-second medians of the seconds that kept up; 0 with fewer than 3 such seconds or below 0.1 s) by which the offered count is shifted before it is compared with goodput, which counts answers when they arrive. The **knee** is the first second whose goodput, summed with its neighbours over a centered `smoothing_s` (3) window, is below `threshold` (90 %) of the (shifted) offered requests of the same window and stays below for `confirm_s` (5) consecutive elapsed seconds (the knee is the first of them that was short by itself), after at least 3 seconds that kept up (a shortfall before that is a warm-up: the scan goes on and counts the baseline again); `knee` gives that second, its offered rate, the smoothed goodput and ratio, `last_ok_offered_rps` (the highest offered rate of a second that kept up before it) and `baseline_s` (how many did). `peak_goodput_rps` is the highest smoothed goodput: the capacity estimate. `detected` is false and `knee` absent with fewer than 8 points, when goodput never kept up (or fewer than 3 s after a warm-up), when it fell short only in the last seconds, or when it kept up throughout; `reason` says which. Without a knee, a run whose goodput was short of the offered rate on average sets `unstable: true` with confidence `low`. `confidence` is `high` (at least 5 s kept up and the median ratio after the knee is below 0.75), `medium` (a shorter baseline or a shallow drop, e.g. a plateau), `low` (the offered rate at the knee was not above what had been sustained: the target degraded over time, not with rate) or `none`. With an SLO, `sustainable` names the highest offered rate held for `sustain_s` consecutive seconds with every second's percentile within the objective and the window's goodput at least 90 % of its offered requests: `max_rps` is the lowest offered rate in the best such window (`from_s` to `to_s`, worst percentile `value_ms`); `found` is false when no window qualifies, or (only when recomputed from a stored report) when the SLO percentile is not one the points carry; `reason` then says so. Closed-model seconds count for `sustainable` but not for the knee.
