@@ -322,6 +322,10 @@ services:
     environment:
       CHOKEPOINT_ADMIN_URL: http://proxy:8081
       # Added server-side to every admin call; never sent to the browser.
+      # Outside a container the dashboard withholds it while it listens
+      # beyond loopback with no CHOKEPOINT_WEB_HOSTS/ORIGINS set; the image
+      # sets CHOKEPOINT_WEB_IN_CONTAINER=1 because here the port mapping
+      # below decides who can reach it.
       CHOKEPOINT_ADMIN_TOKEN: ${CHOKEPOINT_ADMIN_TOKEN:-}
       # Limiter refusals, injected faults, breaker states, retries and hedges
       # on the flow canvas come from the proxy's metrics. Optional: without

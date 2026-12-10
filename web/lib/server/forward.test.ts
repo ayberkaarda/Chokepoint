@@ -7,6 +7,7 @@ beforeEach(() => {
   calls.length = 0;
   process.env.CHOKEPOINT_ADMIN_URL = "http://admin.test:8081";
   process.env.CHOKEPOINT_ADMIN_TOKEN = "s3cret";
+  process.env.HOSTNAME = "127.0.0.1";
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init: RequestInit) => {
@@ -26,7 +27,12 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   delete process.env.CHOKEPOINT_ADMIN_TOKEN;
+  delete process.env.CHOKEPOINT_WEB_HOSTS;
+  delete process.env.CHOKEPOINT_WEB_ORIGINS;
+  delete process.env.CHOKEPOINT_WEB_IN_CONTAINER;
+  delete process.env.HOSTNAME;
 });
 
 const req = (method: string, url: string, headers: Record<string, string> = {}, body?: string) =>
@@ -219,5 +225,85 @@ describe("forwardAdmin", () => {
     // 1 MiB is 16 chunks of 64 KiB: reading stopped right after the cap.
     expect(pulled).toBeLessThan(25);
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe("relay reads from other sites", () => {
+  const get = (headers: Record<string, string>) =>
+    forwardAdmin(req("GET", 'http://localhost:3000/api/admin/captures?q=text:"secret"', headers), [
+      "captures",
+    ]);
+
+  it("refuses a cross-site or same-site read, so another page cannot time /captures?q=", async () => {
+    for (const site of ["cross-site", "same-site"]) {
+      const res = await get({ "sec-fetch-site": site });
+      expect(res.status).toBe(403);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("serves the dashboard's own reads and a typed-in address", async () => {
+    expect((await get({ "sec-fetch-site": "same-origin" })).status).toBe(200);
+    expect((await get({ "sec-fetch-site": "none" })).status).toBe(200);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("serves a client without Sec-Fetch-Site only on a loopback Host", async () => {
+    process.env.CHOKEPOINT_WEB_HOSTS = "dash.example.com";
+    expect((await get({})).status).toBe(200);
+    const remote = new Request("http://dash.example.com/api/admin/captures", {
+      headers: { host: "dash.example.com" },
+    });
+    const res = await forwardAdmin(remote, ["captures"]);
+    expect(res.status).toBe(403);
+    expect(calls).toHaveLength(1);
+  });
+});
+
+describe("admin token on a dashboard reachable from the network", () => {
+  const get = () => forwardAdmin(req("GET", "http://localhost:3000/api/admin/rules"), ["rules"]);
+  const sentAuth = () => new Headers(calls.at(-1)!.init.headers).get("authorization");
+
+  it("is not attached when bound beyond loopback with no host names configured, and says why", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    for (const bind of ["0.0.0.0", "::", "192.168.1.20", "dash"]) {
+      process.env.HOSTNAME = bind;
+      await get();
+      expect(sentAuth(), bind).toBeNull();
+    }
+    delete process.env.HOSTNAME; // the standalone server's default is 0.0.0.0
+    await get();
+    expect(sentAuth()).toBeNull();
+    expect(log).toHaveBeenCalled();
+    expect(String(log.mock.calls[0]![0])).toMatch(/CHOKEPOINT_ADMIN_TOKEN.*CHOKEPOINT_WEB_HOSTS/s);
+  });
+
+  it("is attached on loopback, with host names or origins configured, or in the image", async () => {
+    for (const bind of ["127.0.0.1", "localhost", "::1", "[::1]", "127.0.0.2"]) {
+      process.env.HOSTNAME = bind;
+      await get();
+      expect(sentAuth(), bind).toBe("Bearer s3cret");
+    }
+    process.env.HOSTNAME = "0.0.0.0";
+    process.env.CHOKEPOINT_WEB_HOSTS = "dash.example.com";
+    await get();
+    expect(sentAuth()).toBe("Bearer s3cret");
+    delete process.env.CHOKEPOINT_WEB_HOSTS;
+    process.env.CHOKEPOINT_WEB_ORIGINS = "https://dash.example.com";
+    await get();
+    expect(sentAuth()).toBe("Bearer s3cret");
+    delete process.env.CHOKEPOINT_WEB_ORIGINS;
+    process.env.CHOKEPOINT_WEB_IN_CONTAINER = "1";
+    await get();
+    expect(sentAuth()).toBe("Bearer s3cret");
+  });
+
+  it("does not count refused host patterns as configured", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    process.env.HOSTNAME = "0.0.0.0";
+    process.env.CHOKEPOINT_WEB_HOSTS = "*";
+    await get();
+    expect(sentAuth()).toBeNull();
   });
 });

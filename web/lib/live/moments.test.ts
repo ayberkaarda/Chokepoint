@@ -34,6 +34,18 @@ const frame = (time: string, count: number, version = 1): StatsFrame => ({
 });
 
 describe("moments", () => {
+  it('keeps a route labelled "__proto__" as its own entry', () => {
+    const f = frame("2026-12-10T10:00:03.05Z", 3);
+    f.routes = [
+      { ...f.routes[0]!, route: "__proto__" },
+      { ...f.routes[0]!, route: "constructor" },
+    ];
+    const m = momentFromFrame(f);
+    expect(Object.getPrototypeOf(m.routes)).toBe(Object.prototype);
+    expect(Object.keys(m.routes).sort()).toEqual(["__proto__", "constructor"]);
+    expect(Object.getOwnPropertyDescriptor(m.routes, "__proto__")!.value.count).toBe(3);
+  });
+
   it("dates a frame to the second that just ended", () => {
     expect(frameSecond(frame("2026-12-10T10:15:02.050Z", 1))).toBe(
       Date.parse("2026-12-10T10:15:01Z"),

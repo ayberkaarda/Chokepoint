@@ -200,10 +200,13 @@ function ordered(obj: unknown, kind: string): unknown {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
   const o = obj as Record<string, unknown>;
   const keys = ORDER[kind] ?? [];
-  const out: Record<string, unknown> = {};
-  for (const k of keys) if (k in o) out[k] = o[k];
-  for (const k of Object.keys(o)) if (!(k in out)) out[k] = o[k];
-  return out;
+  // Own keys only, and Object.fromEntries rather than assignment: a key named
+  // "__proto__" or "constructor" is kept as data, never read from or written
+  // to the prototype.
+  const own = Object.keys(o);
+  const first = keys.filter((k) => own.includes(k));
+  const rest = own.filter((k) => !keys.includes(k));
+  return Object.fromEntries([...first, ...rest].map((k) => [k, o[k]]));
 }
 
 /** Puts every object of a rule set in the documented key order. */
@@ -221,7 +224,7 @@ export function canonicalize(value: unknown): unknown {
       const route = ordered(r, "route") as Record<string, unknown>;
       if (!route || typeof route !== "object") return r;
       for (const k of ["match", "rate_limit", "breaker", "retry", "hedge"]) {
-        if (k in route) route[k] = ordered(route[k], k);
+        if (Object.hasOwn(route, k)) route[k] = ordered(route[k], k);
       }
       if (Array.isArray(route.faults)) route.faults = route.faults.map((f) => ordered(f, "fault"));
       return route;
