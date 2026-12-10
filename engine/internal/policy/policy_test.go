@@ -890,11 +890,12 @@ func TestBreakerIgnoresClientBodyErrors(t *testing.T) {
 		if code != http.StatusRequestTimeout {
 			t.Fatalf("stalled probe %d: %d, want 408", i, code)
 		}
-		// A broken chunked body: 400.
+		// A chunked body (here a broken one) is never a half-open probe:
+		// its length is unknown, so it is refused like an open breaker would.
 		conn, code = rawRequest(t, addr, "POST /b HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
 		_ = conn.Close()
-		if code != http.StatusBadRequest {
-			t.Fatalf("malformed probe %d: %d, want 400", i, code)
+		if code != http.StatusServiceUnavailable {
+			t.Fatalf("chunked request while half-open %d: %d, want 503", i, code)
 		}
 	}
 	if br.State() != breaker.HalfOpen {

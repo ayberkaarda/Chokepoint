@@ -343,7 +343,27 @@ func (b *Builder) guard(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		done, ok := st.breaker.Allow()
+		// Only a request whose outcome its client cannot delay may be a
+		// half-open probe: one without a body, or whose body (of known length
+		// up to proxy.MaxReplayBody) has been read here first. A client that
+		// trickles its upload then waits outside the probe slots instead of
+		// holding them. While the breaker is closed the body streams as usual.
+		probe := true
+		if st.breaker.State() != breaker.Closed {
+			var release func()
+			var bs proxy.BodyState
+			r, release, bs = proxy.BufferBody(w, r)
+			defer release()
+			switch bs {
+			case proxy.BodyFailed:
+				return
+			case proxy.BodyStreamed:
+				probe = false
+			}
+		} else if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
+			probe = false // the breaker may have opened meanwhile
+		}
+		done, ok := st.breaker.AllowProbe(probe)
 		if !ok {
 			proxy.SetOutcome(r.Context(), proxy.OutcomeBreakerOpen)
 			proxy.SpanEvent(r.Context(), "breaker.rejected", attribute.String("state", st.breaker.State().String()))

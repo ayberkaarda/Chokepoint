@@ -753,45 +753,34 @@ func TestLateFailureAgedOutKeepsTheSlotsLiveCounts(t *testing.T) {
 	}
 }
 
-// A probe that has not settled within the probe timeout (open_for by default)
-// gives its slot back: a stalled request, such as a trickled upload, cannot
-// hold a half-open breaker. Its late outcome is ignored.
-func TestStalledProbeReleasesSlot(t *testing.T) {
+// Requests that cannot be probes are refused while half-open (and while
+// open), admitted while closed; a probe keeps its slot however long its
+// answer takes.
+func TestAllowProbeEligibility(t *testing.T) {
 	b, c, _ := newTest(t, WithProbes(1))
-	trip(t, b)
-	c.Advance(testCfg.OpenFor)
-	stalled, ok := b.Allow()
-	if !ok {
-		t.Fatal("first probe rejected")
+	if done, ok := b.AllowProbe(false); !ok {
+		t.Fatal("closed breaker refused a request that cannot be a probe")
+	} else {
+		done(Success)
 	}
-	c.Advance(testCfg.OpenFor - time.Millisecond)
+	trip(t, b)
+	if _, ok := b.AllowProbe(false); ok {
+		t.Fatal("open breaker admitted a request")
+	}
+	c.Advance(testCfg.OpenFor)
+	if _, ok := b.AllowProbe(false); ok {
+		t.Fatal("half-open breaker admitted a request that cannot be a probe")
+	}
+	probe, ok := b.AllowProbe(true)
+	if !ok {
+		t.Fatal("half-open breaker refused an eligible probe")
+	}
+	c.Advance(10 * testCfg.OpenFor) // a slow but healthy upstream
 	if _, ok := b.Allow(); ok {
-		t.Fatal("probe slot freed before the probe timeout")
+		t.Fatal("probe slot freed before the probe settled")
 	}
-	c.Advance(time.Millisecond)
-	done, ok := b.Allow()
-	if !ok {
-		t.Fatal("stalled probe still holds the only slot after the probe timeout")
-	}
-	done(Success)
+	probe(Success)
 	if b.State() != Closed {
-		t.Fatalf("state = %v, want closed", b.State())
-	}
-	stalled(Failure)
-	if b.State() != Closed {
-		t.Fatalf("late outcome of an expired probe changed the state to %v", b.State())
-	}
-}
-
-func TestProbeTimeoutOption(t *testing.T) {
-	b, c, _ := newTest(t, WithProbes(1), WithProbeTimeout(time.Second))
-	trip(t, b)
-	c.Advance(testCfg.OpenFor)
-	if _, ok := b.Allow(); !ok {
-		t.Fatal("first probe rejected")
-	}
-	c.Advance(time.Second)
-	if _, ok := b.Allow(); !ok {
-		t.Fatal("probe slot not freed after WithProbeTimeout")
+		t.Fatalf("state = %v after a slow successful probe, want closed", b.State())
 	}
 }
