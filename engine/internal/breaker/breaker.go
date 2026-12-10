@@ -48,6 +48,11 @@ const (
 	// client went away, or the proxy refused it locally). A half-open probe
 	// slot it held is freed for another probe.
 	Ignore
+	// LateFailure amends a request already reported as Success into a
+	// failure: its status was relayed, then the response broke off
+	// mid-stream. Reported first, it counts as Failure; after any other
+	// outcome it is ignored.
+	LateFailure
 )
 
 // Defaults applied when the config or the options leave a value unset.
@@ -184,7 +189,8 @@ func (b *Breaker) RetryAfter() time.Duration {
 }
 
 // Allow reports whether a request may proceed. When ok is true the caller
-// must call done exactly once with the outcome; further calls are ignored.
+// must call done exactly once with the outcome; further calls are ignored,
+// except that a Success may later be amended once by LateFailure.
 func (b *Breaker) Allow() (done func(Outcome), ok bool) {
 	now := b.now()
 	b.mu.Lock()
@@ -211,12 +217,54 @@ func (b *Breaker) Allow() (done func(Outcome), ok bool) {
 	b.mu.Unlock()
 	b.notify(changed, from, HalfOpen)
 
-	var once atomic.Bool
+	const (
+		pending int32 = iota
+		succeeded
+		final
+	)
+	var state atomic.Int32
 	return func(o Outcome) {
-		if once.CompareAndSwap(false, true) {
+		next := final
+		if o == Success {
+			next = succeeded
+		}
+		switch {
+		case state.CompareAndSwap(pending, next):
+			if o == LateFailure {
+				o = Failure
+			}
 			b.record(st, gen, o)
+		case o == LateFailure && state.CompareAndSwap(succeeded, final):
+			b.amend(st, gen)
 		}
 	}, true
+}
+
+// amend turns the Success already recorded for a request admitted in state st
+// during generation gen into a Failure. In closed state one success in the
+// window becomes a failure (a new failed request when the current bucket has
+// none left to convert). A probe that fails after it was counted reopens the
+// breaker, also when its success was the one that closed it.
+func (b *Breaker) amend(st State, gen uint64) {
+	now := b.now()
+	b.mu.Lock()
+	from := b.st
+	changed := false
+	switch {
+	case st == Closed && b.st == Closed && gen == b.gen:
+		total, failures := b.convertLocked(now)
+		if total >= b.minRequests && float64(failures) >= b.errorRate*float64(total) {
+			b.openLocked(now)
+			changed = true
+		}
+	case st == HalfOpen && b.st == HalfOpen && gen == b.gen,
+		st == HalfOpen && b.st == Closed && gen+1 == b.gen:
+		b.openLocked(now)
+		changed = true
+	}
+	to := b.st
+	b.mu.Unlock()
+	b.notify(changed, from, to)
 }
 
 // record applies the outcome of a request admitted in state st during
@@ -282,6 +330,23 @@ func (b *Breaker) addLocked(now time.Time, failure bool) (total, failures int) {
 			total += bk.total
 			failures += bk.failures
 		}
+	}
+	return total, failures
+}
+
+// convertLocked turns one success in the current bucket into a failure, or
+// counts a failed request when the bucket has no success left, and returns
+// the totals over the window.
+func (b *Breaker) convertLocked(now time.Time) (total, failures int) {
+	total, failures = b.addLocked(now, true)
+	epoch := now.UnixNano() / int64(b.width)
+	slot := epoch % int64(b.nBuckets)
+	if slot < 0 {
+		slot += int64(b.nBuckets)
+	}
+	if cur := &b.buckets[slot]; cur.total > cur.failures {
+		cur.total--
+		total--
 	}
 	return total, failures
 }

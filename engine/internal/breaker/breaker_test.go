@@ -605,3 +605,56 @@ func TestStaleClosedFailureDoesNotExtendOpen(t *testing.T) {
 		t.Fatal("stale failure extended the open period")
 	}
 }
+
+func TestLateFailureAmendsSuccess(t *testing.T) {
+	b, _, _ := newTest(t)
+	call(b, false)
+	call(b, false)
+	d, _ := b.Allow()
+	d(Success)
+	d(LateFailure)
+	d(LateFailure) // amends once only
+	if b.State() != Closed {
+		t.Fatal("tripped below MinRequests")
+	}
+	// 2 successes + 2 failures out of 4 requests trips at 0.5. Counting the
+	// amended request twice (5 requests) would keep the breaker closed.
+	call(b, true)
+	if b.State() != Open {
+		t.Fatalf("state = %v, want open", b.State())
+	}
+}
+
+func TestLateFailureAfterOtherOutcomes(t *testing.T) {
+	b, _, _ := newTest(t)
+	for _, first := range []Outcome{Failure, Ignore} {
+		d, _ := b.Allow()
+		d(first)
+		d(LateFailure) // ignored: only a success can be amended
+	}
+	d, _ := b.Allow()
+	d(LateFailure) // reported first: a plain failure
+	call(b, false)
+	call(b, false)
+	// Recorded: 2 failures + 2 successes = 2/4, the Ignore counts nothing.
+	if b.State() != Open {
+		t.Fatalf("state = %v, want open", b.State())
+	}
+}
+
+func TestLateFailureReopensHalfOpen(t *testing.T) {
+	for _, probes := range []int{1, 2} {
+		b, c, _ := newTest(t, WithProbes(probes))
+		trip(t, b)
+		c.Advance(10 * time.Second)
+		d, ok := b.Allow()
+		if !ok {
+			t.Fatal("probe rejected")
+		}
+		d(Success) // with one probe this closes the breaker
+		d(LateFailure)
+		if b.State() != Open {
+			t.Fatalf("probes %d: state = %v, want open", probes, b.State())
+		}
+	}
+}
