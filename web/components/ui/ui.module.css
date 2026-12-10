@@ -1,0 +1,270 @@
+/* Buttons: 34 px, radius 6. Primary is the accent fill. */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid var(--line-2);
+  background: var(--raised);
+  color: var(--ink);
+  font-family: var(--font-cond);
+  font-weight: 600;
+  font-size: 15px;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.btn:hover:not(:disabled) {
+  border-color: var(--ink-3);
+}
+
+.btn:disabled,
+.btn[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
+}
+
+.primary:hover:not(:disabled) {
+  border-color: var(--ink);
+}
+
+.quiet {
+  background: transparent;
+}
+
+.small {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 14px;
+}
+
+/* Chips: status or fault tags. Text in the colour, border at 40%, fill at 8%. */
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 3px;
+  border: 1px solid var(--line-2);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+  color: var(--ink-2);
+}
+
+.chip_accent {
+  color: var(--accent);
+  border-color: #ff7ac666;
+  background: #ff7ac614;
+}
+.chip_ok {
+  color: var(--ok);
+  border-color: #7bd88f66;
+  background: #7bd88f14;
+}
+.chip_waiting {
+  color: var(--waiting);
+  border-color: #f2c14e66;
+  background: #f2c14e14;
+}
+.chip_failed {
+  color: var(--failed);
+  border-color: #ff6b6b66;
+  background: #ff6b6b14;
+}
+.chip_running {
+  color: var(--running);
+  border-color: #78c6ff66;
+  background: #78c6ff14;
+}
+
+.chipDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.breaker {
+  transition:
+    color 150ms,
+    border-color 150ms,
+    background-color 150ms;
+}
+
+/* Figures */
+.figure {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.figureLabel {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+
+.figureValue {
+  font-family: var(--font-cond);
+  font-weight: 600;
+  font-size: 26px;
+  line-height: 30px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.figureUnit {
+  font-size: 15px;
+  color: var(--ink-2);
+  margin-left: 3px;
+}
+
+.figureNote {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ink-3);
+}
+
+/* Page header */
+.header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 24px;
+  margin-bottom: 20px;
+  flex-wrap: wrap;
+}
+
+.kicker {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ink-3);
+  margin: 0 0 2px;
+}
+
+.title {
+  margin: 0;
+  font-family: var(--font-cond);
+  font-weight: 700;
+  font-size: 34px;
+  line-height: 36px;
+  letter-spacing: -0.02em;
+}
+
+.titleMono {
+  font-family: var(--font-code);
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+.context {
+  margin: 6px 0 0;
+  font-size: 15px;
+  line-height: 20px;
+  color: var(--ink-2);
+}
+
+.headerSide {
+  display: flex;
+  align-items: flex-end;
+  gap: 28px;
+}
+
+.actions {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+
+/* Inspector */
+.inspKicker {
+  font-size: 12px;
+  color: var(--ink-3);
+  margin: 0 0 2px;
+}
+
+.inspTitle {
+  margin: 0;
+  font-family: var(--font-cond);
+  font-weight: 700;
+  font-size: 26px;
+  line-height: 30px;
+}
+
+.section {
+  margin: 22px 0 8px;
+  font-family: var(--font-cond);
+  font-weight: 600;
+  font-size: 16px;
+  line-height: 22px;
+  color: var(--ink);
+}
+
+.row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  padding: 7px 0;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+}
+
+.rowLabel {
+  color: var(--ink-2);
+  min-width: 0;
+}
+
+.rowValue {
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* States */
+.state {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+  padding: 18px 20px;
+  border: 1px dashed var(--line-2);
+  border-radius: 6px;
+  color: var(--ink-2);
+}
+
+.stateTitle {
+  font-family: var(--font-cond);
+  font-weight: 600;
+  font-size: 16px;
+  color: var(--ink);
+}
+
+.stateError {
+  border-style: solid;
+  border-color: #ff6b6b66;
+}
+
+.skeleton {
+  border-radius: 6px;
+  background: var(--panel);
+}
+
+.closeBtn {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+}

@@ -73,6 +73,7 @@ type slot struct {
 	errors atomic.Int64
 	max    atomic.Int64
 	codes  [6]atomic.Int64
+	stages [numStages]atomic.Int64
 	hist   [numBuckets]atomic.Uint32
 }
 
@@ -101,6 +102,19 @@ func (e *Engine) Record(name string, status int, d time.Duration) {
 		if ns <= cur || s.max.CompareAndSwap(cur, ns) {
 			break
 		}
+	}
+}
+
+// Note counts one decision of a chain stage for route (a request refused by
+// the limiter or the breaker, an injected fault, a retry or a hedge) in the
+// current second. It does not count as a request: Record does that.
+func (e *Engine) Note(name string, st Stage) {
+	if st < 0 || st >= numStages {
+		return
+	}
+	now := e.clock().UnixNano()
+	if s := e.lookup(name, now).slotFor(floorSec(now), e.ringLen); s != nil {
+		s.stages[st].Add(1)
 	}
 }
 
@@ -195,6 +209,9 @@ func (s *slot) reset(sec int64) *slot {
 	for i := range s.codes {
 		s.codes[i].Store(0)
 	}
+	for i := range s.stages {
+		s.stages[i].Store(0)
+	}
 	for i := range s.hist {
 		s.hist[i].Store(0)
 	}
@@ -211,6 +228,7 @@ type agg struct {
 	count, errors int64
 	max           int64
 	codes         [6]int64
+	stages        [numStages]int64
 	histTotal     uint64
 	hist          [numBuckets]uint64
 }
@@ -228,6 +246,9 @@ func (r *route) add(a *agg, sec, ringLen int64, tmp *agg) bool {
 	tmp.max = s.max.Load()
 	for i := range s.codes {
 		tmp.codes[i] = s.codes[i].Load()
+	}
+	for i := range s.stages {
+		tmp.stages[i] = s.stages[i].Load()
 	}
 	for i := range s.hist {
 		c := uint64(s.hist[i].Load())
@@ -247,6 +268,9 @@ func (r *route) add(a *agg, sec, ringLen int64, tmp *agg) bool {
 	}
 	for i := range tmp.codes {
 		a.codes[i] += tmp.codes[i]
+	}
+	for i := range tmp.stages {
+		a.stages[i] += tmp.stages[i]
 	}
 	if tmp.histTotal > 0 {
 		for i := range tmp.hist {
@@ -322,6 +346,7 @@ func (e *Engine) Snapshot(name string, window time.Duration) Snapshot {
 		}
 	}
 	snap.Buckets = displayHistogram(&a.hist)
+	snap.Stages = stagesOf(&a.stages)
 	return snap
 }
 
@@ -370,6 +395,7 @@ func (e *Engine) Series(name string, seconds int) []Point {
 				p.Count = a.count
 				p.Errors = a.errors
 				p.P50 = a.quantile(0.50)
+				p.P95 = a.quantile(0.95)
 				p.P99 = a.quantile(0.99)
 			}
 		}

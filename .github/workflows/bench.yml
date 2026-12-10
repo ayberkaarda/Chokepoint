@@ -1,5 +1,7 @@
 name: bench
 
+# Benchmarks never gate a pull request: they run on demand and weekly, and
+# each job uploads the result files it wrote.
 on:
   workflow_dispatch:
   schedule:
@@ -13,8 +15,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: engine/go.mod
           cache-dependency-path: engine/go.sum
@@ -22,7 +24,88 @@ jobs:
         run: scripts/bench-p1.sh
       - name: Upload result
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: p1-forwarding
           path: docs/benchmarks/p1-forwarding.md
+          if-no-files-found: warn
+
+  p1-forwarding-traced:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: engine/go.mod
+          cache-dependency-path: engine/go.sum
+      - name: Start a discarding OpenTelemetry Collector
+        run: |
+          docker run -d --name otel-nop -p 127.0.0.1:4318:4318 \
+            -v "$PWD/deploy/bench/otel-collector-nop.yaml:/etc/otelcol/config.yaml:ro" \
+            otel/opentelemetry-collector-contrib:0.111.0 --config=/etc/otelcol/config.yaml
+      - name: Run P1 forwarding benchmark with every request traced
+        env:
+          OTLP_ENDPOINT: http://127.0.0.1:4318
+          OUT: docs/benchmarks/p1-forwarding-traced.md
+        run: scripts/bench-p1.sh
+      - name: Stop the collector
+        if: always()
+        run: docker rm -f otel-nop
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: p1-forwarding-traced
+          path: docs/benchmarks/p1-forwarding-traced.md
+          if-no-files-found: warn
+
+  p2-limiter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run P2 limiter accuracy benchmark (two replicas, Redis)
+        run: scripts/bench-p2-limiter.sh
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: p2-limiter-accuracy
+          path: docs/benchmarks/p2-limiter-accuracy.md
+          if-no-files-found: warn
+
+  p3-reload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run P3 hot reload benchmark (2000 req/s, rule changes every 250 ms and 20 ms)
+        run: scripts/bench-p3-reload.sh
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: p3-hot-reload
+          path: docs/benchmarks/p3-hot-reload.md
+          if-no-files-found: warn
+
+  p5-ramp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run the P5 ramp against the degrading upstream and compare two runs
+        env:
+          REPORT_OUT: p5-degrading-ramp.json
+          COMPARE_OUT: p5-degrading-ramp-compare.html
+        run: scripts/demo-p5.sh --compose
+      - name: Upload result
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: p5-degrading-ramp
+          path: |
+            p5-degrading-ramp.json
+            p5-degrading-ramp-compare.html
+          if-no-files-found: warn

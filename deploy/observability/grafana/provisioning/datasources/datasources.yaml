@@ -7,8 +7,28 @@ datasources:
     access: proxy
     url: http://prometheus:9090
     isDefault: true
+    jsonData:
+      # Exemplars carry the trace_id of a sampled request: link it to Tempo.
+      exemplarTraceIdDestinations:
+        - name: trace_id
+          datasourceUid: tempo
   - name: Tempo
     uid: tempo
     type: tempo
     access: proxy
     url: http://tempo:3200
+    jsonData:
+      nodeGraph:
+        enabled: true
+      search:
+        hide: false
+      tracesToMetrics:
+        datasourceUid: prometheus
+        tags:
+          - key: chokepoint.route
+            value: route
+        queries:
+          - name: Request rate of the route
+            query: sum(rate(chokepoint_requests_total{$$__tags}[1m]))
+          - name: p99 latency of the route
+            query: histogram_quantile(0.99, sum by (le) (rate(chokepoint_request_duration_seconds_bucket{$$__tags}[1m])))

@@ -41,6 +41,7 @@ const (
 	fieldUpstream
 	fieldStatus
 	fieldLatency
+	fieldFault
 )
 
 var fieldNames = map[string]fieldKind{
@@ -51,9 +52,10 @@ var fieldNames = map[string]fieldKind{
 	"upstream": fieldUpstream,
 	"status":   fieldStatus,
 	"latency":  fieldLatency,
+	"fault":    fieldFault,
 }
 
-const knownFields = "route, path, method, host, upstream, status, latency"
+const knownFields = "route, path, method, host, upstream, status, latency, fault"
 
 type cmpOp uint8
 
@@ -139,6 +141,16 @@ func (t *term) match(e *Entry) bool {
 		return t.op.holds(int64(e.Status), t.num)
 	case fieldLatency:
 		return t.op.holds(int64(e.Duration), t.num)
+	case fieldFault:
+		if t.pattern == "any" {
+			return e.Fault != ""
+		}
+		for _, k := range strings.Split(e.Fault, ",") {
+			if k == t.pattern {
+				return true
+			}
+		}
+		return false
 	default:
 		return containsFold(e.Path, t.pattern, t.fail) ||
 			containsFold(e.Query, t.pattern, t.fail) ||
@@ -296,6 +308,13 @@ func fieldTerm(kind fieldKind, key, val string, vp int) (term, error) {
 	switch kind {
 	case fieldRoute, fieldPath:
 		t.pattern = val
+	case fieldFault:
+		t.pattern = strings.ToLower(val)
+		switch t.pattern {
+		case "delay", "status", "drop", "any":
+		default:
+			return term{}, errAt(vp, "bad fault %q: use delay, status, drop or any", val)
+		}
 	case fieldHost, fieldUpstream:
 		t.pattern = strings.ToLower(val)
 	case fieldMethod:

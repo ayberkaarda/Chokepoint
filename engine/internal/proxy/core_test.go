@@ -464,7 +464,7 @@ func TestUpgradePassthrough(t *testing.T) {
 			next.ServeHTTP(w, r)
 		})
 	}
-	// Through Handler() with tracing on: the otelhttp wrapper must keep Hijack.
+	// Through Handler() with tracing on: the tracing wrapper must keep Hijack.
 	p := routeProxy(t, up.URL, config.Route{}, Options{Tracing: true, Metrics: codes, Stages: Stages{Limiter: deadline}})
 	front := httptest.NewServer(p.Handler())
 	defer front.Close()

@@ -13,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/ayberkaarda/chokepoint/engine/internal/capture"
 )
 
@@ -31,12 +33,17 @@ type Options struct {
 	// NormalizeTargets). Empty means this proxy only.
 	Targets []string
 	Limits  Limits
+	// Tracer, when set, traces every run (a span per run) and a sample of
+	// its requests (see TracedPerSecond), sending their traceparent to the
+	// target. Nil traces nothing.
+	Tracer trace.TracerProvider
 }
 
 // Manager starts, tracks and keeps load runs. All methods are safe for
 // concurrent use.
 type Manager struct {
 	self    string
+	tracer  trace.TracerProvider
 	targets []string
 	lim     Limits
 
@@ -64,7 +71,7 @@ func NewManager(opts Options) (*Manager, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Manager{
-		self: opts.Self, targets: targets, lim: opts.Limits.withDefaults(),
+		self: opts.Self, targets: targets, lim: opts.Limits.withDefaults(), tracer: opts.Tracer,
 		ctx: ctx, cancel: cancel, runs: map[string]*Run{},
 	}, nil
 }
@@ -117,7 +124,9 @@ func (m *Manager) Start(sc Scenario) (*Run, error) {
 	case m.activeLocked() >= m.lim.MaxRuns:
 		return nil, ErrBusy
 	}
-	run := newRun(newID(), c, m.client(c), m.ctx)
+	id := newID()
+	run := newRun(id, c, m.client(c), m.ctx)
+	run.tr = newRunTracer(m.tracer, id, c)
 	m.runs[run.id] = run
 	m.order = append(m.order, run.id)
 	m.trimLocked()

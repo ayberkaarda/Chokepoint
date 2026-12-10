@@ -28,6 +28,17 @@ func (a *API) liveRoutes() []string {
 	return out
 }
 
+// snapshot is the stats engine's snapshot of a route with its breaker.
+func (a *API) snapshot(name string, window time.Duration) stats.Snapshot {
+	s := a.stats.Snapshot(name, window)
+	if a.opts.Breakers != nil {
+		if state, retryIn, ok := a.opts.Breakers(name); ok {
+			s.Breaker = &stats.Breaker{State: state, RetryInS: retryIn.Seconds()}
+		}
+	}
+	return s
+}
+
 // statsWindow parses ?window= (a Go duration such as 10s, 1m or 5m), bounded
 // to [1s, StatsHistory].
 func (a *API) statsWindow(r *http.Request) (time.Duration, error) {
@@ -51,7 +62,7 @@ func (a *API) allStats(w http.ResponseWriter, r *http.Request) {
 	routes := a.liveRoutes()
 	snaps := make([]stats.Snapshot, 0, len(routes))
 	for _, name := range routes {
-		snaps = append(snaps, a.stats.Snapshot(name, window))
+		snaps = append(snaps, a.snapshot(name, window))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"rules_version": a.store.Current().Number,
@@ -83,7 +94,7 @@ func (a *API) routeStats(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, a.stats.Snapshot(name, window))
+	writeJSON(w, http.StatusOK, a.snapshot(name, window))
 }
 
 func (a *API) routeSeries(w http.ResponseWriter, r *http.Request) {

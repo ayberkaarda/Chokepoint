@@ -138,6 +138,8 @@ services:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --web.enable-lifecycle
+      # Keep the exemplars (trace IDs) the collector exposes with histogram samples.
+      - --enable-feature=exemplar-storage
     volumes:
       - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:
@@ -164,17 +166,33 @@ services:
 
   grafana:
     image: grafana/grafana:11.3.1
+    # The admin password comes from GRAFANA_ADMIN_PASSWORD; when it is unset
+    # a random one is generated at every start (there is no admin:admin).
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$${GRAFANA_ADMIN_PASSWORD}" ]; then
+          GRAFANA_ADMIN_PASSWORD="$$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
+        fi
+        export GF_SECURITY_ADMIN_PASSWORD="$${GRAFANA_ADMIN_PASSWORD}"
+        exec /run.sh
     environment:
-      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GRAFANA_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
+      # Anonymous Viewer access is for the local demo only: Grafana is
+      # published on loopback, and a Viewer can query every trace and metric
+      # (paths, client addresses, user agents). Before exposing it, set
+      # GF_AUTH_ANONYMOUS_ENABLED=false and GF_AUTH_DISABLE_LOGIN_FORM=false.
+      GF_AUTH_ANONYMOUS_ENABLED: ${GF_AUTH_ANONYMOUS_ENABLED:-true}
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
-      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_DISABLE_LOGIN_FORM: ${GF_AUTH_DISABLE_LOGIN_FORM:-true}
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
     volumes:
       - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
     depends_on:
       prometheus:
         condition: service_healthy
@@ -250,11 +268,37 @@ services:
     restart: unless-stopped
     environment:
       CHOKEPOINT_ADMIN_URL: http://proxy:8081
+      # Added server-side to every admin call; never sent to the browser.
       CHOKEPOINT_ADMIN_TOKEN: ${CHOKEPOINT_ADMIN_TOKEN:-}
+      # Limiter refusals, injected faults, breaker states, retries and hedges
+      # on the flow canvas come from the proxy's metrics. Optional: without
+      # it those figures are left out.
+      CHOKEPOINT_PROMETHEUS_URL: http://prometheus:9090
+      # Host names the dashboard answers besides localhost, 127.0.0.1 and
+      # ::1 (comma-separated; "*.example.com" patterns allowed, ports are
+      # ignored). "*", "*.com" and wildcards over common multi-part public
+      # suffixes such as "*.co.uk" are refused because they would let
+      # DNS-rebinding pages in: put the wildcard under your own domain.
+      CHOKEPOINT_WEB_HOSTS: ${CHOKEPOINT_WEB_HOSTS:-}
+      # Behind a reverse proxy that rewrites the Host header, list the
+      # public origin(s) browsers use (e.g. https://dash.example.com) so
+      # state-changing requests pass the same-origin check, and add the
+      # rewritten host name (e.g. web) to CHOKEPOINT_WEB_HOSTS. A proxy
+      # that preserves Host needs neither.
+      CHOKEPOINT_WEB_ORIGINS: ${CHOKEPOINT_WEB_ORIGINS:-}
+      # The data-plane address used in "Copy as curl" (never the captured
+      # Host header, which the client chose).
+      CHOKEPOINT_PROXY_URL: ${CHOKEPOINT_PROXY_URL:-http://localhost:8080}
       PORT: "3000"
       HOSTNAME: 0.0.0.0
+    # The dashboard can change the rules and start load runs, so it is
+    # published on loopback only. To reach it from other machines on
+    # purpose, set CHOKEPOINT_ADMIN_TOKEN, put an authenticating reverse
+    # proxy (TLS, login) in front of it, add its host name to
+    # CHOKEPOINT_WEB_HOSTS and change this line, e.g. to
+    # "${CHOKEPOINT_WEB_BIND:-127.0.0.1}:3000:3000".
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       proxy:
         condition: service_healthy

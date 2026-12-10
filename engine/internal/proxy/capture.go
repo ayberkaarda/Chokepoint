@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/ayberkaarda/chokepoint/engine/internal/capture"
 )
 
@@ -86,6 +88,15 @@ func Capture(sink CaptureSink, bodyLimit int) Middleware {
 				}
 				if ex.err != nil {
 					e.Error = ex.err.Error()
+				}
+				if len(ex.faults) > 0 {
+					e.Fault = strings.Join(ex.faults, ",")
+				}
+				// Only a trace that is recorded: an unsampled one (the client
+				// may send any trace ID with the sampled flag off) exists
+				// nowhere to link to.
+				if s := trace.SpanFromContext(r.Context()); s.IsRecording() {
+					e.TraceID = s.SpanContext().TraceID().String()
 				}
 				if rp != nil {
 					e.ReplayOf = rp.Of

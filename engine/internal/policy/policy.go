@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/ayberkaarda/chokepoint/engine/internal/breaker"
 	"github.com/ayberkaarda/chokepoint/engine/internal/config"
@@ -152,6 +153,27 @@ func (b *Builder) Build(rt, prev *proxy.Route) any {
 	return st
 }
 
+// BreakerState reports the circuit breaker of the route labelled name: its
+// state (closed, open or half_open) and, while open, the time until it lets
+// probes through (whole seconds, as in Retry-After). ok is false when the
+// route has no breaker. Two routes that share a label (same prefix, other
+// methods) report whichever is found first.
+func (b *Builder) BreakerState(name string) (state string, retryIn time.Duration, ok bool) {
+	b.live.Range(func(_, v any) bool {
+		lb := v.(liveBreaker)
+		if lb.name != name {
+			return true
+		}
+		st := lb.br.State()
+		state, ok = st.String(), true
+		if st == breaker.Open {
+			retryIn = lb.br.RetryAfter()
+		}
+		return false
+	})
+	return state, retryIn, ok
+}
+
 // Retire implements proxy.Policies: a removed route stops being reported.
 func (b *Builder) Retire(rt *proxy.Route) { b.live.Delete(rt.ID()) }
 
@@ -238,10 +260,14 @@ func (b *Builder) limit(next http.Handler) http.Handler {
 				return // the client is gone; observe records 499
 			}
 			b.backendError(r.Context(), proxy.RouteFrom(r.Context()).Name, err)
+			proxy.SpanEvent(r.Context(), "rate_limit.backend_error")
 		}
 		if !d.Allowed {
 			setRateHeaders(w.Header(), d)
 			b.opts.Metrics.Rejected(r.Context(), proxy.RouteFrom(r.Context()).Name)
+			proxy.SetOutcome(r.Context(), proxy.OutcomeRateLimited)
+			proxy.SpanEvent(r.Context(), "rate_limit.rejected",
+				attribute.Int("limit", d.Limit), attribute.Int64("retry_after_ms", d.RetryAfter.Milliseconds()))
 			w.Header().Set(HeaderRetryAfter, strconv.FormatInt(max(ceilSeconds(d.RetryAfter), 1), 10))
 			http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
 			return
@@ -319,9 +345,16 @@ func (b *Builder) guard(next http.Handler) http.Handler {
 		}
 		done, ok := st.breaker.Allow()
 		if !ok {
+			proxy.SetOutcome(r.Context(), proxy.OutcomeBreakerOpen)
+			proxy.SpanEvent(r.Context(), "breaker.rejected", attribute.String("state", st.breaker.State().String()))
 			w.Header().Set(HeaderRetryAfter, strconv.FormatInt(max(ceilSeconds(st.breaker.RetryAfter()), 1), 10))
 			http.Error(w, "circuit open", http.StatusServiceUnavailable)
 			return
+		}
+		if proxy.Traced(r.Context()) {
+			if state := st.breaker.State(); state != breaker.Closed {
+				proxy.SpanEvent(r.Context(), "breaker.probe", attribute.String("state", state.String()))
+			}
 		}
 		bw := &breakerWriter{ResponseWriter: w, ctx: r.Context(), done: done}
 		// Deferred so that a panicking handler (http.ErrAbortHandler) still
@@ -354,6 +387,7 @@ func (b *Builder) inject(next http.Handler) http.Handler {
 		name := proxy.RouteFrom(r.Context()).Name
 		st.faults.Serve(w, r, next, b.opts.Rand, func(ctx context.Context, k faults.Kind) {
 			b.opts.Metrics.FaultInjected(ctx, name, k.String())
+			proxy.NoteFault(ctx, k.String())
 		})
 	})
 }

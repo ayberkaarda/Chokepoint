@@ -15,8 +15,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/ayberkaarda/chokepoint/engine/internal/budget"
 	"github.com/ayberkaarda/chokepoint/engine/internal/config"
+	"github.com/ayberkaarda/chokepoint/engine/internal/stats"
 	"github.com/ayberkaarda/chokepoint/engine/internal/telemetry"
 )
 
@@ -180,12 +184,20 @@ type attempt struct {
 	start  time.Time
 	took   time.Duration // time to headers (or to the error)
 	done   bool          // its result reached the race (main goroutine only)
+	// span is the attempt's client span, nil when tracing is off; ended
+	// once, by finish.
+	span  trace.Span
+	ended sync.Once
 }
 
-func (p *Proxy) newAttempt(r *http.Request, target *url.URL, h http.Header, payload []byte, hedge bool) *attempt {
+func (p *Proxy) newAttempt(r *http.Request, rt *Route, target *url.URL, h http.Header, payload []byte, n int, hedge bool) *attempt {
 	a := &attempt{target: target, hedge: hedge, start: time.Now()}
 	a.ctx, a.cancel = context.WithCancelCause(r.Context())
+	if p.tracer != nil {
+		h = h.Clone() // each attempt sends its own traceparent
+	}
 	a.out = outbound(a.ctx, r, target, h)
+	a.span = p.startClientSpan(r.Context(), rt, a.out, n, hedge)
 	if payload == nil {
 		a.out.Body, a.out.ContentLength, a.out.GetBody = nil, 0, nil
 	} else {
@@ -207,6 +219,23 @@ func (a *attempt) run(rt http.RoundTripper, timeout time.Duration) {
 		resp, err = nil, errUpstreamTimeout
 	}
 	a.resp, a.err = resp, err
+}
+
+// finish ends the attempt's client span with state (an attempt outcome or
+// ""). Only the goroutine that ran the attempt, or the race after receiving
+// its result, may call it with withResult set: the attempt's result is read
+// then. Others pass false (a cancelled loser still in flight).
+func (a *attempt) finish(state string, withResult bool) {
+	if a.span == nil {
+		return
+	}
+	a.ended.Do(func() {
+		if withResult {
+			endClientSpan(a.span, a.ctx, a.resp, a.err, state)
+		} else {
+			endClientSpan(a.span, a.ctx, nil, nil, state)
+		}
+	})
 }
 
 // discard releases an attempt whose answer is not used. With drain, a small
@@ -278,9 +307,13 @@ func (p *Proxy) forwardResilient(w http.ResponseWriter, r *http.Request, rt *Rou
 		}
 		if !rs.retryBudget.TryWithdraw() {
 			p.resMet.BudgetExhausted(ctx, rt.Name, telemetry.BudgetRetry)
+			SpanEvent(ctx, "retry.budget_exhausted", attribute.String("reason", reason))
 			break
 		}
 		p.resMet.Retry(ctx, rt.Name, reason)
+		p.note(rt.Name, stats.StageRetry)
+		SpanEvent(ctx, "retry", AttrAttempt.Int(sent+1), attribute.String("reason", reason))
+		a.finish(AttemptRetried, true)
 		a.discard(true)
 		if !sleepCtx(ctx, rs.backoffFor(n)) {
 			if ex != nil {
@@ -292,6 +325,12 @@ func (p *Proxy) forwardResilient(w http.ResponseWriter, r *http.Request, rt *Rou
 		}
 	}
 	defer a.cancel(nil)
+	final := ""
+	if sent > 1 {
+		final = AttemptWon
+	}
+	// The winner's span ends once its answer has been relayed.
+	defer a.finish(final, true)
 	if ex != nil {
 		ex.target, ex.attempts = a.target, sent
 	}
@@ -320,9 +359,9 @@ func (p *Proxy) forwardResilient(w http.ResponseWriter, r *http.Request, rt *Rou
 func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte, hedge bool, tried *[]*url.URL, sent *int) *attempt {
 	rs := rt.res
 	start := func(isHedge bool) *attempt {
-		a := p.newAttempt(r, rt.Pool.NextExcept(*tried), hdr, payload, isHedge)
-		*tried = append(*tried, a.target)
 		*sent++
+		a := p.newAttempt(r, rt, rt.Pool.NextExcept(*tried), hdr, payload, *sent, isHedge)
+		*tried = append(*tried, a.target)
 		return a
 	}
 	first := start(false)
@@ -341,6 +380,8 @@ func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte
 			mu.Lock()
 			if closed {
 				mu.Unlock()
+				// It answered after another attempt had won.
+				a.finish(AttemptCancelled, true)
 				a.discard(false)
 				return
 			}
@@ -365,9 +406,12 @@ func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte
 			}
 			if !rs.hedgeBudget.TryWithdraw() {
 				p.resMet.BudgetExhausted(r.Context(), rt.Name, telemetry.BudgetHedge)
+				SpanEvent(r.Context(), "hedge.budget_exhausted")
 				continue
 			}
 			h := start(true)
+			p.note(rt.Name, stats.StageHedge)
+			SpanEvent(r.Context(), "hedge", AttrAttempt.Int(*sent), attribute.Int64("delay_ms", delay.Milliseconds()))
 			all = append(all, h)
 			inflight++
 			launch(h)
@@ -384,6 +428,7 @@ func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte
 			}
 			if !rs.answered(a) && inflight > 0 {
 				if fallback != nil {
+					fallback.finish(AttemptLost, true)
 					fallback.discard(false)
 				}
 				fallback = a
@@ -395,6 +440,7 @@ func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte
 				if !rs.answered(a) && a.err != nil && fallback.err == nil {
 					winner, fallback = fallback, a
 				}
+				fallback.finish(AttemptLost, true)
 				fallback.discard(false)
 			}
 			mu.Lock()
@@ -407,6 +453,7 @@ func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte
 				case x := <-results:
 					x.done = true
 					p.observeAttempt(rt, x, x.took)
+					x.finish(AttemptLost, true)
 					x.discard(false)
 				default:
 					drained = true
@@ -418,6 +465,7 @@ func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte
 				}
 				if !x.done {
 					x.cancel(errDiscarded)
+					x.finish(AttemptCancelled, false)
 					// Still waiting when another answer won: it took at
 					// least this long, which keeps slow answers in the
 					// percentile the hedge delay follows.
