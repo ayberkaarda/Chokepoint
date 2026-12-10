@@ -1,0 +1,20 @@
+# Hot reload benchmark, rule set C: /hot gets a rate limiter far above the
+# offered load (a fresh token bucket on every switch to this set), /other a
+# per-IP limiter on GET only, and /extra returns with a breaker.
+version: 1
+
+upstreams:
+  main: { url: "http://upstream:9001" }
+
+routes:
+  - match: { path_prefix: /hot }
+    upstream: main
+    rate_limit: { algo: token_bucket, limit: 1000000, window: 1s }
+
+  - match: { path_prefix: /other, method: [GET] }
+    upstream: main
+    rate_limit: { algo: token_bucket, limit: 5, window: 1s, key: ip }
+
+  - match: { path_prefix: /extra }
+    upstream: main
+    breaker: { error_rate: 0.9, min_requests: 5, open_for: 1s }
