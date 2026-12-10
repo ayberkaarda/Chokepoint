@@ -965,3 +965,42 @@ func TestBreakerCountsCutResponses(t *testing.T) {
 		t.Fatalf("after two cut responses: %d, want 503", resp.StatusCode)
 	}
 }
+
+// A response cut because the client's own upload stalled is not the
+// upstream's fault: the breaker keeps the success it counted at header time.
+func TestBreakerIgnoresCutByStalledUpload(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		_ = rc.EnableFullDuplex()
+		_, _ = io.WriteString(w, "hello")
+		_ = rc.Flush()
+		_, _ = io.Copy(io.Discard, r.Body)
+	}))
+	defer up.Close()
+	rt := route("/b", up.URL, nil, &config.Breaker{ErrorRate: 0.5, MinRequests: 2, OpenFor: 10 * time.Second})
+	rt.BodyTimeout = 100 * time.Millisecond
+	f := newFixture(t, &config.Config{Routes: []config.Route{rt}}, Options{})
+	srv := httptest.NewServer(f.proxy)
+	defer srv.Close()
+	for i := 0; i < 2; i++ {
+		conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+		_, _ = io.WriteString(conn, "POST /b HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc")
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		_ = conn.Close()
+		if err == nil {
+			t.Fatalf("request %d: the stalled upload's response ended cleanly", i)
+		}
+	}
+	if st := stateOf(t, f.proxy, "/b").Breaker().State(); st != breaker.Closed {
+		t.Fatalf("state %v after two client-side cuts, want closed", st)
+	}
+}
