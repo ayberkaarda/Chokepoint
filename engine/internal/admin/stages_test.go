@@ -66,3 +66,44 @@ func TestRuleErrorsCarryFieldPaths(t *testing.T) {
 		t.Errorf("validation error %s", body)
 	}
 }
+
+// X-Chokepoint-Note accepts the RFC 8187 form for text beyond ASCII.
+func TestNoteHeaderExtendedForm(t *testing.T) {
+	f := newFixture(t, Options{})
+	put := func(note string, ifMatch string) (*http.Response, []byte) {
+		return f.do(t, call{method: "PUT", path: "/rules", body: rulesV1,
+			header: map[string]string{"If-Match": ifMatch, NoteHeader: note}})
+	}
+	resp, body := put("UTF-8''kural%C4%B1%20g%C3%BCncelle", `"1"`)
+	expect(t, resp, body, http.StatusOK)
+	if !strings.Contains(string(body), `"note":"kuralı güncelle"`) {
+		t.Errorf("decoded note missing: %s", body)
+	}
+	resp, body = put("utf-8''plain", `"2"`) // case-insensitive prefix
+	expect(t, resp, body, http.StatusOK)
+	if !strings.Contains(string(body), `"note":"plain"`) {
+		t.Errorf("lower-case prefix: %s", body)
+	}
+	resp, body = put("limit 100%", `"3"`) // not the extended form: as it is
+	expect(t, resp, body, http.StatusOK)
+	if !strings.Contains(string(body), `"note":"limit 100%"`) {
+		t.Errorf("plain note: %s", body)
+	}
+	for _, bad := range []string{"UTF-8''%ZZ", "UTF-8''%C3%28"} {
+		resp, body = put(bad, `"4"`)
+		expect(t, resp, body, http.StatusBadRequest)
+	}
+	// The 200-byte cap applies to the decoded text (2 bytes per "ı").
+	long := strings.Repeat("%C4%B1", 150)
+	resp, body = put("UTF-8''"+long, `"4"`)
+	expect(t, resp, body, http.StatusOK)
+	if !strings.Contains(string(body), `"note":"`+strings.Repeat("ı", 100)+`"`) {
+		t.Errorf("cap after decoding: %s", body)
+	}
+	resp, body = f.do(t, call{method: "POST", path: "/rules/rollback/3",
+		header: map[string]string{"If-Match": `"5"`, NoteHeader: "UTF-8''geri%20al%C4%B1nd%C4%B1"}})
+	expect(t, resp, body, http.StatusOK)
+	if !strings.Contains(string(body), `"note":"geri alındı"`) {
+		t.Errorf("rollback note: %s", body)
+	}
+}

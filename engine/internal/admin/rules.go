@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
 
@@ -131,7 +132,12 @@ func (a *API) putRules(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	v, err := a.store.Apply(cfg, *base, rules.SourceAPI, r.Header.Get(NoteHeader))
+	note, err := noteFrom(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	v, err := a.store.Apply(cfg, *base, rules.SourceAPI, note)
 	if !a.writeStoreError(w, err) {
 		return
 	}
@@ -199,7 +205,12 @@ func (a *API) rollback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusPreconditionRequired, `name the current version: If-Match: "<version>"`)
 		return
 	}
-	v, err := a.store.Rollback(n, *base, r.Header.Get(NoteHeader))
+	note, err := noteFrom(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	v, err := a.store.Rollback(n, *base, note)
 	if !a.writeStoreError(w, err) {
 		return
 	}
@@ -272,6 +283,27 @@ func writeInvalid(w http.ResponseWriter, code int, msg string, invalid *rules.In
 		body.Problems = append(body.Problems, fieldProblem{Path: p.Path, Message: p.Message})
 	}
 	writeJSON(w, code, body)
+}
+
+// noteFrom reads the X-Chokepoint-Note header. A value that starts with
+// the RFC 8187 prefix (UTF-8 and two apostrophes, any case) is the extended form: the rest is
+// percent-decoded and must be valid UTF-8, so a note in any language fits in
+// a header. Any other value is taken as it is. The store caps the decoded
+// note at rules.MaxNoteLen bytes.
+func noteFrom(r *http.Request) (string, error) {
+	raw := r.Header.Get(NoteHeader)
+	const prefix = "utf-8''"
+	if len(raw) < len(prefix) || !strings.EqualFold(raw[:len(prefix)], prefix) {
+		return raw, nil
+	}
+	note, err := url.PathUnescape(raw[len(prefix):])
+	if err != nil {
+		return "", fmt.Errorf("%s: invalid percent-encoding after UTF-8''", NoteHeader)
+	}
+	if !utf8.ValidString(note) {
+		return "", fmt.Errorf("%s: the decoded note is not valid UTF-8", NoteHeader)
+	}
+	return note, nil
 }
 
 // ifMatch parses If-Match: "<n>", the strong entity tag of GET /rules (a
