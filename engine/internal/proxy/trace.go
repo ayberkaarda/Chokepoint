@@ -11,6 +11,8 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/ayberkaarda/chokepoint/engine/internal/stats"
 )
 
 // Outcomes of a request, recorded on its server span as chokepoint.outcome.
@@ -69,9 +71,25 @@ func Traced(ctx context.Context) bool { return trace.SpanFromContext(ctx).IsReco
 // SetOutcome records why the proxy answered the request carrying ctx itself
 // (OutcomeRateLimited, OutcomeBreakerOpen, OutcomeFaultStatus,
 // OutcomeFaultDrop); the server span reports it as chokepoint.outcome.
+// It also counts the limiter and breaker refusals in the route's
+// statistics (stages.limited, stages.shed).
 func SetOutcome(ctx context.Context, outcome string) {
-	if ex := exchangeFrom(ctx); ex != nil {
-		ex.outcome = outcome
+	ex := exchangeFrom(ctx)
+	if ex == nil {
+		return
+	}
+	ex.outcome = outcome
+	switch outcome {
+	case OutcomeRateLimited:
+		ex.note(stats.StageLimited)
+	case OutcomeBreakerOpen:
+		ex.note(stats.StageShed)
+	}
+}
+
+func (ex *exchange) note(st stats.Stage) {
+	if ex.notes != nil && ex.route != nil {
+		ex.notes.Note(ex.route.Name, st)
 	}
 }
 
@@ -84,10 +102,14 @@ func NoteFault(ctx context.Context, kind string) {
 	}
 	ex.faults = append(ex.faults, kind)
 	switch kind {
+	case "delay":
+		ex.note(stats.StageFaultDelay)
 	case "status":
 		ex.outcome = OutcomeFaultStatus
+		ex.note(stats.StageFaultStatus)
 	case "drop":
 		ex.outcome = OutcomeFaultDrop
+		ex.note(stats.StageFaultDrop)
 	}
 	SpanEvent(ctx, "fault.injected", attribute.String("type", kind))
 }

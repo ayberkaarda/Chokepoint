@@ -66,6 +66,7 @@ type Proxy struct {
 	idle      interface{ CloseIdleConnections() }
 	metrics   *telemetry.RequestMetrics
 	stats     Recorder
+	notes     StageRecorder // nil when stats does not count stage decisions
 	// upstreamLatency holds, per hedged route ID, the time to response
 	// headers of upstream attempts: the source of percentile hedge delays.
 	upstreamLatency *stats.Engine
@@ -126,6 +127,13 @@ type Recorder interface {
 	Record(route string, status int, d time.Duration)
 }
 
+// StageRecorder counts the decisions of the chain stages per route (limiter
+// and breaker refusals, injected faults, retries, hedges). When the Recorder
+// in Options also implements it (stats.Engine does), the proxy reports them.
+type StageRecorder interface {
+	Note(route string, st stats.Stage)
+}
+
 // LatencySource reports a latency quantile of a route over a trailing
 // window and the number of samples it is based on; stats.Engine implements
 // it.
@@ -150,6 +158,7 @@ func New(cfg *config.Config, opts Options) *Proxy {
 		transport:       opts.Transport,
 		metrics:         opts.Metrics,
 		stats:           opts.Stats,
+		notes:           stageRecorder(opts.Stats),
 		upstreamLatency: stats.New(stats.WithHistory(hedgeWindow)),
 		resMet:          opts.Resilience,
 		log:             opts.Log,
@@ -176,6 +185,20 @@ func New(cfg *config.Config, opts Options) *Proxy {
 		opts.Stages.Faults,
 	)
 	return p
+}
+
+func stageRecorder(r Recorder) StageRecorder {
+	if n, ok := r.(StageRecorder); ok {
+		return n
+	}
+	return nil
+}
+
+// note counts a stage decision on route, when stats are recorded.
+func (p *Proxy) note(route string, st stats.Stage) {
+	if p.notes != nil {
+		p.notes.Note(route, st)
+	}
 }
 
 func timeoutOrDefault(v, def time.Duration) time.Duration {

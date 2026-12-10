@@ -153,6 +153,27 @@ func (b *Builder) Build(rt, prev *proxy.Route) any {
 	return st
 }
 
+// BreakerState reports the circuit breaker of the route labelled name: its
+// state (closed, open or half_open) and, while open, the time until it lets
+// probes through (whole seconds, as in Retry-After). ok is false when the
+// route has no breaker. Two routes that share a label (same prefix, other
+// methods) report whichever is found first.
+func (b *Builder) BreakerState(name string) (state string, retryIn time.Duration, ok bool) {
+	b.live.Range(func(_, v any) bool {
+		lb := v.(liveBreaker)
+		if lb.name != name {
+			return true
+		}
+		st := lb.br.State()
+		state, ok = st.String(), true
+		if st == breaker.Open {
+			retryIn = lb.br.RetryAfter()
+		}
+		return false
+	})
+	return state, retryIn, ok
+}
+
 // Retire implements proxy.Policies: a removed route stops being reported.
 func (b *Builder) Retire(rt *proxy.Route) { b.live.Delete(rt.ID()) }
 

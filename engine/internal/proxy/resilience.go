@@ -20,6 +20,7 @@ import (
 
 	"github.com/ayberkaarda/chokepoint/engine/internal/budget"
 	"github.com/ayberkaarda/chokepoint/engine/internal/config"
+	"github.com/ayberkaarda/chokepoint/engine/internal/stats"
 	"github.com/ayberkaarda/chokepoint/engine/internal/telemetry"
 )
 
@@ -310,6 +311,7 @@ func (p *Proxy) forwardResilient(w http.ResponseWriter, r *http.Request, rt *Rou
 			break
 		}
 		p.resMet.Retry(ctx, rt.Name, reason)
+		p.note(rt.Name, stats.StageRetry)
 		SpanEvent(ctx, "retry", AttrAttempt.Int(sent+1), attribute.String("reason", reason))
 		a.finish(AttemptRetried, true)
 		a.discard(true)
@@ -406,6 +408,7 @@ func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte
 				continue
 			}
 			h := start(true)
+			p.note(rt.Name, stats.StageHedge)
 			SpanEvent(r.Context(), "hedge", AttrAttempt.Int(*sent), attribute.Int64("delay_ms", delay.Milliseconds()))
 			all = append(all, h)
 			inflight++

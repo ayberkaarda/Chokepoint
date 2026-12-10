@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ayberkaarda/chokepoint/engine/internal/config"
+	"github.com/ayberkaarda/chokepoint/engine/internal/stats"
 )
 
 // traced returns a tracer provider that records every span in memory.
@@ -315,5 +316,63 @@ func TestTraceIDInCaptureMatchesSpan(t *testing.T) {
 	e := sink.first(t)
 	if want := byKind(spans, trace.SpanKindServer)[0].SpanContext().TraceID().String(); e.TraceID != want {
 		t.Errorf("capture trace_id %q, want %q", e.TraceID, want)
+	}
+}
+
+// Retries and hedges are counted in the route's statistics.
+func TestRetriesAndHedgesCountedInStats(t *testing.T) {
+	st := stats.New()
+	failing := countedUpstream(t, func(_ int64, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	ok := countedUpstream(t, func(_ int64, w http.ResponseWriter, _ *http.Request) {})
+	p, _ := resProxy(t, []string{failing.URL, ok.URL}, config.Route{Retry: retry503}, Options{Stats: st})
+	front := httptest.NewServer(p.Handler())
+	t.Cleanup(front.Close)
+	get(t, front, "/r")
+
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	slow := countedUpstream(t, func(_ int64, _ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	hp, _ := resProxy(t, []string{slow.URL, ok.URL}, config.Route{Hedge: &config.Hedge{After: "20ms", BudgetRatio: 1}}, Options{Stats: st})
+	hfront := httptest.NewServer(hp.Handler())
+	t.Cleanup(hfront.Close)
+	get(t, hfront, "/h")
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		s := st.Snapshot("/", 2*time.Second).Stages
+		if s.Retries == 1 && s.Hedges == 1 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stages %+v, want one retry and one hedge", s)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// The capture entry lists the faults injected into the exchange.
+func TestCaptureRecordsFaults(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(up.Close)
+	faulty := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			NoteFault(r.Context(), "delay")
+			next.ServeHTTP(w, r)
+		})
+	}
+	sink := newSink()
+	p := routeProxy(t, up.URL, config.Route{}, Options{Stages: Stages{Capture: Capture(sink, 64), Faults: faulty}})
+	front := httptest.NewServer(p.Handler())
+	t.Cleanup(front.Close)
+	get(t, front, "/f")
+	if e := sink.first(t); e.Fault != "delay" {
+		t.Errorf("capture fault %q, want delay", e.Fault)
 	}
 }

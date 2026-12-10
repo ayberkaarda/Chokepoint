@@ -24,6 +24,57 @@ type Snapshot struct {
 	// Codes counts responses by status class: keys 1..5 for 1xx..5xx and 0
 	// for statuses outside 100..599.
 	Codes map[int]int64 `json:"codes"`
+	// Stages counts the decisions of the chain stages in the window.
+	Stages Stages `json:"stages"`
+	// Breaker is the route's circuit breaker right now; nil when the route
+	// has none. The stats engine leaves it empty: the admin API fills it.
+	Breaker *Breaker `json:"breaker,omitempty"`
+}
+
+// Stage is a chain stage decision counted by Engine.Note.
+type Stage int
+
+// Stage decisions.
+const (
+	StageLimited     Stage = iota // refused with 429 by the rate limiter
+	StageShed                     // refused with 503 by an open breaker
+	StageFaultDelay               // delay fault injected
+	StageFaultStatus              // status fault injected
+	StageFaultDrop                // drop fault injected
+	StageRetry                    // retry sent to the upstream
+	StageHedge                    // hedged copy sent to the upstream
+	numStages
+)
+
+// Stages counts stage decisions over a window.
+type Stages struct {
+	Limited int64       `json:"limited"`
+	Shed    int64       `json:"shed"`
+	Faults  FaultCounts `json:"faults"`
+	Retries int64       `json:"retries"`
+	Hedges  int64       `json:"hedges"`
+}
+
+// FaultCounts counts injected faults by type.
+type FaultCounts struct {
+	Delay  int64 `json:"delay"`
+	Status int64 `json:"status"`
+	Drop   int64 `json:"drop"`
+}
+
+func stagesOf(c *[numStages]int64) Stages {
+	return Stages{
+		Limited: c[StageLimited], Shed: c[StageShed],
+		Faults:  FaultCounts{Delay: c[StageFaultDelay], Status: c[StageFaultStatus], Drop: c[StageFaultDrop]},
+		Retries: c[StageRetry], Hedges: c[StageHedge],
+	}
+}
+
+// Breaker is a circuit breaker's state as reported with a snapshot: closed,
+// open or half_open, and while open the seconds until it lets probes through.
+type Breaker struct {
+	State    string  `json:"state"`
+	RetryInS float64 `json:"retry_in_s"`
 }
 
 // Bucket is one display bucket: Count requests with latency below
@@ -39,6 +90,7 @@ type Point struct {
 	Count  int64         `json:"count"`
 	Errors int64         `json:"errors"`
 	P50    time.Duration `json:"p50_ms"`
+	P95    time.Duration `json:"p95_ms"`
 	P99    time.Duration `json:"p99_ms"`
 }
 
@@ -62,8 +114,9 @@ func (p Point) MarshalJSON() ([]byte, error) {
 		Count  int64     `json:"count"`
 		Errors int64     `json:"errors"`
 		P50Ms  float64   `json:"p50_ms"`
+		P95Ms  float64   `json:"p95_ms"`
 		P99Ms  float64   `json:"p99_ms"`
-	}{p.Time, p.Count, p.Errors, ms(p.P50), ms(p.P99)})
+	}{p.Time, p.Count, p.Errors, ms(p.P50), ms(p.P95), ms(p.P99)})
 }
 
 // MarshalJSON emits the window in seconds, latencies as float milliseconds
@@ -90,6 +143,8 @@ func (s Snapshot) MarshalJSON() ([]byte, error) {
 		MaxMs     float64          `json:"max_ms"`
 		Buckets   []Bucket         `json:"buckets"`
 		Codes     map[string]int64 `json:"codes"`
+		Stages    Stages           `json:"stages"`
+		Breaker   *Breaker         `json:"breaker,omitempty"`
 	}{
 		Route:     s.Route,
 		WindowS:   s.Window.Seconds(),
@@ -103,6 +158,8 @@ func (s Snapshot) MarshalJSON() ([]byte, error) {
 		MaxMs:     ms(s.Max),
 		Buckets:   buckets,
 		Codes:     codes,
+		Stages:    s.Stages,
+		Breaker:   s.Breaker,
 	})
 }
 
