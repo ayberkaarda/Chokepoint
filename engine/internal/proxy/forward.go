@@ -332,7 +332,7 @@ type clientBody struct {
 	idle     time.Duration
 	armedAt  time.Time
 	progress func()
-	eof      bool // the body has been read to its end (Read is not concurrent)
+	eof      bool        // the body has been read to its end (Read is not concurrent)
 	timedOut atomic.Bool // the idle timeout expired
 	failed   atomic.Bool // any other read error (malformed framing, reset)
 }
