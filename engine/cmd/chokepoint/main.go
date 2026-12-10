@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -25,7 +26,9 @@ import (
 	"github.com/ayberkaarda/chokepoint/engine/internal/limiter"
 	"github.com/ayberkaarda/chokepoint/engine/internal/policy"
 	"github.com/ayberkaarda/chokepoint/engine/internal/proxy"
+	"github.com/ayberkaarda/chokepoint/engine/internal/rules"
 	"github.com/ayberkaarda/chokepoint/engine/internal/server"
+	"github.com/ayberkaarda/chokepoint/engine/internal/stats"
 	"github.com/ayberkaarda/chokepoint/engine/internal/telemetry"
 )
 
@@ -44,6 +47,10 @@ func main() {
 	redisTimeout := flag.Duration("redis-timeout", envflag.Duration("CHOKEPOINT_REDIS_TIMEOUT", limiter.DefaultBackendTimeout), "timeout of one rate limit check against Redis; on failure the replica-local fallback limiter decides")
 	redisPool := flag.Int("redis-pool-size", envflag.Int("CHOKEPOINT_REDIS_POOL_SIZE", 0), "Redis connection pool size (0: 64 or 10 per CPU, whichever is larger)")
 	redisTLS := flag.Bool("redis-tls", envflag.Bool("REDIS_TLS", false), "connect to Redis over TLS")
+	history := flag.Int("rules-history", envflag.Int("CHOKEPOINT_RULES_HISTORY", rules.DefaultHistory), "rule versions kept in memory for GET /rules/versions and rollback")
+	wsClients := flag.Int("admin-ws-max-clients", envflag.Int("CHOKEPOINT_ADMIN_WS_MAX_CLIENTS", admin.DefaultMaxClients), "concurrent WebSocket clients on the admin API")
+	hosts := flag.String("admin-hosts", envflag.String("CHOKEPOINT_ADMIN_HOSTS", strings.Join(admin.DefaultHosts, ",")), "comma-separated Host names (patterns such as *.example.com) the admin API answers to; others get 403 (defeats DNS rebinding)")
+	origins := flag.String("admin-origins", envflag.String("CHOKEPOINT_ADMIN_ORIGINS", ""), "comma-separated extra browser origin hosts (patterns such as *.example.com) allowed to call state-changing admin endpoints and /ws")
 	flag.Parse()
 
 	if *healthcheck != "" {
@@ -62,10 +69,34 @@ func main() {
 		// they do not show up in process listings.
 		username: os.Getenv("REDIS_USERNAME"), password: os.Getenv("REDIS_PASSWORD"),
 	}
-	if err := run(log, *listen, *adminListen, *rulesPath, *fallback, *grace, opts, rc); err != nil {
+	ac := adminConfig{
+		listen: *adminListen, history: *history, wsClients: *wsClients, origins: splitList(*origins), hosts: splitList(*hosts),
+		// The token comes from the environment only, never from a flag.
+		token: os.Getenv("CHOKEPOINT_ADMIN_TOKEN"),
+	}
+	if err := run(log, *listen, *rulesPath, *fallback, *grace, opts, rc, ac); err != nil {
 		log.Error("exit", "err", err)
 		os.Exit(1)
 	}
+}
+
+type adminConfig struct {
+	listen    string
+	token     string
+	history   int
+	wsClients int
+	origins   []string
+	hosts     []string
+}
+
+func splitList(s string) []string {
+	var out []string
+	for _, f := range strings.Split(s, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 type redisConfig struct {
@@ -110,9 +141,14 @@ func newRedis(rc redisConfig) *redis.Client {
 	return redis.NewClient(opts)
 }
 
-func run(log *slog.Logger, listen, adminListen, rulesPath, fallback string, grace time.Duration, opts proxy.Options, rc redisConfig) error {
+func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Duration, opts proxy.Options, rc redisConfig, ac adminConfig) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Registered before anything else so that an early SIGHUP is queued for
+	// the reload loop instead of killing the process.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
 
 	shutdownTelemetry, enabled, err := telemetry.Setup(ctx, serviceName)
 	if err != nil {
@@ -164,15 +200,66 @@ func run(log *slog.Logger, listen, adminListen, rulesPath, fallback string, grac
 	}
 	pol := policy.New(popts)
 	stages := pol.Stages()
+	st := stats.New()
 	opts.Stages.Limiter, opts.Stages.Breaker, opts.Policies = stages.Limiter, stages.Breaker, pol
-	opts.Fallback, opts.Metrics, opts.Log, opts.Tracing = fallbackURL, metrics, log, enabled
-	p := proxy.New(cfg, opts)
+	opts.Fallback, opts.Metrics, opts.Log, opts.Tracing, opts.Stats = fallbackURL, metrics, log, enabled, st
+	p := proxy.New(nil, opts)
 	defer p.CloseIdleConnections()
 
+	store, err := rules.New(p, cfg, rules.SourceFile, rules.Options{
+		History: ac.history,
+		// Forget per-route state of routes that are gone: stats rings and
+		// cached metric attributes.
+		OnApply: func(cur *config.Config) {
+			live := rules.RouteNames(cur, proxy.UnmatchedRoute)
+			keep := func(route string) bool { return live[route] }
+			for _, route := range st.Routes() {
+				if !keep(route) {
+					st.Forget(route)
+				}
+			}
+			metrics.Prune(keep)
+			policyMetrics.Prune(keep)
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("rules %s: %w", rulesPath, err)
+	}
+	go reloadOnSignal(ctx, log, store, rulesPath, hup)
+
+	if ac.token == "" {
+		log.Warn("CHOKEPOINT_ADMIN_TOKEN is not set: the admin API is open to anyone who can reach the admin address", "addr", ac.listen, "hosts", ac.hosts)
+	}
+	api := admin.New(store, st, admin.Options{
+		Token: ac.token, Hosts: ac.hosts, MaxClients: ac.wsClients, OriginPatterns: ac.origins,
+		Unmatched: proxy.UnmatchedRoute, Log: log,
+	})
 	return server.Run(ctx, log, grace,
 		server.New(listen, p.Handler()),
-		server.New(adminListen, admin.Handler(p.Config)),
+		server.New(ac.listen, api),
 	)
+}
+
+// reloadOnSignal re-reads the rules file on SIGHUP and applies it as a new
+// version (no base-version check: the operator asked for it). An invalid
+// file is logged and the rules in force stay.
+func reloadOnSignal(ctx context.Context, log *slog.Logger, store *rules.Store, path string, hup <-chan os.Signal) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-hup:
+		}
+		cfg, err := config.Load(path)
+		if err == nil {
+			var v *rules.Version
+			if v, err = store.Apply(cfg, rules.Any, rules.SourceSignal, "reloaded from "+path); err == nil {
+				log.Info("rules reloaded", "path", path, "version", v.Number, "routes", len(v.Rules.Routes))
+				continue
+			}
+		}
+		log.Error("rules reload failed, keeping the rules in force", "path", path, "err", err)
+	}
 }
 
 func logLevel() slog.Level {
