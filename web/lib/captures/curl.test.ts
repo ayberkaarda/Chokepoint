@@ -127,8 +127,8 @@ const evil: CaptureDetail = {
 // The URL the listener must see: the same request, with every character a
 // shell or curl could act on percent-encoded.
 const evilPath =
-  "/a$(touch%20PWNED)/a';Write-Output(%22INJECTED-1337%22);New-Item%20-ItemType%20File%20PWNED-PS;'";
-const evilQuery = "q=%60touch%20PWNED2%60&id=%5B1-3%5D&x=%7Ba,b%7D&a=1&echo(CMD-INJECTED&b=2";
+  "/a$%28touch%20PWNED%29/a';Write-Output%28%22INJECTED-1337%22%29;New-Item%20-ItemType%20File%20PWNED-PS;'";
+const evilQuery = "q=%60touch%20PWNED2%60&id=%5B1-3%5D&x=%7Ba,b%7D&a=1&echo%28CMD-INJECTED&b=2";
 
 describe("Copy as curl quoting", () => {
   it("quotes every value, shell metacharacters included", () => {
@@ -183,13 +183,29 @@ describe("Copy as curl quoting", () => {
   it("percent-encodes path and query characters outside RFC 3986's allowed set", () => {
     const out = toCurl({
       ...base,
-      path: '/a b"<>\\^`{|}[]\u00fc%41#',
+      path: '/a b"<>\\^`{|}[]\u00fc%41#&()!',
       query: 'q=[1-3]&x={a,b}&y="z"&k=a\'b;c$d(e)!*+,=:@/?',
     });
     expect(out).toContain(
-      "'http://localhost:8080/a%20b%22%3C%3E%5C%5E%60%7B%7C%7D%5B%5D%C3%BC%41%23" +
-        "?q=%5B1-3%5D&x=%7Ba,b%7D&y=%22z%22&k=a'\\''b;c$d(e)!*+,=:@/?'",
+      "'http://localhost:8080/a%20b%22%3C%3E%5C%5E%60%7B%7C%7D%5B%5D%C3%BC%41%23%26%28%29%21" +
+        "?q=%5B1-3%5D&x=%7Ba,b%7D&y=%22z%22&k=a'\\''b;c$d%28e%29%21*+,=:@/?'",
     );
+  });
+
+  it("leaves no cmd.exe metacharacter in the URL but the query's & separators", () => {
+    const c = {
+      ...base,
+      path: "/x&calc()!|^<>%22",
+      query: 'a=1&echo(CMD-INJECTED)&b=!x!|y^<z>"',
+    };
+    for (const shell of ["posix", "powershell"] as const) {
+      const out = toCurl(c, undefined, shell);
+      const url = /http:\/\/localhost:8080[^'"\s]*/.exec(out)![0];
+      const [p, q] = url.split("?");
+      expect(p).not.toMatch(/[&()!|^<>"]/);
+      expect(q).not.toMatch(/[()!|^<>"]/);
+      expect(q).toBe("a=1&echo%28CMD-INJECTED%29&b=%21x%21%7Cy%5E%3Cz%3E%22");
+    }
   });
 
   it("leaves out a header whose name is not a token, as a comment", () => {
@@ -238,13 +254,18 @@ describe("Copy as curl quoting", () => {
     const start = lines.indexOf("& {");
     expect(start).toBeGreaterThan(0);
     expect(lines.slice(0, start).every((l) => l.startsWith("# "))).toBe(true);
-    expect(lines.slice(start, start + 3)).toEqual([
+    expect(lines.slice(start, start + 4)).toEqual([
       "& {",
       "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+      "$cp = $null; try { $cp = [Console]::InputEncoding; [Console]::InputEncoding = $OutputEncoding } catch {}",
       "@'",
     ]);
-    expect(lines.slice(-2)).toEqual(["'@ | curl.exe --config -", "}"]);
-    const config = lines.slice(start + 3, -2);
+    expect(lines.slice(-3)).toEqual([
+      "'@ | curl.exe --config -",
+      "try { if ($cp) { [Console]::InputEncoding = $cp } } catch {}",
+      "}",
+    ]);
+    const config = lines.slice(start + 4, -3);
     // Every line is a known option with a fully escaped value, so no line can
     // end the here-string ('@, or its typographic variants) early.
     for (const l of config) {
@@ -286,7 +307,7 @@ describe("Copy as curl quoting", () => {
     const { out, files } = runAsPrintf(toCurl(c));
     expect(files).toEqual([]);
     expect(out).toContain(`[${EVIL_METHOD}]`);
-    expect(out).toContain("[http://localhost:8080/a$(touch%20PWNED)?q=%60touch%20PWNED2%60]");
+    expect(out).toContain("[http://localhost:8080/a$%28touch%20PWNED%29?q=%60touch%20PWNED2%60]");
     expect(out).toContain("[X-Evil: '; touch PWNED3; ']");
     expect(out).toContain("[$(touch PWNED4)]");
   });
@@ -379,6 +400,30 @@ describe("Copy as curl run for real", () => {
       );
       expect(files, out).toEqual([]);
       expect(out).not.toContain("INJECTED");
+      expectEvilRequest(requests, HERE_BODY);
+    },
+    60_000,
+  );
+
+  it.skipIf(process.platform !== "win32" || psExe !== "powershell.exe")(
+    "Windows PowerShell 5.1 under a UTF-8 console code page (chcp 65001): no byte order mark reaches curl",
+    async () => {
+      const c = { ...evil, req_body: HERE_BODY };
+      const script = "\ufeff" + toCurl(c, origin, "powershell").replace(/\n/g, "\r\n") + "\r\n";
+      const { files, out, requests } = await runIn(
+        "cmd.exe",
+        (dir) => ["/d", "/c", path.join(dir, "paste.cmd")],
+        (dir) => {
+          fs.writeFileSync(path.join(dir, "paste.ps1"), script, "utf8");
+          fs.writeFileSync(
+            path.join(dir, "paste.cmd"),
+            "@chcp 65001 >nul\r\n" +
+              "@powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File paste.ps1\r\n",
+          );
+        },
+      );
+      expect(out).not.toContain("is unknown");
+      expect(files, out).toEqual([]);
       expectEvilRequest(requests, HERE_BODY);
     },
     60_000,

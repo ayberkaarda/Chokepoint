@@ -49,11 +49,14 @@ export function configQuote(s: string): string {
 export const METHOD_TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 
 // RFC 3986 pchar (unreserved, sub-delims, ":" and "@") plus "/" and the "%"
-// of existing escapes; the query also keeps "?". Everything else (space,
-// quotes, backtick, brackets, braces, "|", "\", "^", "<", ">", "#", control
-// and non-ASCII characters) is percent-encoded as UTF-8.
-const PATH_SAFE = /[A-Za-z0-9\-._~!$&'()*+,;=:@/%]/;
-const QUERY_SAFE = /[A-Za-z0-9\-._~!$&'()*+,;=:@/%?]/;
+// of existing escapes, less the sub-delims cmd.exe acts on ("!", "(", ")",
+// and "&" in the path); the query also keeps "?" and its "&" separators,
+// whose meaning encoding would change. Everything else (space, quotes,
+// backtick, brackets, braces, "|", "\", "^", "<", ">", "#", control and
+// non-ASCII characters) is percent-encoded as UTF-8. Servers decode the
+// encoded sub-delims to the same characters.
+const PATH_SAFE = /[A-Za-z0-9\-._~$'*+,;=:@/%]/;
+const QUERY_SAFE = /[A-Za-z0-9\-._~$&'*+,;=:@/%?]/;
 
 function encodeUrlPart(s: string, safe: RegExp): string {
   let out = "";
@@ -172,7 +175,12 @@ function posix(req: CurlRequest): string {
  * starts with an option name and keeps its value on one line). This avoids
  * passing values as native arguments, whose quoting differs between Windows
  * PowerShell 5.1 and PowerShell 7. The UTF-8 output encoding (5.1 defaults to
- * ASCII for pipes into programs) is set inside the script block only.
+ * ASCII for pipes into programs) is set inside the script block only. Under a
+ * UTF-8 console code page (chcp 65001, Windows Terminal profiles) 5.1 also
+ * puts a byte order mark in front of the piped text, which curl reads as part
+ * of the first option name; the console input encoding is set to UTF-8
+ * without one for the pipe and restored after it (the try blocks keep a host
+ * without a console working).
  */
 function powershell(req: CurlRequest): string {
   const config = [`url = ${configQuote(req.url)}`, "globoff"];
@@ -183,9 +191,11 @@ function powershell(req: CurlRequest): string {
   return [
     "& {",
     "$OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    "$cp = $null; try { $cp = [Console]::InputEncoding; [Console]::InputEncoding = $OutputEncoding } catch {}",
     "@'",
     ...config,
     "'@ | curl.exe --config -",
+    "try { if ($cp) { [Console]::InputEncoding = $cp } } catch {}",
     "}",
   ].join("\n");
 }
