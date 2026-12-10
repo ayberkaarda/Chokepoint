@@ -1,12 +1,12 @@
-import { Page } from "@/components/shell/page";
-import { PageHeader } from "@/components/ui/ui";
+import { Suspense } from "react";
+import { LoadView } from "@/components/load/load-view";
 
-export const metadata = { title: "Load" };
+export const metadata = { title: "Load runs" };
 
 export default function LoadPage() {
   return (
-    <Page>
-      <PageHeader title="Load" context="Coming up." />
-    </Page>
+    <Suspense>
+      <LoadView />
+    </Suspense>
   );
 }
