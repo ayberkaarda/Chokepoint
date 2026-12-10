@@ -35,6 +35,9 @@ func TestCompareRunsAndHTMLReports(t *testing.T) {
 
 	resp, body := f.do(t, call{method: http.MethodGet, path: "/loadgen/compare?a=" + a + "&b=" + b, header: auth})
 	expect(t, resp, body, http.StatusOK)
+	if resp.Header.Get("Cache-Control") != "no-store" {
+		t.Errorf("compare JSON Cache-Control %q", resp.Header.Get("Cache-Control"))
+	}
 	c := decode[loadgen.Comparison](t, body)
 	if c.A.ID != a || c.B.ID != b || c.Overall.OfferedRPS.A != 20 || c.Overall.OfferedRPS.B != 40 || c.Overall.OfferedRPS.Delta != 20 {
 		t.Errorf("comparison %s", body)
@@ -47,7 +50,7 @@ func TestCompareRunsAndHTMLReports(t *testing.T) {
 		resp, body = f.do(t, call{method: http.MethodGet, path: path, header: auth})
 		expect(t, resp, body, http.StatusOK)
 		h := resp.Header
-		if h.Get("Content-Type") != "text/html; charset=utf-8" || h.Get("Content-Security-Policy") != loadgen.ReportCSP ||
+		if h.Get("Content-Type") != "text/html; charset=utf-8" || h.Get("Content-Security-Policy") != loadgen.ReportCSP || h.Get("Cache-Control") != "no-store" ||
 			h.Get("X-Content-Type-Options") != "nosniff" || h.Get("X-Frame-Options") != "DENY" || h.Get("Content-Disposition") != "" {
 			t.Errorf("%s: headers %v", path, h)
 		}
