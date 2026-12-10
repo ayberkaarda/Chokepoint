@@ -93,8 +93,17 @@ export function matchEndpoint(method: string, path: string): Endpoint | undefine
 
 /** The longest query parameter value passed on (a capture filter is at most 1 KiB). */
 export const MAX_QUERY_VALUE = 2048;
-/** The longest request header value passed on (an encoded note is at most 200 bytes). */
+/** The longest request header value passed on. */
 export const MAX_HEADER_VALUE = 256;
+/**
+ * The version note's limit: 200 bytes of UTF-8 text, sent RFC 8187-encoded
+ * (UTF-8'' plus up to 3 characters per byte = 607), with some slack.
+ */
+export const MAX_NOTE_HEADER = 640;
+
+export function headerCap(name: string): number {
+  return name.toLowerCase() === "x-chokepoint-note" ? MAX_NOTE_HEADER : MAX_HEADER_VALUE;
+}
 
 /**
  * Keeps only the endpoint's query parameters. A value over the limit is an

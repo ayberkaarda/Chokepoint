@@ -154,6 +154,26 @@ describe("forwardAdmin", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it("passes an encoded note of the full 200 bytes of text", async () => {
+    const note = "UTF-8''" + "%C4%B1".repeat(100);
+    const res = await forwardAdmin(
+      req(
+        "PUT",
+        "http://localhost:3000/api/admin/rules",
+        {
+          "sec-fetch-site": "same-origin",
+          "content-type": "application/json",
+          "if-match": '"3"',
+          "x-chokepoint-note": note,
+        },
+        "{}",
+      ),
+      ["rules"],
+    );
+    expect(res.status).toBe(200);
+    expect(new Headers(calls[0]!.init.headers).get("x-chokepoint-note")).toBe(note);
+  });
+
   it("refuses an over-long allowed header instead of dropping it (W4)", async () => {
     const res = await forwardAdmin(
       req(
@@ -163,7 +183,7 @@ describe("forwardAdmin", () => {
           "sec-fetch-site": "same-origin",
           "content-type": "application/json",
           "if-match": '"3"',
-          "x-chokepoint-note": "n".repeat(300),
+          "x-chokepoint-note": "n".repeat(700),
         },
         "{}",
       ),

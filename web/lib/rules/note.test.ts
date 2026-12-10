@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { NOTE_MAX_BYTES, decodeNote, encodeNote, noteBytes } from "./note";
+import {
+  NOTE_MAX_BYTES,
+  NOTE_MAX_HEADER,
+  decodeNote,
+  encodeNote,
+  noteBytes,
+  truncateNote,
+} from "./note";
 
 describe("version notes", () => {
   it("sends printable ASCII as is", () => {
@@ -25,10 +32,21 @@ describe("version notes", () => {
     expect(decodeNote(encodeNote("UTF-8''x"))).toBe("UTF-8''x");
   });
 
-  it("counts the limit in bytes of what is sent", () => {
+  it("counts the limit in UTF-8 bytes of the text, before encoding", () => {
     expect(noteBytes("a".repeat(200))).toBe(200);
-    expect(noteBytes("ı".repeat(34))).toBe(7 + 34 * 6);
-    expect(noteBytes("ı".repeat(32))).toBeLessThanOrEqual(NOTE_MAX_BYTES);
+    expect(noteBytes("ı".repeat(100))).toBe(200);
+    expect(noteBytes("ı".repeat(101))).toBe(202);
+    // The longest allowed note still fits the header cap once encoded.
+    expect(encodeNote("ı".repeat(100)).length).toBeLessThanOrEqual(NOTE_MAX_HEADER);
+    expect(encodeNote("🚀".repeat(50)).length).toBeLessThanOrEqual(NOTE_MAX_HEADER);
+  });
+
+  it("truncates by bytes without splitting a character", () => {
+    expect(truncateNote("ı".repeat(150))).toBe("ı".repeat(100));
+    expect(truncateNote("a🚀", 4)).toBe("a");
+    expect(noteBytes(truncateNote("pause faults on /şğ".repeat(20)))).toBeLessThanOrEqual(
+      NOTE_MAX_BYTES,
+    );
   });
 
   it("leaves malformed encoded values readable", () => {
