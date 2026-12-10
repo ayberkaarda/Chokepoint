@@ -1,0 +1,140 @@
+.top {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 28px;
+  height: 56px;
+  padding: 0 24px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--font-cond);
+  font-weight: 700;
+  font-size: 20px;
+  text-decoration: none;
+  color: var(--ink);
+}
+
+.tabs ul {
+  display: flex;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tab {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 56px;
+  padding: 0 12px;
+  font-family: var(--font-cond);
+  font-weight: 600;
+  font-size: 15px;
+  color: var(--ink-2);
+  text-decoration: none;
+}
+
+.tab:hover {
+  color: var(--ink);
+}
+
+.tab[aria-current="page"] {
+  color: var(--ink);
+}
+
+.tab[aria-current="page"]::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 0;
+  height: 2px;
+  background: var(--accent);
+}
+
+.tab:focus-visible {
+  outline-offset: -4px;
+}
+
+.meta {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ink-2);
+}
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.dotLive {
+  background: var(--running);
+}
+.dotWait {
+  background: var(--waiting);
+}
+.dotDown {
+  background: var(--failed);
+}
+
+.clock {
+  color: var(--ink);
+  font-size: 14px;
+  min-width: 64px;
+  text-align: right;
+}
+
+/* Body: main column and inspector. */
+.body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  min-height: calc(100vh - 56px);
+}
+
+.main {
+  flex: 999 1 720px;
+  min-width: 0;
+  padding: 20px 24px 28px;
+}
+
+.inspector {
+  flex: 1 1 340px;
+  min-width: 340px;
+  max-width: 100%;
+  background: var(--panel);
+  border-left: 1px solid var(--line);
+  padding: 20px 22px 28px;
+}
+
+@media (max-width: 1060px) {
+  .inspector {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+}
+
+.inspectorSticky {
+  position: sticky;
+  top: 76px;
+}
