@@ -2,7 +2,6 @@
 package config
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -44,13 +43,20 @@ type Upstream struct {
 	Endpoints []string `yaml:"endpoints,omitempty" json:"endpoints,omitempty"`
 }
 
-// UnmarshalYAML accepts the mapping, the scalar and the sequence form.
+// UnmarshalYAML accepts the mapping, the scalar and the sequence form. The
+// mapping form allows only the url and endpoints keys.
 func (u *Upstream) UnmarshalYAML(n *yaml.Node) error {
 	switch n.Kind {
 	case yaml.ScalarNode:
 		return n.Decode(&u.URL)
 	case yaml.SequenceNode:
 		return n.Decode(&u.Endpoints)
+	case yaml.MappingNode:
+		for i := 0; i < len(n.Content); i += 2 {
+			if k := n.Content[i].Value; k != "url" && k != "endpoints" {
+				return fmt.Errorf("line %d: field %s not found in type config.Upstream", n.Content[i].Line, k)
+			}
+		}
 	}
 	type plain Upstream
 	return n.Decode((*plain)(u))
@@ -124,21 +130,21 @@ func Load(path string) (*Config, error) {
 }
 
 // Parse decodes a rule set from YAML (JSON is valid YAML) and validates it.
+// Decoding is strict (see Decode): unknown fields, anchors and aliases are
+// refused.
 func Parse(r io.Reader) (*Config, error) {
 	data, err := io.ReadAll(r)
 	if err != nil {
 		return nil, fmt.Errorf("read rules: %w", err)
 	}
-	var cfg Config
-	if len(bytes.TrimSpace(data)) > 0 {
-		if err := yaml.Unmarshal(data, &cfg); err != nil {
-			return nil, fmt.Errorf("decode rules: %w", err)
-		}
+	cfg, _, err := Decode(data)
+	if err != nil {
+		return nil, err
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	return &cfg, nil
+	return cfg, nil
 }
 
 var validMethods = map[string]bool{
@@ -146,19 +152,36 @@ var validMethods = map[string]bool{
 	"DELETE": true, "OPTIONS": true, "CONNECT": true, "TRACE": true,
 }
 
-// Validate checks the rule set and returns every problem found, joined.
+// Validate checks the rule set and returns the problems found, joined: all
+// of them up to MaxProblems, then one entry counting the rest. A rule set
+// over the size limits (MaxRoutes, MaxUpstreams) is refused without looking
+// further.
 func (c *Config) Validate() error {
 	var errs []error
+	if len(c.Routes) > MaxRoutes {
+		errs = append(errs, fmt.Errorf("routes: %d routes, at most %d allowed", len(c.Routes), MaxRoutes))
+	}
+	if len(c.Upstreams) > MaxUpstreams {
+		errs = append(errs, fmt.Errorf("upstreams: %d upstreams, at most %d allowed", len(c.Upstreams), MaxUpstreams))
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
 	if c.Version < 0 {
 		errs = append(errs, errors.New("version must not be negative"))
 	}
-	for name, up := range c.Upstreams {
+	for _, name := range sortedKeys(c.Upstreams) {
+		up := c.Upstreams[name]
 		if name == "" {
 			errs = append(errs, errors.New("upstreams: empty name"))
 		}
 		all := up.All()
 		if len(all) == 0 {
 			errs = append(errs, fmt.Errorf("upstreams.%s: needs url or endpoints", name))
+		}
+		if len(all) > MaxEndpoints {
+			errs = append(errs, fmt.Errorf("upstreams.%s: %d endpoints, at most %d allowed", name, len(all), MaxEndpoints))
+			continue
 		}
 		for _, raw := range all {
 			if err := validateURL(raw); err != nil {
@@ -180,13 +203,31 @@ func (c *Config) Validate() error {
 			seen[k] = i
 		}
 	}
+	if n := len(errs) - MaxProblems; n > 0 {
+		errs = append(errs[:MaxProblems], fmt.Errorf("…and %d more problems", n))
+	}
 	return errors.Join(errs...)
+}
+
+func sortedKeys(m map[string]Upstream) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
 }
 
 func (r *Route) validate(upstreams map[string]Upstream) []error {
 	var errs []error
 	if !strings.HasPrefix(r.Match.PathPrefix, "/") {
 		errs = append(errs, errors.New("match.path_prefix must start with /"))
+	}
+	if len(r.Match.Method) > MaxMethods {
+		errs = append(errs, fmt.Errorf("match.method: at most %d methods", MaxMethods))
+	}
+	if len(r.Faults) > MaxFaults {
+		errs = append(errs, fmt.Errorf("faults: %d faults, at most %d allowed", len(r.Faults), MaxFaults))
 	}
 	for _, m := range r.Match.Method {
 		if !validMethods[m] {
