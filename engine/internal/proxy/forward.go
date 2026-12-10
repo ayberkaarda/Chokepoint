@@ -100,9 +100,16 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 		// soon as the response headers go out, under the transport that is
 		// still streaming it upstream: the upload is cut and the transport
 		// drops the upstream connection, cutting the response too.
+		//
+		// Full duplex also means net/http no longer drains the body before
+		// the response: a response that starts while the upload is still
+		// streaming closes the connection (keepsBody), or the rest of the
+		// body would be read as the next request, and the body is released
+		// before the handler returns.
 		_ = http.NewResponseController(w).EnableFullDuplex()
 		body = newClientBody(w, r.Body, rt.BodyTimeout, ht.restart)
 		out.Body = body
+		defer body.release(w)
 	}
 
 	span := p.startClientSpan(r.Context(), rt, out, 1, false)
@@ -198,6 +205,7 @@ func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http
 	for k := range resp.Trailer {
 		h.Add("Trailer", k)
 	}
+	body.keepsBody(h)
 	w.WriteHeader(resp.StatusCode)
 	if err := copyResponse(w, resp); err != nil {
 		ex.setError(err)
@@ -244,6 +252,7 @@ func (p *Proxy) cutResponse(r *http.Request, ex *exchange, err error, status int
 
 func (p *Proxy) upstreamError(ctx context.Context, w http.ResponseWriter, r *http.Request, body *clientBody, host string, err error) {
 	exchangeFrom(r.Context()).setError(err)
+	body.keepsBody(w.Header())
 	// Failures of the client's own body come first: a stalled body also
 	// cancels the request context (the server treats the read deadline as a
 	// dead connection), and neither case is the upstream's fault.
@@ -393,13 +402,15 @@ type clientBody struct {
 	idle     time.Duration
 	armedAt  time.Time
 	progress func()
-	eof      bool        // the body has been read to its end (Read is not concurrent)
-	timedOut atomic.Bool // the idle timeout expired
-	failed   atomic.Bool // any other read error (malformed framing, reset)
+	ended    atomic.Bool   // the body has been read to its end
+	timedOut atomic.Bool   // the idle timeout expired
+	failed   atomic.Bool   // any other read error (malformed framing, reset)
+	closed   chan struct{} // closed by Close: the transport is done with the body
+	once     sync.Once
 }
 
 func newClientBody(w http.ResponseWriter, body io.ReadCloser, idle time.Duration, progress func()) *clientBody {
-	b := &clientBody{ReadCloser: body, progress: progress}
+	b := &clientBody{ReadCloser: body, progress: progress, closed: make(chan struct{})}
 	if idle > 0 {
 		b.rc = http.NewResponseController(w)
 		if b.rc.SetReadDeadline(time.Now().Add(idle)) == nil {
@@ -409,14 +420,54 @@ func newClientBody(w http.ResponseWriter, body io.ReadCloser, idle time.Duration
 	return b
 }
 
+// Close closes the client's body and records that the transport let go.
+func (b *clientBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.once.Do(func() { close(b.closed) })
+	return err
+}
+
+// keepsBody sets Connection: close on a response that starts while the
+// upload is still streaming: the rest of the body must never be read as the
+// next request on the connection. A nil body is a no-op.
+func (b *clientBody) keepsBody(h http.Header) {
+	if b != nil && !b.ended.Load() {
+		h.Set("Connection", "close")
+	}
+}
+
+// releaseWait bounds how long the handler waits for the transport to let go
+// of an upload that has not ended.
+const releaseWait = time.Second
+
+// release runs when forwarding is done. An upload that has not ended is
+// still being read by the transport's writer: its pending read is cut by a
+// read deadline in the past, and the handler waits (bounded) until the
+// transport has closed the body, so that nothing reads the request after the
+// handler returns. The connection is closed after the response (keepsBody).
+func (b *clientBody) release(w http.ResponseWriter) {
+	if b.ended.Load() {
+		return
+	}
+	if http.NewResponseController(w).SetReadDeadline(time.Now()) != nil {
+		return // not an HTTP/1 connection: no pending read to cut
+	}
+	t := time.NewTimer(releaseWait)
+	defer t.Stop()
+	select {
+	case <-b.closed:
+	case <-t.C:
+	}
+}
+
 func (b *clientBody) Read(p []byte) (int, error) {
-	if b.eof {
+	if b.ended.Load() {
 		return 0, io.EOF
 	}
 	n, err := b.ReadCloser.Read(p)
 	switch {
 	case err == io.EOF:
-		b.eof = true
+		b.ended.Store(true)
 		if b.idle > 0 {
 			_ = b.rc.SetReadDeadline(time.Time{})
 		}
