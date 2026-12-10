@@ -12,9 +12,22 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
     go build -trimpath -ldflags="-s -w" -o /out/chokepoint ./cmd/chokepoint && \
     go build -trimpath -ldflags="-s -w" -o /out/upstream ./cmd/upstream
 
+# Load driver for benchmarks only (docker build --target bench); kept out of
+# the runtime image below.
+FROM build AS build-bench
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    go build -trimpath -ldflags="-s -w" -o /out/bench ./cmd/bench
+
+FROM alpine:3.22 AS bench
+RUN addgroup -S chokepoint && adduser -S -G chokepoint -H -s /sbin/nologin chokepoint
+COPY --from=build-bench /out/bench /usr/local/bin/
+USER chokepoint
+ENTRYPOINT ["/usr/local/bin/bench"]
+
 # Alpine keeps busybox wget available for container healthchecks; both binaries
 # also accept -healthcheck <url> for shell-less probes.
-FROM alpine:3.22
+# Runtime image (the default target): proxy and demo upstream only.
+FROM alpine:3.22 AS runtime
 RUN addgroup -S chokepoint && adduser -S -G chokepoint -H -s /sbin/nologin chokepoint
 COPY --from=build /out/chokepoint /out/upstream /usr/local/bin/
 USER chokepoint
