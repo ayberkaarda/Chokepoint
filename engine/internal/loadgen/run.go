@@ -57,6 +57,7 @@ type Run struct {
 	c       *compiled
 	client  *http.Client
 	created time.Time
+	tr      *runTracer // nil when tracing is off
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -130,6 +131,7 @@ func (r *Run) execute(onEnd func(*Run)) {
 		r.curPhase = i
 		r.mu.Unlock()
 		ph := &r.c.phases[i]
+		r.tr.phase(i, ph.model)
 		if ph.model == ModelOpen {
 			r.schedule(i, pool)
 		} else {
@@ -149,7 +151,9 @@ func (r *Run) execute(onEnd func(*Run)) {
 	}
 	r.final = r.reportLocked()
 	r.secs, r.phases, r.total = nil, nil, tally{}
+	final := r.final
 	r.mu.Unlock()
+	r.tr.end(final)
 	// Done before onEnd, so the manager already sees this run as finished.
 	close(r.done)
 	if onEnd != nil {
@@ -328,6 +332,7 @@ func (r *Run) send(phase int, intended time.Time) {
 		req.Header[k] = v
 	}
 	sendOnce(req)
+	span := r.tr.start(req, intended)
 	start := time.Now()
 	resp, err := r.client.Do(req)
 	status, kind := 0, ""
@@ -340,6 +345,7 @@ func (r *Run) send(phase int, intended time.Time) {
 	switch {
 	case err == nil:
 	case r.ctx.Err() != nil:
+		finishSpan(span, 0, "canceled")
 		r.recordCanceled(phase)
 		return
 	case errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil:
@@ -347,6 +353,7 @@ func (r *Run) send(phase int, intended time.Time) {
 	default:
 		kind = errConnection
 	}
+	finishSpan(span, status, kind)
 	r.recordOutcome(phase, intended, start, end, status, kind)
 }
 
