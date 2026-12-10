@@ -59,14 +59,14 @@ services:
   upstream-tail: { <<: *engine, ports: !reset [] }
   otel-collector: { image: "chokepoint-otel-collector:trace-check", ports: !reset [] }
   prometheus: { ports: !override ["127.0.0.1::9090"] }
-  tempo: { ports: !override ["127.0.0.1::3200"] }
+  tempo: { image: "chokepoint-tempo:trace-check", ports: !override ["127.0.0.1::3200"] }
   grafana: { ports: !override ["127.0.0.1::3000"] }
   proxy: { <<: *engine, ports: !override ["127.0.0.1::8080", "127.0.0.1::8081"] }
 YAML
   DC=(docker compose -p "$PROJECT" -f "$ROOT/deploy/docker-compose.yml" -f "$WORK/override.yml")
   cleanup() { "${DC[@]}" down -v --remove-orphans >/dev/null 2>&1 || true; rm -rf "$WORK"; }
   trap cleanup EXIT
-  "${DC[@]}" build proxy otel-collector >&2
+  "${DC[@]}" build proxy otel-collector tempo >&2
   "${DC[@]}" up -d --wait redis upstream-healthy upstream-slow upstream-flaky upstream-degrading upstream-tail \
     otel-collector prometheus tempo grafana proxy >&2
   port() { "${DC[@]}" port "$1" "$2" | tail -n1 | sed 's/.*://'; }

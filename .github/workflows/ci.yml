@@ -18,19 +18,28 @@ jobs:
     defaults:
       run:
         working-directory: engine
-    # A real Redis for the sliding-window limiter tests (CHOKEPOINT_TEST_REDIS).
-    services:
-      redis:
-        image: redis:7.4.1-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 2s
-          --health-timeout 2s
-          --health-retries 15
     steps:
       - uses: actions/checkout@v7
+      # A real Redis with a password for the sliding-window limiter tests
+      # (CHOKEPOINT_TEST_REDIS). Not a service container: those cannot set
+      # the server's config. The password is random per run.
+      - name: start redis
+        run: |
+          pw="$(openssl rand -hex 24)"
+          echo "::add-mask::$pw"
+          echo "CHOKEPOINT_TEST_REDIS_PASSWORD=$pw" >> "$GITHUB_ENV"
+          docker run -d --name redis -p 127.0.0.1:6379:6379 -e REDIS_PASSWORD="$pw" \
+            --entrypoint /bin/sh redis:8.12.2-alpine -c \
+            'mkdir -p /usr/local/etc/redis && umask 077 &&
+             printf "protected-mode yes\nrequirepass %s\n" "$REDIS_PASSWORD" > /usr/local/etc/redis/redis.conf &&
+             unset REDIS_PASSWORD &&
+             exec docker-entrypoint.sh redis-server /usr/local/etc/redis/redis.conf'
+          for _ in $(seq 30); do
+            if docker exec -e REDISCLI_AUTH="$pw" redis redis-cli ping 2>/dev/null | grep -q PONG; then exit 0; fi
+            sleep 1
+          done
+          docker logs redis
+          exit 1
       # Go version comes from the toolchain directive in engine/go.mod,
       # the same patch release engine/Dockerfile builds with.
       - uses: actions/setup-go@v7
@@ -47,6 +56,9 @@ jobs:
           fi
       - name: go vet
         run: go vet ./...
+      # Known advisories reachable from the engine's code (stdlib and modules).
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:

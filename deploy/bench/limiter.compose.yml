@@ -10,7 +10,14 @@ x-engine: &engine
 
 x-proxy: &proxy
   <<: *engine
-  command: ["/usr/local/bin/chokepoint"]
+  # The password Redis generated (see the redis service).
+  command:
+    - /bin/sh
+    - -c
+    - |
+      REDIS_PASSWORD="$$(cat /run/redis-auth/password)" || exit 1
+      export REDIS_PASSWORD
+      exec /usr/local/bin/chokepoint
   environment:
     CHOKEPOINT_LISTEN: ":8080"
     CHOKEPOINT_ADMIN_LISTEN: ":8081"
@@ -18,6 +25,7 @@ x-proxy: &proxy
     REDIS_ADDR: redis:6379
   volumes:
     - ./limiter-rules.yaml:/etc/chokepoint/rules.yaml:ro
+    - redis-auth:/run/redis-auth:ro
   depends_on:
     redis:
       condition: service_healthy
@@ -31,9 +39,25 @@ x-proxy: &proxy
 
 services:
   redis:
-    image: redis:7.4.1-alpine
+    image: redis:8.12.2-alpine
+    # A random password per volume, shared with the proxies through the
+    # redis-auth volume; the config file keeps it off the command line.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        umask 077
+        f=/run/redis-auth/password
+        [ -s "$$f" ] || od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > "$$f"
+        chmod 0444 "$$f"
+        mkdir -p /usr/local/etc/redis
+        printf 'protected-mode yes\nrequirepass %s\n' "$$(cat "$$f")" > /usr/local/etc/redis/redis.conf
+        exec docker-entrypoint.sh redis-server /usr/local/etc/redis/redis.conf
+    volumes:
+      - redis-auth:/run/redis-auth
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/redis-auth/password)\" redis-cli ping | grep -q PONG"]
       interval: 2s
       timeout: 2s
       retries: 15
@@ -67,3 +91,6 @@ services:
         condition: service_healthy
       proxy-b:
         condition: service_healthy
+
+volumes:
+  redis-auth:

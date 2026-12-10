@@ -2,7 +2,7 @@
 # Build context: engine/ (docker build -f engine/Dockerfile engine)
 
 # Keep in step with the toolchain directive in go.mod (CI reads it from there).
-FROM golang:1.24.13-alpine AS build
+FROM golang:1.26.12-alpine AS build
 WORKDIR /src
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local
 COPY go.mod go.sum ./

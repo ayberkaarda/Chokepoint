@@ -169,7 +169,7 @@ Paketler, kural modeli ve temel mühendislik sorunları [docs/ARCHITECTURE.md](d
 
 | Bileşen | Yol | Yığın |
 |---|---|---|
-| engine | [`engine`](engine) | Go 1.24 modülü: `cmd/chokepoint` (vekil veri düzlemi, yönetim API'si, yük üreteci), `cmd/upstream` (`healthy`, `slow`, `flaky`, `degrading` ve `tail` modlu demo upstream), `cmd/bench` (ölçümler için yük sürücüsü); `log/slog` JSON günlükleri, OTLP/HTTP üzerinden OpenTelemetry, Redis, saf Go SQLite |
+| engine | [`engine`](engine) | Go 1.26 modülü: `cmd/chokepoint` (vekil veri düzlemi, yönetim API'si, yük üreteci), `cmd/upstream` (`healthy`, `slow`, `flaky`, `degrading` ve `tail` modlu demo upstream), `cmd/bench` (ölçümler için yük sürücüsü); `log/slog` JSON günlükleri, OTLP/HTTP üzerinden OpenTelemetry, Redis, saf Go SQLite |
 | web | [`web`](web) | Next.js (App Router, standalone çıktı), katı TypeScript, pnpm, ESLint, Prettier, Vitest, Playwright |
 | deploy | [`deploy`](deploy) | Docker Compose: vekil, Redis, beş demo upstream, web, OpenTelemetry Collector, Prometheus, Tempo, hazır veri kaynakları ve panosuyla Grafana |
 | CI | [`.github/workflows`](.github/workflows) | GitHub Actions: her pull request'te engine, web, imaj derleme ve Compose duman testi işleri; ölçümler istek üzerine ve haftalık |
@@ -205,14 +205,14 @@ scripts/trace-check.sh   # Tempo'ya kadar izlenen bir istek, Grafana panosu, exe
 | `prometheus` | 9090 | `GET /-/ready` |
 | `tempo` | 3200 | `GET /ready` |
 | `otel-collector` | 4317 (gRPC), 4318 (HTTP), 13133 (sağlık) | `GET :13133/` |
-| `redis` | 6379 | `redis-cli ping` |
+| `redis`, parola gerekir | 6379 | `redis-cli ping` (`REDISCLI_AUTH` ile) |
 | `upstream-healthy`, `-slow`, `-flaky`, `-degrading`, `-tail` | 9001 ile 9005 arası | `GET /healthz` |
 
-Veri düzlemi dışındaki her port yalnızca loopback üzerinde yayımlanır. Grafana yerel demo için anonim ziyaretçileri Viewer olarak alır (bir Viewer yollar ve istemci adresleri dahil her izi ve metriği okuyabilir); yönetici parolası `GRAFANA_ADMIN_PASSWORD` değişkeninden gelir, yoksa her başlangıçta rastgele üretilir. Grafana'yı ya da panoyu loopback dışına açmadan önce `CHOKEPOINT_ADMIN_TOKEN`, `GF_AUTH_ANONYMOUS_ENABLED=false` ve `GF_AUTH_DISABLE_LOGIN_FORM=false` ayarlayın ve önüne kimlik doğrulayan bir vekil koyun.
+Veri düzlemi dışındaki her port yalnızca loopback üzerinde yayımlanır. Grafana yerel demo için anonim ziyaretçileri Viewer olarak alır (bir Viewer yollar ve istemci adresleri dahil her izi ve metriği okuyabilir); yönetici parolası `GRAFANA_ADMIN_PASSWORD` değişkeninden gelir, yoksa her başlangıçta rastgele üretilir. Redis parola ister: ayarlıysa `REDIS_PASSWORD`, değilse ilk başlangıçta rastgele üretilip yalnızca Redis ile vekilin bağladığı `redis-auth` biriminde tutulan bir parola (`docker compose -f deploy/docker-compose.yml exec redis cat /run/redis-auth/password` gösterir; `down -v` siler). Grafana'yı ya da panoyu loopback dışına açmadan önce `CHOKEPOINT_ADMIN_TOKEN`, `GF_AUTH_ANONYMOUS_ENABLED=false` ve `GF_AUTH_DISABLE_LOGIN_FORM=false` ayarlayın ve önüne kimlik doğrulayan bir vekil koyun.
 
 ## Kaynaktan derleme
 
-Gereksinimler: Go 1.24 veya üstü, pnpm ile Node.js 22 ve imajlar için Docker. Her bloğu depo kökünden çalıştırın.
+Gereksinimler: Go 1.26 veya üstü, pnpm ile Node.js 22 ve imajlar için Docker. Her bloğu depo kökünden çalıştırın.
 
 **Engine.** Demo upstream'leri her biri kendi terminalinde başlatın:
 
