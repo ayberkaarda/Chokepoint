@@ -5,3 +5,7 @@ playwright-report
 test-results
 Dockerfile
 .dockerignore
+.env*
+e2e
+test
+*.tsbuildinfo
