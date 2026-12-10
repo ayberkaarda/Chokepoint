@@ -80,6 +80,14 @@ jobs:
       - run: pnpm test
       - run: pnpm build
 
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Every relative link and #anchor in the Markdown files resolves.
+      - name: link check
+        run: bash scripts/check-links.sh
+
   images:
     runs-on: ubuntu-latest
     steps:
