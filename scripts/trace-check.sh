@@ -96,7 +96,11 @@ code="$(curl -s -o /dev/null -w '%{http_code}' -H "traceparent: 00-$TRACE_ID-$PA
 echo "   trace $TRACE_ID" >&2
 
 echo "2. the trace in Tempo" >&2
-fetch_trace() { curl -fsS -o "$1" "$TEMPO_URL/api/traces/$TRACE_ID" 2>/dev/null && grep -q chokepoint-upstream "$1"; }
+# Each service exports in its own batches: wait until both have arrived.
+fetch_trace() {
+  curl -fsS -o "$1" "$TEMPO_URL/api/traces/$TRACE_ID" 2>/dev/null &&
+    grep -q chokepoint-upstream "$1" && grep -q '"GET /orders"' "$1" && grep -q '"GET healthy"' "$1"
+}
 TRACE_JSON="$(mktemp)"
 poll 90 fetch_trace "$TRACE_JSON" || fail "trace $TRACE_ID not found in Tempo with the upstream's span"
 "$PY" - "$TRACE_JSON" "$PARENT_ID" <<'PY'
