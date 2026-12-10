@@ -187,6 +187,14 @@ func TestValidateErrors(t *testing.T) {
 		{"fault probability", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, faults: [{ type: drop, probability: 2 }] }]", "faults[0].probability"},
 		{"fault delay", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, faults: [{ type: delay, probability: 0.1 }] }]", "faults[0].ms"},
 		{"fault status", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, faults: [{ type: status, code: 42, probability: 0.1 }] }]", "faults[0].code"},
+		{"fault status 1xx", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, faults: [{ type: status, code: 101, probability: 0.1 }] }]", "faults[0].code"},
+		{"fault nan probability", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, faults: [{ type: drop, probability: .nan }] }]", "faults[0].probability"},
+		{"fault delay cap", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, faults: [{ type: delay, ms: 60000, jitter_ms: 1, probability: 0.1 }] }]", "at most 60000"},
+		{"fault delay overflowing the cap", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, faults: [{ type: delay, ms: 4611686018430987904, jitter_ms: 4611686018427387904, probability: 0.1 }] }]", "at most 60000"},
+		{"fault jitter above ms", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, faults: [{ type: delay, ms: 10, jitter_ms: 11, probability: 0.1 }] }]", "faults[0].jitter_ms"},
+		{"fault body size", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, faults: [{ type: status, code: 503, body: '" + strings.Repeat("x", MaxFaultBody+1) + "', probability: 0.1 }] }]", "faults[0].body"},
+		{"fault ms on status", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, faults: [{ type: status, code: 503, ms: 5, probability: 0.1 }] }]", "apply to delay faults only"},
+		{"fault code on drop", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, faults: [{ type: drop, code: 503, probability: 0.1 }] }]", "apply to status faults only"},
 		{"empty upstream", "upstreams: { a: {} }", "needs url or endpoints"},
 		{"bad endpoint", "upstreams: { a: { endpoints: [http://ok:1, 'nope'] } }", "upstreams.a"},
 		{"negative timeout", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, timeout: -1s }]", "timeout must not be negative"},
@@ -284,5 +292,17 @@ routes:
 	}
 	if r := cfg.Routes[1]; r.Timeout != 0 || r.BodyTimeout != 0 {
 		t.Errorf("default timeouts = %v, %v", r.Timeout, r.BodyTimeout)
+	}
+}
+
+func TestFaultFields(t *testing.T) {
+	cfg, err := Parse(strings.NewReader("routes: [{ match: { path_prefix: / }, upstream: http://a:1, faults: [" +
+		"{ type: delay, ms: 100, jitter_ms: 100, probability: 1 }, { type: status, code: 599, body: nope, probability: 0 }, { type: drop, probability: 0.5 }] }]"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs := cfg.Routes[0].Faults
+	if len(fs) != 3 || fs[0].JitterMs != 100 || fs[1].Body != "nope" || fs[2].Probability != 0.5 {
+		t.Errorf("faults = %+v", fs)
 	}
 }

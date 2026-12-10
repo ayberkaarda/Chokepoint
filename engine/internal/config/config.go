@@ -27,6 +27,12 @@ const (
 	FaultDrop   = "drop"
 )
 
+// Fault limits.
+const (
+	MaxFaultDelayMs = 60_000 // longest delay (ms plus jitter_ms)
+	MaxFaultBody    = 4096   // bytes of a status fault's body
+)
+
 // Config is a complete, versioned rule set.
 type Config struct {
 	Version int `yaml:"version" json:"version"`
@@ -111,11 +117,19 @@ type Breaker struct {
 	OpenFor     time.Duration `yaml:"open_for" json:"open_for"`
 }
 
-// Fault is an injected failure applied with a probability.
+// Fault is an injected failure applied with a probability. A delay holds
+// the request for Ms milliseconds, spread uniformly over Ms ± JitterMs, then
+// forwards it. A status answers with Code (and Body, when set) without
+// contacting the upstream. A drop closes the client connection without an
+// answer.
 type Fault struct {
-	Type        string  `yaml:"type" json:"type"`
-	Ms          int     `yaml:"ms,omitempty" json:"ms,omitempty"`
-	Code        int     `yaml:"code,omitempty" json:"code,omitempty"`
+	Type     string `yaml:"type" json:"type"`
+	Ms       int    `yaml:"ms,omitempty" json:"ms,omitempty"`
+	JitterMs int    `yaml:"jitter_ms,omitempty" json:"jitter_ms,omitempty"`
+	Code     int    `yaml:"code,omitempty" json:"code,omitempty"`
+	Body     string `yaml:"body,omitempty" json:"body,omitempty"`
+	// Probability is the chance in [0, 1] that the fault applies to a
+	// request, drawn independently for each fault.
 	Probability float64 `yaml:"probability" json:"probability"`
 }
 
@@ -272,22 +286,50 @@ func (r *Route) validate(upstreams map[string]Upstream) []error {
 		}
 	}
 	for j, f := range r.Faults {
-		if f.Probability < 0 || f.Probability > 1 {
-			errs = append(errs, fmt.Errorf("faults[%d].probability must be in [0, 1]", j))
+		errs = append(errs, f.validate(j)...)
+	}
+	return errs
+}
+
+func (f Fault) validate(j int) []error {
+	var errs []error
+	bad := func(format string, a ...any) {
+		errs = append(errs, fmt.Errorf("faults[%d]."+format, append([]any{j}, a...)...))
+	}
+	// Written so that NaN fails too.
+	if !(f.Probability >= 0 && f.Probability <= 1) {
+		bad("probability must be in [0, 1]")
+	}
+	switch f.Type {
+	case FaultDelay:
+		switch {
+		case f.Ms <= 0:
+			bad("ms must be positive for delay")
+		case f.Ms > MaxFaultDelayMs:
+			// Checked before the sum below, which could otherwise overflow.
+			bad("ms plus jitter_ms must be at most %d", MaxFaultDelayMs)
+		case f.JitterMs < 0 || f.JitterMs > f.Ms:
+			bad("jitter_ms must be in [0, ms]")
+		case f.Ms+f.JitterMs > MaxFaultDelayMs:
+			bad("ms plus jitter_ms must be at most %d", MaxFaultDelayMs)
 		}
-		switch f.Type {
-		case FaultDelay:
-			if f.Ms <= 0 {
-				errs = append(errs, fmt.Errorf("faults[%d].ms must be positive for delay", j))
-			}
-		case FaultStatus:
-			if f.Code < 100 || f.Code > 599 {
-				errs = append(errs, fmt.Errorf("faults[%d].code must be a valid HTTP status", j))
-			}
-		case FaultDrop:
-		default:
-			errs = append(errs, fmt.Errorf("faults[%d].type: want delay, status or drop, got %q", j, f.Type))
+	case FaultStatus:
+		// 1xx codes are informational and cannot end an exchange.
+		if f.Code < 200 || f.Code > 599 {
+			bad("code must be an HTTP status in [200, 599]")
 		}
+		if len(f.Body) > MaxFaultBody {
+			bad("body: at most %d bytes", MaxFaultBody)
+		}
+	case FaultDrop:
+	default:
+		bad("type: want delay, status or drop, got %q", f.Type)
+	}
+	if f.Type != FaultDelay && (f.Ms != 0 || f.JitterMs != 0) {
+		bad("ms and jitter_ms apply to delay faults only")
+	}
+	if f.Type != FaultStatus && (f.Code != 0 || f.Body != "") {
+		bad("code and body apply to status faults only")
 	}
 	return errs
 }

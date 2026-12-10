@@ -1,11 +1,13 @@
-// Package policy turns a route's rate_limit and breaker rules into per-route
-// state and the two chain stages that enforce them.
+// Package policy turns a route's rate_limit, breaker and faults rules into
+// per-route state and the chain stages that enforce them.
 //
 // The state is built by Builder.Build while the proxy compiles a routing
 // table (it implements proxy.Policies), so it lives in the compiled Route and
 // is swapped atomically with the rule set. When a route keeps its ID and its
 // policy settings across a reload, its limiter and breaker are carried over
 // unchanged: counters, tokens and the breaker state survive the reload.
+// Faults hold no state and are compiled afresh with every table, so a rule
+// change switches them on or off for the next request.
 package policy
 
 import (
@@ -25,6 +27,7 @@ import (
 
 	"github.com/ayberkaarda/chokepoint/engine/internal/breaker"
 	"github.com/ayberkaarda/chokepoint/engine/internal/config"
+	"github.com/ayberkaarda/chokepoint/engine/internal/faults"
 	"github.com/ayberkaarda/chokepoint/engine/internal/limiter"
 	"github.com/ayberkaarda/chokepoint/engine/internal/proxy"
 	"github.com/ayberkaarda/chokepoint/engine/internal/telemetry"
@@ -54,6 +57,8 @@ type Options struct {
 	Clock limiter.Clock
 	// BreakerOptions are passed to every breaker.New (tests inject a clock).
 	BreakerOptions []breaker.Option
+	// Rand drives fault injection; nil uses faults.DefaultRand.
+	Rand faults.Rand
 }
 
 // Builder builds per-route policy state and provides the chain stages.
@@ -74,6 +79,9 @@ func New(opts Options) *Builder {
 	if opts.Log == nil {
 		opts.Log = slog.New(slog.DiscardHandler)
 	}
+	if opts.Rand == nil {
+		opts.Rand = faults.DefaultRand
+	}
 	b := &Builder{opts: opts}
 	opts.Metrics.SetBreakerStates(func(yield func(string, int64)) {
 		b.live.Range(func(_, v any) bool {
@@ -85,9 +93,9 @@ func New(opts Options) *Builder {
 	return b
 }
 
-// Stages returns the limiter and breaker chain stages.
+// Stages returns the limiter, breaker and fault chain stages.
 func (b *Builder) Stages() proxy.Stages {
-	return proxy.Stages{Limiter: b.limit, Breaker: b.guard}
+	return proxy.Stages{Limiter: b.limit, Breaker: b.guard, Faults: b.inject}
 }
 
 // Route is the policy state of one compiled route.
@@ -97,6 +105,7 @@ type Route struct {
 	key        func(*http.Request) string
 	breaker    *breaker.Breaker
 	breakerCfg config.Breaker
+	faults     *faults.Set
 }
 
 // Limiter returns the route's limiter, or nil.
@@ -105,10 +114,13 @@ func (r *Route) Limiter() limiter.Limiter { return r.limiter }
 // Breaker returns the route's breaker, or nil.
 func (r *Route) Breaker() *breaker.Breaker { return r.breaker }
 
+// Faults returns the route's compiled faults, or nil.
+func (r *Route) Faults() *faults.Set { return r.faults }
+
 // Build implements proxy.Policies.
 func (b *Builder) Build(rt, prev *proxy.Route) any {
 	rule := rt.Rule
-	if rule == nil || (rule.RateLimit == nil && rule.Breaker == nil) {
+	if rule == nil || (rule.RateLimit == nil && rule.Breaker == nil && len(rule.Faults) == 0) {
 		b.live.Delete(rt.ID())
 		return nil
 	}
@@ -116,7 +128,7 @@ func (b *Builder) Build(rt, prev *proxy.Route) any {
 	if prev != nil {
 		old, _ = prev.Policy.(*Route)
 	}
-	st := &Route{}
+	st := &Route{faults: faults.Compile(rule.Faults)}
 	if rl := rule.RateLimit; rl != nil {
 		st.rateCfg = *rl
 		st.key = keyFunc(rl.Key)
@@ -289,11 +301,12 @@ func (b *Builder) backendError(ctx context.Context, route string, err error) {
 //
 // A failure is a 5xx answer caused by the upstream, whether the upstream sent
 // it or the proxy generated it (502, 504). 4xx answers and protocol switches
-// are successes. Requests that end without a status (the client went away,
-// 499, or the handler panicked) and answers the proxy produced for reasons of
-// its own (503 shutting down, 500 connection cannot be upgraded, 408 stalled
-// or 400 malformed request body) are ignored: they free their slot but are
-// not counted.
+// are successes. Faults are injected after this stage, so an injected 5xx
+// and a connection closed by a drop fault are failures too. Requests that
+// end without a status (the client went away, 499, or the handler panicked)
+// and answers the proxy produced for reasons of its own (503 shutting down,
+// 500 connection cannot be upgraded, 408 stalled or 400 malformed request
+// body) are ignored: they free their slot but are not counted.
 func (b *Builder) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		st := stateFrom(r)
@@ -309,9 +322,33 @@ func (b *Builder) guard(next http.Handler) http.Handler {
 		}
 		bw := &breakerWriter{ResponseWriter: w, ctx: r.Context(), done: done}
 		// Deferred so that a panicking handler (http.ErrAbortHandler) still
-		// frees a half-open probe slot.
-		defer bw.settle(breaker.Ignore)
+		// frees a half-open probe slot. A drop fault ends without a status
+		// and counts as a failure.
+		defer func() {
+			if proxy.Dropped(r.Context()) {
+				bw.settle(breaker.Failure)
+			}
+			bw.settle(breaker.Ignore)
+		}()
 		next.ServeHTTP(bw, r)
+	})
+}
+
+// inject is the fault stage. It runs inside the breaker and the capture tap:
+// an injected 5xx or drop is a breaker failure like one from the upstream,
+// and an injected answer is captured. Requests the breaker or the limiter
+// refused never reach it.
+func (b *Builder) inject(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		st := stateFrom(r)
+		if st == nil || st.faults == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
+		name := proxy.RouteFrom(r.Context()).Name
+		st.faults.Serve(w, r, next, b.opts.Rand, func(ctx context.Context, k faults.Kind) {
+			b.opts.Metrics.FaultInjected(ctx, name, k.String())
+		})
 	})
 }
 
@@ -362,10 +399,15 @@ func (w *breakerWriter) Write(p []byte) (int, error) {
 }
 
 // Hijack takes over the connection for a protocol switch (101): the upstream
-// answered, so the request counts as a success.
+// answered, so the request counts as a success. A drop fault hijacks the
+// connection to close it: that is a failure.
 func (w *breakerWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	c, brw, err := http.NewResponseController(w.ResponseWriter).Hijack()
-	if err == nil {
+	switch {
+	case err != nil:
+	case proxy.Dropped(w.ctx):
+		w.settle(breaker.Failure)
+	default:
 		w.settle(breaker.Success)
 	}
 	return c, brw, err
