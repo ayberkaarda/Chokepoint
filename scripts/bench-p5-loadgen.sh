@@ -46,7 +46,10 @@ EOF
 docker network create "$NET" >/dev/null
 docker run -d --name p5acc-upstream --network "$NET" "$IMAGE" \
   /usr/local/bin/upstream -mode healthy -latency "$LATENCY" -listen :9001 >/dev/null
+# The admin API listens on all of the container's interfaces without a token
+# (explicit opt-in); its port is published on loopback only.
 docker run -d --name p5acc-proxy --network "$NET" -p 127.0.0.1:18081:8081 \
+  -e CHOKEPOINT_ADMIN_LISTEN=:8081 -e CHOKEPOINT_ADMIN_INSECURE=true \
   -e CHOKEPOINT_LOADGEN_TARGETS=http://p5acc-upstream:9001 \
   -e CHOKEPOINT_LOADGEN_MAX_RPS=20000 -e CHOKEPOINT_LOADGEN_MAX_CONCURRENCY=2000 \
   "$IMAGE" /usr/local/bin/chokepoint >/dev/null

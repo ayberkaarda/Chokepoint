@@ -14,6 +14,8 @@ x-proxy: &proxy
   environment:
     CHOKEPOINT_LISTEN: ":8080"
     CHOKEPOINT_ADMIN_LISTEN: ":8081"
+    # No token and no host ports: only the bench network reaches the admin API.
+    CHOKEPOINT_ADMIN_INSECURE: "true"
     CHOKEPOINT_CONFIG: /etc/chokepoint/rules.yaml
     REDIS_ADDR: redis:6379
   volumes:
