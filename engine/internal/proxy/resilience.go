@@ -193,12 +193,13 @@ func (a *attempt) run(rt http.RoundTripper, timeout time.Duration) {
 	a.resp, a.err = resp, err
 }
 
-// discard releases an attempt whose answer is not used. A small body of
-// known length is drained first (briefly) so that the connection can be
-// reused; anything else closes it.
-func (a *attempt) discard() {
+// discard releases an attempt whose answer is not used. With drain, a small
+// body of known length is read first (briefly) so that the connection can be
+// reused, which is worth it for a retried answer; race losers are closed at
+// once so they never hold up the winner.
+func (a *attempt) discard(drain bool) {
 	if a.resp != nil {
-		if n := a.resp.ContentLength; n >= 0 && n <= drainLimit {
+		if n := a.resp.ContentLength; drain && n >= 0 && n <= drainLimit {
 			t := time.AfterFunc(drainTimeout, func() { a.cancel(errDiscarded) })
 			_, _ = io.Copy(io.Discard, io.LimitReader(a.resp.Body, drainLimit))
 			t.Stop()
@@ -255,7 +256,7 @@ func (p *Proxy) forwardResilient(w http.ResponseWriter, r *http.Request, rt *Rou
 			break
 		}
 		p.resMet.Retry(ctx, rt.Name, reason)
-		a.discard()
+		a.discard(true)
 		if !sleepCtx(ctx, rs.backoffFor(n)) {
 			if ex != nil {
 				ex.attempts = sent
@@ -310,12 +311,13 @@ func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte
 		go func() {
 			a.run(p.transport, rt.Timeout)
 			mu.Lock()
-			defer mu.Unlock()
 			if closed {
-				a.discard()
+				mu.Unlock()
+				a.discard(false)
 				return
 			}
 			results <- a // buffered for every attempt: never blocks
+			mu.Unlock()
 		}()
 	}
 	all := []*attempt{first}
@@ -350,7 +352,7 @@ func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte
 			a.done = true
 			if !rs.answered(a) && inflight > 0 {
 				if fallback != nil {
-					fallback.discard()
+					fallback.discard(false)
 				}
 				fallback = a
 				continue
@@ -361,7 +363,7 @@ func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte
 				if !rs.answered(a) && a.err != nil && fallback.err == nil {
 					winner, fallback = fallback, a
 				}
-				fallback.discard()
+				fallback.discard(false)
 			}
 			mu.Lock()
 			closed = true
@@ -372,7 +374,7 @@ func (p *Proxy) race(r *http.Request, rt *Route, hdr http.Header, payload []byte
 				select {
 				case x := <-results:
 					x.done = true
-					x.discard()
+					x.discard(false)
 				default:
 					drained = true
 				}
