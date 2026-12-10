@@ -46,7 +46,8 @@ test("a rule edit is validated, diffed, applied with If-Match and rolled back", 
     rules: { routes: { match: { path_prefix: string }; faults?: unknown[] }[] };
   };
   expect(doc.version).toBe(live + 1);
-  expect((doc as unknown as { note?: string }).note).toBe("UTF-8''kural%C4%B1%20g%C3%BCncelle");
+  // The engine decodes the RFC 8187 header the dashboard sends and stores the text.
+  expect((doc as unknown as { note?: string }).note).toBe("kuralı güncelle");
   expect(doc.rules.routes.find((r) => r.match.path_prefix === "/orders")?.faults).toHaveLength(1);
 
   // Roll back to the version before the edit.
