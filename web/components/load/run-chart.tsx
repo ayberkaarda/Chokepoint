@@ -3,9 +3,8 @@
 import { TimeChart, type ChartEvent, type Panel } from "@/components/charts/time-chart";
 import chartStyles from "@/components/charts/charts.module.css";
 import type { RunReport } from "@/lib/api/types";
-import { logDomain } from "@/lib/charts/scale";
 import { mmss, msText, rps } from "@/lib/format";
-import { chartData, timeTicks } from "@/lib/load/shape";
+import { chartData, latencyDomain, rateAxisMax, timeTicks } from "@/lib/load/shape";
 
 /**
  * Throughput (linear) above, p99 (log) below, one shared time axis. The
@@ -29,14 +28,20 @@ export function RunChart({
   const inPlan = series.filter((p) => p.t < c.planned);
   const last = inPlan[inPlan.length - 1] ?? series[series.length - 1];
   const lastAnswered = [...series].reverse().find((p) => p.responses > 0);
-  const p99Values = c.p99.map((p) => p.y ?? 0).concat(slo ? [slo.latency_ms] : []);
+  const p99Values = c.p99.map((p) => p.y ?? 0);
   const kneePoint = knee ? series.find((p) => p.t === knee.second) : undefined;
 
   const panels: Panel[] = [
     {
       height: 150,
       title: "Throughput, rps",
-      y: { kind: "linear", format: (v) => rps(v) },
+      y: {
+        kind: "linear",
+        max: rateAxisMax(
+          Math.max(1, ...series.map((p) => Math.max(p.offered, p.achieved_rps))) * 1.05,
+        ),
+        format: (v) => rps(v),
+      },
       series: [
         {
           id: "offered",
@@ -55,7 +60,7 @@ export function RunChart({
     {
       height: 130,
       title: "p99, log scale",
-      y: { kind: "log", domain: logDomain(p99Values, 1, 2) },
+      y: { kind: "log", domain: latencyDomain(p99Values, slo?.latency_ms) },
       series: [
         {
           id: "p99",

@@ -92,7 +92,9 @@ export function verdict(r: RunReport): Verdict {
 }
 
 function capitalize(s: string): string {
-  return s ? s[0]!.toUpperCase() + s.slice(1) : s;
+  // Percentile names stay lower case ("p99 crosses …").
+  if (!s || /^p\d/.test(s)) return s;
+  return s[0]!.toUpperCase() + s.slice(1);
 }
 
 function mmssOf(s: number): string {
@@ -223,6 +225,8 @@ export function momentOf(r: RunReport, t: number | undefined): PipelineMoment | 
 /** The sentence under the pipeline. */
 export function momentCaption(m: PipelineMoment): string {
   const at = mmssOf(m.t);
+  if (m.offered === 0)
+    return `Nothing was offered at ${at}; answers to earlier sends are still arriving.`;
   if (m.inFlight >= m.cap * 0.95)
     return `The in-flight cap of ${m.cap} is reached at ${at}. New sends wait in the queue; ${m.late} left late.`;
   if (m.late > 0 || m.missed > 0)
@@ -241,4 +245,21 @@ export function previousRun<T extends { id: string; path: string; status: string
   const older = runs.slice(i + 1).filter((r) => r.status !== "running");
   const self = runs[i]!;
   return older.find((r) => r.path === self.path) ?? older[0];
+}
+
+/** Upper bound for the throughput axis: 1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8 × 10^n. */
+export function rateAxisMax(v: number): number {
+  if (!(v > 0)) return 10;
+  const p = 10 ** Math.floor(Math.log10(v));
+  for (const m of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m * p >= v) return m * p;
+  return 10 * p;
+}
+
+/** Log domain for p99: a decade below the fastest second to a little above the slowest. */
+export function latencyDomain(values: number[], slo?: number): [number, number] {
+  const pos = values.filter((v) => v > 0 && Number.isFinite(v)).concat(slo ? [slo] : []);
+  if (pos.length === 0) return [1, 1000];
+  const lo = Math.max(0.1, 10 ** Math.floor(Math.log10(Math.min(...pos))));
+  const hi = Math.max(Math.max(...pos) * 1.3, lo * 100);
+  return [lo, hi];
 }

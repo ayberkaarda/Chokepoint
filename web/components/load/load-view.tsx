@@ -242,7 +242,12 @@ export function LoadView() {
   const knee = current?.breaking_point?.detected ? current.breaking_point.knee?.second : undefined;
   const series = current?.series ?? [];
   const lastT = series.length ? series[series.length - 1]!.t : 0;
-  const t = picked && picked.id === selectedId ? picked.t : running ? lastT : (knee ?? lastT);
+  // Default moment: the knee, else the last planned second (later seconds
+  // carry only late answers).
+  const planned = current?.progress.duration_s || lastT + 1;
+  const lastPlanned = Math.min(lastT, planned - 1);
+  const t =
+    picked && picked.id === selectedId ? picked.t : running ? lastPlanned : (knee ?? lastPlanned);
   const moment = current ? momentOf(current, t) : undefined;
   const maxRate = Math.max(1, ...series.map((p) => Math.max(p.offered, p.achieved_rps)));
 

@@ -5,6 +5,8 @@ import {
   chartData,
   describeScenario,
   inFlightEstimate,
+  latencyDomain,
+  rateAxisMax,
   momentCaption,
   momentOf,
   previousRun,
@@ -70,7 +72,7 @@ describe("verdict", () => {
     const v = verdict(report);
     expect(v.tone).toBe("failed");
     expect(v.title).toBe("Breaks at 378 rps");
-    expect(v.sentence).toMatch(/^P99 crosses the 250 ms SLO at 00:17; goodput peaks at 345 rps\.$/);
+    expect(v.sentence).toMatch(/^p99 crosses the 250 ms SLO at 00:17; goodput peaks at 345 rps\.$/);
   });
 
   it("says the run held when there is no knee and no SLO crossing", () => {
@@ -130,6 +132,13 @@ describe("chartData and ticks", () => {
     expect(c.duration).toBeGreaterThanOrEqual(40);
   });
 
+  it("bounds the axes tightly", () => {
+    expect(rateAxisMax(525)).toBe(600);
+    expect(rateAxisMax(840)).toBe(1000);
+    expect(latencyDomain([12, 10_001], 250)).toEqual([10, 10_001 * 1.3]);
+    expect(latencyDomain([], undefined)).toEqual([1, 1000]);
+  });
+
   it("picks round tick steps", () => {
     expect(timeTicks(40)).toEqual([0, 10, 20, 30, 40]);
     expect(timeTicks(600)).toEqual([0, 120, 240, 360, 480, 600]);
@@ -161,6 +170,7 @@ describe("in-flight estimate", () => {
     const early = momentOf(report, 3)!;
     expect(early.overSlo).toBe(false);
     expect(momentCaption(early)).toMatch(/keeps up/);
+    expect(momentCaption({ ...early, offered: 0 })).toMatch(/^Nothing was offered at 00:03/);
   });
 });
 
