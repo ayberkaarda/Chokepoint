@@ -152,6 +152,7 @@ const (
 	pending int32 = iota
 	succeeded
 	final
+	expired // a streamed probe whose slot was freed before it settled
 )
 
 // New builds a breaker from the route config. MinRequests below 1 is treated
@@ -231,9 +232,9 @@ func (b *Breaker) AllowProbe(probe bool) (done func(Outcome), ok bool) {
 // delay the outcome). In closed state it is admitted as usual. While
 // half-open it is a probe only when no eligible probe (AllowProbe(true)) was
 // admitted for open_for, so that a route whose requests all stream can still
-// recover, and only one such probe holds a slot at a time. Its slot is freed,
-// and its outcome ignored, once hold or open_for (whichever is longer) has
-// passed since admission, so a client that never finishes cannot keep it.
+// recover, and only one such probe holds a slot at a time. Its slot is freed
+// once hold or open_for (whichever is longer) has passed since admission, so a client that never finishes cannot keep it; its
+// outcome still counts if it comes in the same half-open period.
 func (b *Breaker) AllowStreamed(hold time.Duration) (done func(Outcome), ok bool) {
 	return b.allow(kindStreamed, max(hold, b.openFor))
 }
@@ -256,14 +257,15 @@ const (
 )
 
 // expireStreamedLocked frees the streamed probe's slot once it settled or its
-// deadline passed (then its outcome is ignored).
+// deadline passed. An expired probe's outcome still counts if it arrives in
+// the same half-open period (see recordExpired).
 func (b *Breaker) expireStreamedLocked(now time.Time) {
 	sl := b.streamed
 	switch {
 	case sl == nil:
 	case sl.state.Load() != pending:
 		b.streamed = nil // settled: record freed the slot
-	case !now.Before(sl.deadline) && sl.state.CompareAndSwap(pending, final):
+	case !now.Before(sl.deadline) && sl.state.CompareAndSwap(pending, expired):
 		b.inflight--
 		b.streamed = nil
 	}
@@ -319,6 +321,11 @@ func (b *Breaker) allow(kind probeKind, hold time.Duration) (done func(Outcome),
 			}
 		case o == LateFailure && state.CompareAndSwap(succeeded, final):
 			b.amend(st, gen, at)
+		case state.CompareAndSwap(expired, final):
+			if o == LateFailure {
+				o = Failure
+			}
+			b.recordExpired(gen, o)
 		}
 	}, true
 }
@@ -356,6 +363,35 @@ func (b *Breaker) amend(st State, gen uint64, at int64) {
 			changed = true
 		} else {
 			trip(b.addLocked(now, true))
+		}
+	}
+	to := b.st
+	b.mu.Unlock()
+	b.notify(changed, from, to)
+}
+
+// recordExpired applies the outcome of a streamed probe whose slot was freed
+// at its deadline (inflight was already given back). In the same half-open
+// period a success counts as a passed probe, so a route whose uploads all
+// outlast the hold can still close, and a failure reopens; otherwise it is
+// dropped.
+func (b *Breaker) recordExpired(gen uint64, o Outcome) {
+	now := b.now()
+	b.mu.Lock()
+	from := b.st
+	changed := false
+	if gen == b.gen && b.st == HalfOpen {
+		switch o {
+		case Failure:
+			b.openLocked(now)
+			changed = true
+		case Success:
+			b.passed++
+			if b.passed >= b.probes {
+				b.setLocked(Closed)
+				b.closedAt = now
+				changed = true
+			}
 		}
 	}
 	to := b.st

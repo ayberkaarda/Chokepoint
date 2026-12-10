@@ -813,9 +813,9 @@ func TestAllowStreamedLastResort(t *testing.T) {
 	if !ok {
 		t.Fatal("expired streamed probe still holds its slot")
 	}
-	stalled(Failure)
+	stalled(Ignore) // a client that left; late successes and failures count (see below)
 	if b.State() != HalfOpen {
-		t.Fatalf("late outcome of an expired streamed probe changed the state to %v", b.State())
+		t.Fatalf("an ignored late outcome changed the state to %v", b.State())
 	}
 	next(Success)
 	last, ok := b.AllowStreamed(time.Second)
@@ -825,5 +825,41 @@ func TestAllowStreamedLastResort(t *testing.T) {
 	last(Success)
 	if b.State() != Closed {
 		t.Fatalf("state = %v after two successful streamed probes, want closed", b.State())
+	}
+}
+
+// A streamed probe that outlived its hold still counts when it settles in
+// the same half-open period: a late success is a passed probe, a late
+// failure reopens.
+func TestExpiredStreamedProbeLateOutcomeCounts(t *testing.T) {
+	b, c, _ := newTest(t, WithProbes(1))
+	trip(t, b)
+	c.Advance(testCfg.OpenFor)
+	b.AllowStreamed(0) // goes half-open, refused (not yet quiet)
+	c.Advance(testCfg.OpenFor)
+	slow, ok := b.AllowStreamed(time.Second)
+	if !ok {
+		t.Fatal("streamed probe refused")
+	}
+	c.Advance(2 * testCfg.OpenFor) // past its hold
+	if _, ok := b.AllowStreamed(time.Second); !ok {
+		t.Fatal("expired streamed probe still holds the slot")
+	}
+	slow(Success)
+	if b.State() != Closed {
+		t.Fatalf("state = %v after the late success of an expired probe, want closed", b.State())
+	}
+
+	b2, c2, _ := newTest(t, WithProbes(1))
+	trip(t, b2)
+	c2.Advance(testCfg.OpenFor)
+	b2.AllowStreamed(0)
+	c2.Advance(testCfg.OpenFor)
+	bad, _ := b2.AllowStreamed(time.Second)
+	c2.Advance(2 * testCfg.OpenFor)
+	b2.AllowStreamed(time.Second) // expires it
+	bad(Failure)
+	if b2.State() != Open {
+		t.Fatalf("state = %v after the late failure of an expired probe, want open", b2.State())
 	}
 }

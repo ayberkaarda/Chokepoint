@@ -313,7 +313,7 @@ func TestSmallBodiesAreProbes(t *testing.T) {
 
 // routesFixture serves the given routes (prefix -> upstream handler), each
 // with its own breaker (open_for 300ms), and trips every breaker.
-func routesFixture(t *testing.T, prefixes []string, handler http.HandlerFunc) (*httptest.Server, *Builder) {
+func routesFixture(t *testing.T, prefixes []string, timeout string, handler http.HandlerFunc) (*httptest.Server, *Builder) {
 	t.Helper()
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/fail") {
@@ -326,7 +326,7 @@ func routesFixture(t *testing.T, prefixes []string, handler http.HandlerFunc) (*
 	var b strings.Builder
 	b.WriteString("routes:\n")
 	for _, p := range prefixes {
-		fmt.Fprintf(&b, "  - match: { path_prefix: %s }\n    upstream: %q\n    timeout: 2s\n    body_timeout: 2s\n    breaker: { error_rate: 0.5, min_requests: 2, open_for: 300ms }\n", p, up.URL)
+		fmt.Fprintf(&b, "  - match: { path_prefix: %s }\n    upstream: %q\n    timeout: %s\n    body_timeout: 2s\n    breaker: { error_rate: 0.5, min_requests: 2, open_for: 300ms }\n", p, up.URL, timeout)
 	}
 	cfg, err := config.Parse(strings.NewReader(b.String()))
 	if err != nil {
@@ -385,7 +385,7 @@ func postUntilClosed(t *testing.T, pol *Builder, prefix string, body func() *htt
 // read-ahead limit) must still leave half-open: once no eligible probe came
 // for open_for, a streamed request is admitted as a probe, one at a time.
 func TestUploadOnlyRouteLeavesHalfOpen(t *testing.T) {
-	srv, pol := routesFixture(t, []string{"/chunked", "/large"}, func(w http.ResponseWriter, r *http.Request) {
+	srv, pol := routesFixture(t, []string{"/chunked", "/large"}, "2s", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.WriteHeader(http.StatusOK)
 	})
@@ -410,7 +410,7 @@ func TestUploadOnlyRouteLeavesHalfOpen(t *testing.T) {
 // Trickled uploads that announce 64 KiB but send almost nothing must not use
 // up the read-ahead budget: it counts the bytes received, per route.
 func TestProbeBudgetNotStarvedByTrickles(t *testing.T) {
-	srv, pol := routesFixture(t, []string{"/a", "/b"}, func(w http.ResponseWriter, r *http.Request) {
+	srv, pol := routesFixture(t, []string{"/a", "/b"}, "2s", func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		w.WriteHeader(http.StatusOK)
 	})
@@ -456,5 +456,82 @@ func TestProbeBudgetNotStarvedByTrickles(t *testing.T) {
 		if state != "closed" {
 			t.Errorf("%s: breaker %s, want closed", prefix, state)
 		}
+	}
+}
+
+// Uploads that take longer than a streamed probe's hold (the route timeout
+// or open_for, whichever is longer) still count when they succeed, as long
+// as the half-open period they probed is still on: a route of long uploads
+// must close.
+func TestLongUploadsCloseUploadOnlyRoute(t *testing.T) {
+	srv, pol := routesFixture(t, []string{"/long"}, "500ms", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	})
+	upload := func() int { // a chunked upload that takes 1.5 s
+		pr, pw := io.Pipe()
+		go func() {
+			for range 15 {
+				time.Sleep(100 * time.Millisecond)
+				if _, err := pw.Write([]byte("x")); err != nil {
+					return
+				}
+			}
+			_ = pw.Close()
+		}()
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/long/up", pr)
+		req.ContentLength = -1
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			_ = pr.Close()
+			return 0
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		_ = pr.Close()
+		return resp.StatusCode
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	ok, shed := 0, 0
+	wg.Add(1)
+	go func() { // 10 uploads per second
+		defer wg.Done()
+		tk := time.NewTicker(100 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tk.C:
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					code := upload()
+					mu.Lock()
+					if code == http.StatusOK {
+						ok++
+					} else {
+						shed++
+					}
+					mu.Unlock()
+				}()
+			}
+		}
+	}()
+	start := time.Now()
+	state := ""
+	for time.Since(start) < 8*time.Second {
+		if state, _, _ = pol.BreakerState("/long"); state == "closed" {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	close(stop)
+	wg.Wait()
+	t.Logf("1.5 s uploads, route timeout 500ms, open_for 300ms: ok=%d shed=%d breaker=%s after %v", ok, shed, state, time.Since(start).Round(time.Millisecond))
+	if state != "closed" {
+		t.Fatalf("breaker %s with uploads longer than the probe hold, want closed", state)
 	}
 }
