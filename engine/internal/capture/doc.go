@@ -89,11 +89,13 @@
 //	  "duration_ms": 12.5,
 //	  "replay_of": "18a2b3c4d5e6f700",
 //	  "error": "upstream timeout",
-//	  "attempts": 2
+//	  "attempts": 2,
+//	  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736"
 //	}
 //
-// query, upstream, the encodings, replay_of, error and attempts are
-// optional; attempts appears on routes with retry or hedge rules. A Summary
+// query, upstream, the encodings, replay_of, error, attempts and trace_id
+// are optional; attempts appears on routes with retry or hedge rules,
+// trace_id when tracing is on. A Summary
 // leaves out headers and bodies:
 //
 //	{"id": "18a2b3c4d5e6f708", "time": "2026-01-02T15:04:05.123456789Z", "route": "/orders",
@@ -101,7 +103,7 @@
 //	 "status": 503, "duration_ms": 12.5, "req_size": 9, "resp_size": 3,
 //	 "req_truncated": false, "resp_truncated": false}
 //
-// In a Summary, query, replay_of and error are optional as well.
+// In a Summary, query, replay_of, error and trace_id are optional as well.
 //
 // # Persistence
 //
