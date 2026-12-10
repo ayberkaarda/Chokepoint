@@ -71,6 +71,10 @@ services:
     environment:
       UPSTREAM_LISTEN: ":9004"
       UPSTREAM_MODE: degrading
+      # Latency = 10 ms × (1 + (in flight / knee)²). With a knee of 8 there is
+      # no steady state above about knee / (2 × 10 ms) = 400 req/s, so a load
+      # ramp shows its breaking point at a rate any laptop can drive.
+      UPSTREAM_KNEE: "8"
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_SERVICE_NAME: chokepoint-upstream-degrading
     ports:
@@ -180,6 +184,16 @@ services:
       CHOKEPOINT_CAPTURE: ${CHOKEPOINT_CAPTURE:-true}
       CHOKEPOINT_CAPTURE_CAPACITY: ${CHOKEPOINT_CAPTURE_CAPACITY:-1000}
       CHOKEPOINT_CAPTURE_BODY_LIMIT: ${CHOKEPOINT_CAPTURE_BODY_LIMIT:-65536}
+      # Load generator behind POST /loadgen/runs: runs go to this proxy's own
+      # data plane only (CHOKEPOINT_LOADGEN_TARGETS would allow other base
+      # URLs), within these caps, one run at a time. Outside Compose it is on
+      # only when CHOKEPOINT_ADMIN_TOKEN is set; the demo turns it on
+      # explicitly because the admin port below is published on loopback
+      # only. Set a token before publishing the admin port anywhere else.
+      CHOKEPOINT_LOADGEN: ${CHOKEPOINT_LOADGEN:-true}
+      CHOKEPOINT_LOADGEN_MAX_RPS: ${CHOKEPOINT_LOADGEN_MAX_RPS:-5000}
+      CHOKEPOINT_LOADGEN_MAX_CONCURRENCY: ${CHOKEPOINT_LOADGEN_MAX_CONCURRENCY:-1000}
+      CHOKEPOINT_LOADGEN_MAX_DURATION: ${CHOKEPOINT_LOADGEN_MAX_DURATION:-10m}
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       OTEL_SERVICE_NAME: chokepoint-proxy
     volumes:

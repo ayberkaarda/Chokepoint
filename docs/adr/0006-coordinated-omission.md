@@ -1,0 +1,45 @@
+# ADR-0006: Coordinated omission in the load generator
+
+- Status: Accepted
+- Date: 2026-12-10
+- Phase: P5
+
+## Context
+
+Chaos/load mode drives traffic at a route and reports where it falls over: "against the `degrading` upstream the report shows where p99 crosses the SLO". The number a load generator reports is only useful if it describes what users of the service would see at that rate.
+
+The common way to get this wrong is coordinated omission. A generator that sends a request, waits for the answer and only then sends the next one (or that has a fixed pool of connections and sends whenever one is free) slows down exactly when the service slows down. While the service stalls, the requests that real users would have sent during the stall are never sent, so they are never measured; the few requests that are measured were sent late and each saw only the service's own time. A service that stalls for one second out of ten looks fine at p99, because the generator politely stopped asking during that second. Measuring from the moment a request actually left hides the queueing that users would have experienced.
+
+The generator also runs inside the proxy process, behind an admin API, so it must be bounded: a scenario must not be able to spawn unbounded goroutines, sockets or memory, or point the proxy at arbitrary hosts.
+
+## Decision
+
+**Open model with intended send times.** An open stage fixes the intended send time of every request in advance from its rate profile (constant, linear ramp or steps): with the rate changing linearly from r0 to r1 over the stage, the expected number of sends by time t is N(t) = r0·t + (r1 − r0)·t²/(2·D), and the k-th send is placed where N(t) = k + ½ (a constant rate is evenly spaced, with half an interval at each edge). A scheduler goroutine sleeps until each intended time and hands the send over; if it wakes late, it hands over everything that is due at once, each with its own intended time. Send times never depend on responses.
+
+**Latency is measured from the intended send time.** Every request records two durations: latency, from its intended send time to the end of the response body, and service time, from the moment it was actually sent. Percentiles, the per-second series and the SLO evaluation use latency; service time is reported next to it so the difference (time spent waiting to be sent) is visible. In closed stages there is no intended time and both are the same.
+
+**Bounded in-flight, queued sends, counted misses.** At most `max_in_flight` requests of a run are outstanding (workers are started on demand up to that number). A send whose intended time comes while every worker is busy waits in a bounded queue (10,000 sends) and is sent when a worker frees up; its latency includes the wait, which is exactly what a user arriving at that time would have experienced. A send that waited longer than the request timeout is not sent at all: a client with that timeout would have given up, so it is recorded as a timeout with its wait as latency (`expired`). A send that finds the queue full is counted as `missed`, never silently dropped: it counts as an error in the error rate (a user arriving then would have been turned away), but it has no latency, so while sends are missed the percentiles are a lower bound. And a send that left more than 10 ms after its intended time is counted as `late`. Missed, late and expired sends tell the reader the generator, not only the service, was saturated.
+
+**Per-second results from mergeable histograms.** Each second of a run keeps counters and two log-linear histograms (latency and service time) of the same layout as the proxy's statistics engine (`stats.Histogram`, relative error at most 1/64, exact maximum, no raw samples). Outcomes belong to the second the request was scheduled in, so a slow second is charged to the offered rate that caused it; `achieved_rps` counts HTTP answers that arrived during each wall-clock second. Stage and run summaries merge histograms. When the run ends the report is computed once and the histograms are released, so a finished report costs a few hundred bytes per second of run.
+
+**SLO crossing.** Given an objective such as p99 ≤ 250 ms, the report names the first second whose percentile is above the objective and stays above it for `sustain_s` seconds with responses (default 2; a run that ends above it also counts), with its stage, step and offered rate, plus the highest offered rate of a second that met the objective before it and a pass/fail verdict per stage.
+
+**Closed model and ramps.** A closed stage runs N workers that send, wait for the answer, optionally think, and send again; N may ramp linearly or in steps. Think time ends with the stage, and a closed stage waits for its workers to finish their last request before the next stage starts, so the concurrency never exceeds the profile and the next stage starts on time (at most one request late).
+
+**Every request is sent once.** Go's HTTP transport silently resends a replayable request (no body or a rewindable one, with an idempotent method or an idempotency key) when a reused keep-alive connection is closed without an answer. For a load generator that hides exactly the failures it should count (a dropped connection becomes a slow success) and sends more than the offered rate. The generator makes every request non-replayable (a request with a body loses its rewind function, one without gets an empty body that is not `http.NoBody`), and scenarios cannot set idempotency keys, so a drop is reported as a connection error and the target sees exactly the requests the report counts as sent.
+
+**Bounds and targets.** Rates, concurrency, each stage's duration and their sum (checked so that it cannot overflow), request timeout and body size are capped (`CHOKEPOINT_LOADGEN_MAX_RPS`, default 5000; `_MAX_CONCURRENCY`, 1000; `_MAX_DURATION`, 10 m; timeout at most 60 s; body at most 64 KiB); one run is active at a time by default (`_MAX_RUNS`) and the last 20 reports are kept in memory (`_HISTORY`). A scenario names a path, not a URL: runs connect to this proxy's own data-plane listener whatever the URL says (the dialer ignores the address), redirects are never followed and environment proxies are ignored. Other base URLs can be targeted only if the operator lists them in `CHOKEPOINT_LOADGEN_TARGETS`; paths with `.` or `..` segments (also percent-encoded) are refused, so a run cannot climb out of an allowlisted base path. Headers that would spoof the client address (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, `True-Client-IP`, `CF-Connecting-IP` and similar) cannot be set. The admin API's token, Host and Origin rules apply as to every other endpoint, and the generator is off unless the admin API has a token or `CHOKEPOINT_LOADGEN=true` is set explicitly (the Compose demo does, with the admin port on loopback only).
+
+## Alternatives considered
+
+- **Measure from the actual send (most simple generators).** Cheap and familiar, but it reports service time only and hides queueing behind a stall; rejected as the primary number, kept as `service_ms` for comparison.
+- **Unbounded goroutine per intended send.** Never queues, so latency is naturally from the intended time, but a stalled target grows goroutines and sockets without limit inside the proxy process. Rejected for the bounded queue plus workers, which gives the same latency up to the bounds and counts what falls outside them.
+- **Drop sends that cannot start (count them only).** Bounded and simple, but it removes exactly the requests that would have seen the worst latency from the percentiles, which is coordinated omission again. Used only when the queue itself is full, and reported as `missed`.
+- **Correcting afterwards (back-filling synthetic samples, as HdrHistogram's `recordValueWithExpectedInterval` does for a closed loop).** Works for a fixed expected interval, but ramps change the interval continuously; scheduling at intended times measures the real thing instead of estimating it.
+
+## Consequences
+
+- At rates the target handles, latency and service time agree (within the scheduler's dispatch delay, about 0.5 ms at the median in the [accuracy benchmark](../benchmarks/p5-loadgen-accuracy.md)); past the breaking point they diverge, and the divergence is the signal: on the degrading ramp p99 latency jumps from 22 ms to 262 ms within one second while the target still answers, and to the request timeout after that ([results](../benchmarks/p5-degrading-ramp.md)).
+- A unit test stalls the target for 400 ms while an open stage runs with one in-flight slot: about 40 sends queue behind the stall, latency p90 grows past 100 ms while service time p90 stays at a few milliseconds.
+- The generator shares the proxy's process and CPU. Load against the proxy's own routes measures the proxy and the generator together; for overhead numbers the separate `bench` tool on another core remains the reference (ADR-0002).
+- `late` and `missed` make generator saturation visible instead of silently lowering the offered rate; the per-second series shows when it happened.

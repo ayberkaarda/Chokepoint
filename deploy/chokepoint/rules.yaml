@@ -14,7 +14,16 @@ upstreams:
 #               keys: anonymous clients can invent values).
 #   breaker     503 + Retry-After while open; opens when the 5xx rate over the
 #               last 10s reaches error_rate after min_requests, probes after open_for.
+# Faults (since P5) run after the breaker, in order, one draw each:
+#   delay       { type: delay, ms: 300, jitter_ms: 50, probability: 0.1 }
+#   status      { type: status, code: 503, body: "...", probability: 0.02 }
+#               answered by the proxy, the upstream is not contacted
+#   drop        { type: drop, probability: 0.01 } closes the connection
+#               without an answer (recorded as 444)
 routes:
+  # Demo step 2: inject 300 ms on 10% of /orders with PUT /rules, for example
+  #   faults: [{ type: delay, ms: 300, probability: 0.1 }]
+  # and the latency histogram grows a second hump at once.
   - match: { path_prefix: /orders, method: [GET, POST] }
     upstream: healthy
     rate_limit: { algo: sliding_window, limit: 100, window: 1s, key: header:X-Api-Key }
@@ -40,6 +49,10 @@ routes:
     upstream: flaky
     breaker: { error_rate: 0.1, min_requests: 20, open_for: 10s }
 
+  # Demo step 5: a load ramp against the degrading upstream (latency grows
+  # with concurrency, no steady state above about 400 req/s) shows where p99
+  # crosses the SLO; see scripts/demo-p5.sh. No rate limit, so the ramp
+  # reaches the upstream; the breaker only opens on 5xx.
   - match: { path_prefix: /reports }
     upstream: degrading
     breaker: { error_rate: 0.6, min_requests: 50, open_for: 15s }

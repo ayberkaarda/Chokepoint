@@ -1,7 +1,7 @@
 // Package proxy is the data plane: a compiled routing table, an upstream pool
 // per route and a forwarding loop, arranged as a middleware chain
 //
-//	observe → route match → limiter → breaker → faults → capture tap → forward
+//	observe → route match → limiter → breaker → capture tap → faults → forward
 //
 // The limiter, breaker, faults and capture stages are plugged in through
 // Stages; per-route policy state is compiled with the table (Policies) so it
@@ -29,6 +29,15 @@ const UnmatchedRoute = "unmatched"
 // StatusClientClosedRequest is recorded when the client goes away before the
 // response is complete (the nginx convention); it is never sent on the wire.
 const StatusClientClosedRequest = 499
+
+// StatusDropped is recorded when a drop fault closed the client connection
+// without an answer (the nginx convention for "no response"); it is never
+// sent on the wire.
+const StatusDropped = 444
+
+// FaultHeader marks responses a fault stage acted on. Forwarding removes it
+// from upstream responses, so only the proxy can set it.
+const FaultHeader = "X-Chokepoint-Fault"
 
 // Default timeouts applied when neither the route nor Options set one.
 const (
@@ -121,8 +130,8 @@ func New(cfg *config.Config, opts Options) *Proxy {
 		p.route,
 		opts.Stages.Limiter,
 		opts.Stages.Breaker,
-		opts.Stages.Faults,
 		opts.Stages.Capture,
+		opts.Stages.Faults,
 	)
 	return p
 }

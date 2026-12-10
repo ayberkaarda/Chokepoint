@@ -136,6 +136,7 @@ func TestPruneDropsRemovedRoutes(t *testing.T) {
 	for _, r := range []string{"/a", "/b"} {
 		m.Record(context.Background(), r, 200, time.Millisecond)
 		pm.Rejected(context.Background(), r)
+		pm.FaultInjected(context.Background(), r, "delay")
 	}
 	keep := func(r string) bool { return r == "/a" }
 	m.Prune(keep)
@@ -151,6 +152,12 @@ func TestPruneDropsRemovedRoutes(t *testing.T) {
 	}
 	if _, ok := pm.attrs.Load("/a"); !ok {
 		t.Error("policy metric cache lost /a")
+	}
+	if _, ok := pm.faultAttrs.Load(faultKey{"/b", "delay"}); ok {
+		t.Error("fault metric cache still holds /b")
+	}
+	if _, ok := pm.faultAttrs.Load(faultKey{"/a", "delay"}); !ok {
+		t.Error("fault metric cache lost /a")
 	}
 	var nilM *RequestMetrics
 	nilM.Prune(keep) // must not panic

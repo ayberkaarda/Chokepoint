@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# P5 demo (step 5 of the 60-second demo): start an open-model load ramp
+# against the degrading upstream through the admin API, follow it, and show
+# where p99 latency (measured from the intended send time) crosses the SLO.
+#
+#   scripts/demo-p5.sh             against a running stack (admin :8081)
+#   scripts/demo-p5.sh --compose   start redis, upstream-degrading and the proxy in a
+#                                  throwaway Compose project, run the demo, then
+#                                  remove every container, network and volume of it
+#   scripts/demo-p5.sh --short     a 15 s ramp (CI); the default ramp lasts 40 s
+#
+# Env: ADMIN_URL, CHOKEPOINT_ADMIN_TOKEN, DEMO_PROJECT, REPORT_OUT (file for the
+# final report JSON), RAMP_FROM, RAMP_TO, RAMP_SECONDS, SLO_MS
+# Needs curl; python3 (optional) prints the per-second table.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ADMIN="${ADMIN_URL:-http://localhost:8081}"
+PROJECT="${DEMO_PROJECT:-chokepoint-p5demo}"
+COMPOSE=0
+FROM="${RAMP_FROM:-50}" TO="${RAMP_TO:-800}" SECONDS_RAMP="${RAMP_SECONDS:-40}" SLO_MS="${SLO_MS:-250}"
+for arg in "$@"; do
+  case "$arg" in
+    --compose) COMPOSE=1 ;;
+    --short) FROM="${RAMP_FROM:-100}" TO="${RAMP_TO:-700}" SECONDS_RAMP="${RAMP_SECONDS:-15}" ;;
+    *) echo "unknown argument: $arg" >&2; exit 2 ;;
+  esac
+done
+
+AUTH=()
+if [[ -n "${CHOKEPOINT_ADMIN_TOKEN:-}" ]]; then
+  AUTH=(-H "Authorization: Bearer $CHOKEPOINT_ADMIN_TOKEN")
+fi
+
+if [[ "$COMPOSE" == 1 ]]; then
+  DC=(docker compose -p "$PROJECT" -f "$ROOT/deploy/docker-compose.yml")
+  cleanup() { "${DC[@]}" down -v --remove-orphans >/dev/null 2>&1 || true; }
+  trap cleanup EXIT
+  echo "== starting redis, upstream-degrading and proxy (project $PROJECT)"
+  "${DC[@]}" up -d --build --wait --wait-timeout 300 --no-deps redis upstream-degrading proxy
+fi
+
+admin() { curl -fsS --max-time 15 "${AUTH[@]}" "$@"; }
+# field name: the first number or string value of "name" in JSON on stdin.
+field() { grep -o "\"$1\":[^,}]*" | head -n1 | sed "s/\"$1\"://; s/\"//g"; }
+
+for _ in $(seq 1 60); do
+  curl -fsS -o /dev/null --max-time 2 "$ADMIN/healthz" && break
+  sleep 1
+done
+
+SCENARIO=$(cat <<EOF
+{
+  "name": "degrading ramp ${FROM}->${TO} rps",
+  "path": "/reports",
+  "timeout": "5s",
+  "stages": [
+    {"model": "open", "rate": ${FROM}, "to_rate": ${TO}, "duration": "${SECONDS_RAMP}s"}
+  ],
+  "slo": {"percentile": 99, "latency_ms": ${SLO_MS}}
+}
+EOF
+)
+echo "== 1. POST /loadgen/runs: open-model ramp ${FROM} -> ${TO} req/s over ${SECONDS_RAMP}s on /reports, SLO p99 <= ${SLO_MS} ms"
+START="$(admin -X POST "$ADMIN/loadgen/runs" -H 'Content-Type: application/json' --data "$SCENARIO")"
+ID="$(echo "$START" | field id)"
+[[ -n "$ID" ]] || { echo "FAIL: no run id in $START" >&2; exit 1; }
+echo "   run $ID started"
+
+echo "== 2. follow GET /loadgen/runs/$ID"
+REPORT=""
+for _ in $(seq 1 $((SECONDS_RAMP + 60))); do
+  sleep 1
+  REPORT="$(admin "$ADMIN/loadgen/runs/$ID")"
+  STATUS="$(echo "$REPORT" | field status)"
+  PROGRESS="$(echo "$REPORT" | grep -o '"progress":{[^}]*}')"
+  printf '   %s elapsed=%ss offered=%s/s achieved=%s/s p99=%sms\n' "$STATUS" \
+    "$(echo "$PROGRESS" | field elapsed_s)" "$(echo "$PROGRESS" | field offered_rps)" \
+    "$(echo "$PROGRESS" | field achieved_rps)" "$(echo "$PROGRESS" | field latency_p99_ms)"
+  [[ "$STATUS" == "running" ]] || break
+done
+[[ "$STATUS" == "completed" ]] || { echo "FAIL: run ended as '$STATUS'" >&2; exit 1; }
+if [[ -n "${REPORT_OUT:-}" ]]; then
+  echo "$REPORT" > "$REPORT_OUT"
+fi
+
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import json' >/dev/null 2>&1; then
+  echo "== 3. per-second series (latency from the intended send time; service from the actual send)"
+  echo "$REPORT" | python3 -c '
+import json, sys
+r = json.load(sys.stdin)
+print("   t  offered  achieved  missed  late  err%   p50ms    p99ms  svc_p99ms")
+for p in r["series"]:
+    print("%4d %8d %9.0f %7d %5d %5.1f %7.1f %8.1f %10.1f" % (p["t"], p["offered"], p["achieved_rps"], p["missed"],
+          p["late"], 100 * p["error_rate"], p["latency_ms"]["p50"], p["latency_ms"]["p99"], p["service_ms"]["p99"]))
+s = r["summary"]
+print("   summary: offered %d sent %d missed %d responses %d error_rate %.4f p99 %.1f ms (service p99 %.1f ms)" % (
+      s["offered"], s["sent"], s["missed"], s["responses"], s["error_rate"], s["latency_ms"]["p99"], s["service_ms"]["p99"]))
+'
+fi
+
+SLO="$(echo "$REPORT" | grep -o '"slo":{"percentile":[^}]*"crossed".*')"
+CROSSED="$(echo "$SLO" | field crossed)"
+if [[ "$CROSSED" != "true" ]]; then
+  echo "FAIL: the report shows no SLO crossing" >&2
+  echo "$SLO" >&2
+  exit 1
+fi
+SECOND="$(echo "$SLO" | field second)"
+OFFERED="$(echo "$SLO" | field offered_rps)"
+VALUE="$(echo "$SLO" | field value_ms)"
+LASTOK="$(echo "$SLO" | field last_ok_offered_rps)"
+# The degrading upstream has no steady state above about 400 req/s, so the
+# crossing must come near that rate, not at the start or end of the ramp.
+OFFERED_INT="${OFFERED%%.*}"
+if (( OFFERED_INT < 200 || OFFERED_INT > 600 )); then
+  echo "FAIL: the crossing at ${OFFERED} req/s offered is outside 200-600 req/s" >&2
+  exit 1
+fi
+# Coordinated omission: past the breaking point, latency from the intended
+# send time must exceed the service time from the actual send (sends waited
+# for an in-flight slot). Find the largest gap between the two p99 values
+# over the series.
+GAP="$(echo "$REPORT" | grep -o "\"latency_ms\":{[^}]*},\"service_ms\":{[^}]*}" |
+  sed "s/.*\"latency_ms\":{[^}]*\"p99\":\([0-9.]*\)[^}]*},\"service_ms\":{[^}]*\"p99\":\([0-9.]*\).*/\1 \2/" |
+  awk "BEGIN { m = 0 } { d = \$1 - \$2; if (d > m) m = d } END { printf \"%.0f\", m }")"
+if (( GAP < 100 )); then
+  echo "FAIL: latency p99 never exceeds service-time p99 by 100 ms or more (largest gap ${GAP} ms): queueing is not measured" >&2
+  exit 1
+fi
+echo "ok   p99 crossed ${SLO_MS} ms at second ${SECOND} of the ramp: offered ${OFFERED} req/s, p99 ${VALUE} ms (last second within the SLO: ${LASTOK} req/s); latency p99 exceeded service-time p99 by up to ${GAP} ms after it"

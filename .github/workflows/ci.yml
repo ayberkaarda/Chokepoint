@@ -132,6 +132,10 @@ jobs:
         run: bash scripts/smoke.sh
       - name: capture and replay demo
         run: bash scripts/demo-p4.sh
+      # A 15 s open-model ramp against the degrading upstream; fails unless
+      # the run report shows where p99 crosses the SLO.
+      - name: load ramp demo
+        run: bash scripts/demo-p5.sh --short
       - name: logs on failure
         if: failure()
         run: docker compose -f deploy/docker-compose.yml logs --no-color --tail 200

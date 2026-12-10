@@ -146,6 +146,9 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = resp.Body.Close() }()
 
 	removeHopHeaders(resp.Header)
+	// The fault marker is the proxy's own: an upstream's copy would make its
+	// answer look like an injected fault.
+	resp.Header.Del(FaultHeader)
 	h := w.Header()
 	for k, vs := range resp.Header {
 		h[k] = append(h[k], vs...)
