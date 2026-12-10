@@ -1,5 +1,6 @@
 "use client";
 
+import { NOTE_HEADER, NOTE_MAX_BYTES, decodeNote, encodeNote, noteBytes } from "@/lib/rules/note";
 import { useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Page } from "@/components/shell/page";
@@ -58,10 +59,10 @@ export function RuleEditor() {
         version: doc.version,
         created_at: doc.created_at,
         source: doc.source,
-        note: doc.note,
+        note: decodeNote(doc.note),
         rules: doc.rules ?? { routes: [] },
       });
-      setVersions(v.data.versions);
+      setVersions(v.data.versions.map((x) => ({ ...x, note: decodeNote(x.note) })));
       setLoadError(undefined);
       return doc.version;
     } catch (e) {
@@ -180,12 +181,13 @@ export function RuleEditor() {
 
   const apply = async () => {
     if (!dirty || validation.parsed.value === undefined) return;
+    if (noteBytes(note.trim()) > NOTE_MAX_BYTES) return;
     setBusy("apply");
     setOutcome(undefined);
     try {
       const headers: Record<string, string> = { "If-Match": `"${baseVersion}"` };
       const n = note.trim();
-      if (n) headers["X-Chokepoint-Note"] = n.slice(0, 200);
+      if (n) headers[NOTE_HEADER] = encodeNote(n);
       const { data } = await send<RulesVersion>("PUT", "/rules", validation.parsed.value, headers);
       setDraft(null);
       setBase(undefined);

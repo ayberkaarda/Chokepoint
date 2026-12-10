@@ -1,5 +1,6 @@
 "use client";
 
+import { NOTE_MAX_BYTES, noteBytes } from "@/lib/rules/note";
 import { Button, InspectorHead, Row, SectionTitle } from "@/components/ui/ui";
 import type { RuleSet, RulesVersion } from "@/lib/api/types";
 import { hhmm } from "@/lib/format";
@@ -184,7 +185,9 @@ export function ApplyPanel(p: ApplyPanelProps) {
     p.validation.all.length > 0 ||
     p.validation.server === "pending" ||
     p.validation.server === "skipped" ||
-    p.busy !== null;
+    p.busy !== null ||
+    noteBytes(p.note) > NOTE_MAX_BYTES;
+  const noteUsed = noteBytes(p.note);
   const rows = p.effects.flatMap((e) => e.rows);
 
   return (
@@ -249,11 +252,27 @@ export function ApplyPanel(p: ApplyPanelProps) {
               <input
                 className={s.noteInput}
                 value={p.note}
-                maxLength={200}
                 onChange={(e) => p.onNote(e.target.value)}
                 placeholder="halve the delay on /orders"
+                aria-invalid={noteUsed > NOTE_MAX_BYTES}
+                aria-describedby="note-size"
               />
             </label>
+          )}
+          {p.dirty && (
+            <p
+              id="note-size"
+              className={s.footnote}
+              style={{
+                marginTop: 4,
+                color: noteUsed > NOTE_MAX_BYTES ? "var(--failed)" : undefined,
+              }}
+              role={noteUsed > NOTE_MAX_BYTES ? "alert" : undefined}
+            >
+              {noteUsed > NOTE_MAX_BYTES
+                ? `The note takes ${noteUsed} of ${NOTE_MAX_BYTES} bytes; shorten it to apply.`
+                : `${noteUsed} of ${NOTE_MAX_BYTES} bytes${noteUsed && !/^[\x20-\x7e]*$/.test(p.note.trim()) ? ", sent UTF-8 encoded" : ""}`}
+            </p>
           )}
         </>
       )}

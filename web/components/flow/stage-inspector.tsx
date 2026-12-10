@@ -19,6 +19,7 @@ import { AdminError, routeSegment, send } from "@/lib/api/client";
 import type { FaultRule, RouteSnapshot, RulesVersion } from "@/lib/api/types";
 import { STAGES, type FlowModel, type Lane } from "@/lib/flow/model";
 import { withoutFaults } from "@/lib/flow/pause";
+import { NOTE_HEADER, encodeNote } from "@/lib/rules/note";
 import { clock, ms, msText, pct, rps } from "@/lib/format";
 import type { Selection } from "./flow-canvas";
 import s from "./flow.module.css";
@@ -283,7 +284,7 @@ function FaultInspector({
     try {
       const { data } = await send<RulesVersion>("PUT", "/rules", doc, {
         "If-Match": `"${rules.version}"`,
-        "X-Chokepoint-Note": `pause faults on ${lane.route}`,
+        [NOTE_HEADER]: encodeNote(`pause faults on ${lane.route}`.slice(0, 120)),
       });
       setMessage({
         tone: "ok",
