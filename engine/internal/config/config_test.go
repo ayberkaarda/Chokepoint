@@ -98,6 +98,7 @@ func TestValidateErrors(t *testing.T) {
 		{"bad method", "routes: [{ match: { path_prefix: /, method: [FETCH] }, upstream: http://a:1 }]", `unknown method "FETCH"`},
 		{"missing upstream", "routes: [{ match: { path_prefix: / } }]", "upstream is required"},
 		{"undefined upstream", "upstreams: { a: http://a:1 }\nroutes: [{ match: { path_prefix: / }, upstream: b }]", `upstream "b" is not defined`},
+		{"duplicate route", "routes: [{ match: { path_prefix: /a, method: [GET, POST] }, upstream: http://a:1 }, { match: { path_prefix: /a, method: [POST, GET, GET] }, upstream: http://a:1 }]", "same path_prefix and methods as routes[0]"},
 		{"bad algo", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, rate_limit: { algo: leaky, limit: 1, window: 1s } }]", "rate_limit.algo"},
 		{"zero limit", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, rate_limit: { algo: token_bucket, limit: 0, window: 1s } }]", "rate_limit.limit"},
 		{"zero window", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, rate_limit: { algo: token_bucket, limit: 1 } }]", "rate_limit.window"},

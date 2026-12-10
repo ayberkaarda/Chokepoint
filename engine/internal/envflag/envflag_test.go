@@ -19,3 +19,15 @@ func TestDefaultsAndOverrides(t *testing.T) {
 		t.Error("environment not used")
 	}
 }
+
+func TestIntAndBool(t *testing.T) {
+	t.Setenv("CHOKEPOINT_TEST_INT", "42")
+	t.Setenv("CHOKEPOINT_TEST_BOOL", "true")
+	t.Setenv("CHOKEPOINT_TEST_BAD", "nope")
+	if Int("CHOKEPOINT_TEST_INT", 1) != 42 || Int("CHOKEPOINT_TEST_BAD", 1) != 1 || Int("CHOKEPOINT_TEST_UNSET", 7) != 7 {
+		t.Error("Int")
+	}
+	if !Bool("CHOKEPOINT_TEST_BOOL", false) || !Bool("CHOKEPOINT_TEST_BAD", true) || Bool("CHOKEPOINT_TEST_UNSET", false) {
+		t.Error("Bool")
+	}
+}
