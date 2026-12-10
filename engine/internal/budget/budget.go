@@ -10,10 +10,18 @@
 // retry budget with successful requests only) and retries fall back to the
 // small reserve instead of multiplying the load on a failing upstream.
 //
-// The window is made of one-second slots, so it slides in whole seconds.
-// Invariant: at any moment t, withdrawals granted in the slots of the window
-// ending at t never exceed Ratio × deposits in those slots + MinPerSecond ×
-// Window seconds.
+// The window is made of W one-second slots, so it slides in whole seconds.
+// What is guaranteed, exactly:
+//
+//   - At every granted withdrawal, the withdrawals in the W slots ending
+//     with it (itself included) are at most Ratio × the deposits in those
+//     slots + MinPerSecond × W. This is the check TryWithdraw makes.
+//   - Hence, for any W slots [s, s+W), the withdrawals in them are at most
+//     Ratio × the deposits in the 2W−1 slots [s−W+1, s+W) + MinPerSecond × W:
+//     the last withdrawal of the window was checked against a window that
+//     covers every earlier one. Deposits age out before the withdrawals they
+//     paid for, so a window looked at later can show withdrawals and no
+//     deposits; over a long run the share stays Ratio plus the reserve's.
 package budget
 
 import (

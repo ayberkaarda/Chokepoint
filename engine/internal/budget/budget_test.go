@@ -130,6 +130,52 @@ func TestPropertyNeverExceedsBudget(t *testing.T) {
 				c.advance(time.Duration(rng.IntN(1500)) * time.Millisecond)
 			}
 		}
+		// The any-window bound: withdrawals in any W slots ≤ ratio ×
+		// deposits in the 2W−1 slots ending with them + reserve.
+		if len(log) == 0 {
+			continue
+		}
+		first, last := log[0].sec, log[len(log)-1].sec
+		for s := first - secs; s <= last; s++ {
+			var dep, wd int64
+			for _, e := range log {
+				switch {
+				case !e.deposit && e.sec >= s && e.sec < s+secs:
+					wd++
+				case e.deposit && e.sec > s-secs && e.sec < s+secs:
+					dep++
+				}
+			}
+			if limit := ratio*float64(dep) + float64(int64(minPS)*secs) + epsilon; float64(wd) > limit {
+				t.Fatalf("seed %d: window from %d: %d withdrawals, limit %.3f", seed, s, wd, limit)
+			}
+		}
+	}
+}
+
+// TestLaterWindowCanOutliveDeposits pins the documented limit of the
+// guarantee: deposits age out before the withdrawals they paid for.
+func TestLaterWindowCanOutliveDeposits(t *testing.T) {
+	c := newClock()
+	b := New(0.1, 0, WithClock(c.now))
+	for range 100 {
+		b.Deposit()
+	}
+	c.advance(9 * time.Second)
+	for range 10 {
+		if !b.TryWithdraw() {
+			t.Fatal("withdrawal within the budget refused")
+		}
+	}
+	if b.TryWithdraw() {
+		t.Fatal("11th withdrawal allowed")
+	}
+	c.advance(time.Second)
+	if d, w := b.Balance(); d != 0 || w != 10 {
+		t.Errorf("balance %d, %d: want the deposits gone and the withdrawals still counted", d, w)
+	}
+	if b.TryWithdraw() {
+		t.Error("withdrawal allowed with no deposits in the window")
 	}
 }
 
