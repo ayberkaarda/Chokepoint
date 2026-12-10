@@ -81,9 +81,10 @@ The Go module is `github.com/ayberkaarda/chokepoint/engine`. Binaries live under
 | Package | Responsibility |
 |---|---|
 | `cmd/chokepoint` | Proxy data plane (`:8080`) and admin API (`:8081`) in one process |
-| `cmd/upstream` | Demo upstream with `-mode healthy`, `slow` (lognormal latency), `flaky` (error rate knob) or `degrading` (latency grows with concurrency, giving a visible breaking point) |
+| `cmd/upstream` | Demo upstream with `-mode healthy`, `slow` (lognormal latency), `flaky` (error rate and status knobs), `degrading` (latency grows with concurrency, giving a visible breaking point) or `tail` (a fixed latency with a slow fraction, for hedging experiments) |
 | `internal/proxy` | `http.Server` and a tuned upstream transport; middleware as `func(Handler) Handler`; the forwarding loop itself, with no third-party proxy library and no `httputil.ReverseProxy` on the core path ([ADR-0001](adr/0001-own-forwarding-loop.md)) |
 | `internal/limiter` | `TokenBucket` (lock-free on atomics; per-key buckets in sharded LRUs, at most 65,536 keys) and `SlidingWindowCounter` (Redis Lua script, one round trip, local token bucket fallback with back-off when Redis cannot decide; [ADR-0003](adr/0003-sliding-window-rate-limit.md)) |
+| `internal/budget` | Rolling-window retry budget: withdrawals capped at a ratio of deposits plus a per-second reserve ([ADR-0008](adr/0008-retry-budgets-and-hedging.md)) |
 | `internal/breaker` | Closed / open / half-open state machine with rolling buckets and a half-open probe quota |
 | `internal/policy` | Builds each route's limiter and breaker when the routing table is compiled and provides the limiter (`429`) and breaker (`503`) chain stages |
 | `internal/stats` | Per-route ring of one-second log-linear latency histograms (relative error at most 1/64, no raw samples), merged on read for windows up to 5 minutes; lock-free and allocation-free on the record path |
@@ -112,12 +113,16 @@ routes:
     faults:
       - { type: delay, ms: 300, probability: 0.1 }
       - { type: status, code: 503, probability: 0.02 }
+    retry: { attempts: 3, budget_ratio: 0.1, min_per_second: 5, on: [connect_error, 502, 503, 504], backoff: 25ms }
+    hedge: { after: p95, max_extra: 1, budget_ratio: 0.05 }
 ```
 
 - `match` selects a route by path prefix and methods.
 - `rate_limit` picks the algorithm (`token_bucket` locally or `sliding_window` in Redis), the limit, the window and the key the limit is counted per.
 - `breaker` opens when the error rate over the rolling window crosses `error_rate` after at least `min_requests`, stays open for `open_for`, then lets a quota of probes through half-open.
 - `faults` are applied in order, each with its own probability: `delay` (`ms`, optional `jitter_ms`), `status` (`code`, optional `body`) or `drop`.
+- `retry` resends a failed attempt (up to `attempts` in all, on the conditions in `on`) within a budget of `budget_ratio` × successful requests plus `min_per_second`, over a rolling 10 s window.
+- `hedge` sends one extra copy (`max_extra`) of an idempotent request without a body when no response headers arrived after `after` (a duration or a route latency percentile such as `p95`), within a budget of `budget_ratio` × requests.
 
 The default rules file for the Compose stack is `deploy/chokepoint/rules.yaml`.
 
@@ -147,6 +152,10 @@ The admin API lists entries with a filter (route, method, status, latency above 
 
 A route's `faults` are compiled with the routing table (recompiled on every reload, so a change applies to the next request while an unchanged limiter and breaker carry over) and drawn independently per request, in order. `delay` holds the request for `ms ± jitter_ms` and then forwards it (a client that leaves during the delay ends it at once, recorded as `499`); `status` answers with a code and body without contacting the upstream; `drop` closes the client connection without an answer, recorded as `444` by the statistics and the capture. The first `status` or `drop` that fires ends the evaluation. Injected answers carry `X-Chokepoint-Fault`, which is removed from upstream responses so only the proxy can set it. A drop hijacks and closes the HTTP/1.1 connection; on a connection that cannot be hijacked (HTTP/2, not served today) the handler would be aborted instead, and the drop would reach the breaker but not the statistics or the capture. The fault stage runs after the breaker, so faults look like the upstream's own behaviour to it: injected `5xx` answers and drops count as failures and can open it, while an open breaker answers `503` before any fault runs. Metric: `chokepoint_faults_injected_total{route,type}`. Reference: [API](api.md#faults).
 
+## Retries and hedging
+
+`retry` and `hedge` act inside the forwarding step, so the limiter, breaker, faults, capture and statistics see one request and one response: the limiter charges the client once, the breaker records the final outcome, the capture records the answer the client got with its number of attempts, and latencies are client-observed. Retries are decided on response headers, never after a byte reached the client; upgrades and streamed request bodies (unknown length or above 64 KiB) are never retried or hedged; bodies up to 64 KiB are buffered so they can be resent. Idempotent requests (or requests with an `Idempotency-Key`) are retried on any listed condition, others only after a connect error; hedges are sent only for idempotent requests without a body. Retries and hedges go to another endpoint of the pool when there is one. The retry budget is fed by successful requests only, so when an upstream fails outright retries fall back to the `min_per_second` reserve instead of multiplying its load. A hedge race takes the first non-retryable response headers and cancels the other attempts, each of which releases its own response. `after: p95` follows the route's p95 from the statistics engine over the last 10 s, clamped to [`min_delay`, `max_delay`] and re-read once a second; `max_delay` is used while there are fewer than 50 samples. Budgets carry over a reload when the route and its rule are unchanged. Responses after more than one attempt carry `X-Chokepoint-Attempts`. Metrics: `chokepoint_retries_total{route, reason}`, `chokepoint_hedges_total{route, outcome}` (`won`, `lost`, `cancelled`) and `chokepoint_retry_budget_exhausted_total{route, kind}`. Routes without these rules forward through the unchanged path. Design: [ADR-0008](adr/0008-retry-budgets-and-hedging.md); results: [m7-hedging.md](benchmarks/m7-hedging.md).
+
 ## Load generator
 
 `POST /loadgen/runs` starts a scenario: a path on this proxy, method, headers, body, a list of stages and an optional SLO. Open stages send at a constant, linearly ramped or stepped rate; every send has an intended time fixed in advance, and its latency is measured from that time, so a target that stalls cannot make the generator quietly stop asking (coordinated omission). At most `max_in_flight` requests are outstanding; sends due while all slots are busy wait in a bounded queue and keep their intended time, sends that waited longer than the timeout count as timeouts without being sent, and a full queue counts as missed (an error, with no latency). The HTTP client never retries a request, so dropped connections are reported as errors and the target sees exactly the sends the report counts. Closed stages run a fixed, ramped or stepped number of workers with optional think time. Each second keeps counters and two mergeable histograms (latency from the intended time and service time from the actual send, `stats.Histogram`); stage and run summaries merge them, and the SLO evaluation names the first second (with stage and offered rate) at which the chosen percentile crossed the objective and stayed above it. Runs connect to the data-plane listener of this process whatever the URL says, follow no redirects, refuse dot segments and client-address headers, and other targets need the operator's `CHOKEPOINT_LOADGEN_TARGETS` allowlist; the generator is off unless the admin API has a token or `CHOKEPOINT_LOADGEN=true` is explicit; rates, concurrency, duration, timeout and body are capped, one run is active at a time by default and the last 20 reports are kept in memory. Progress of active runs rides on the `/ws` frames. Design: [ADR-0006](adr/0006-coordinated-omission.md); accuracy against a reference tool: [benchmark](benchmarks/p5-loadgen-accuracy.md); acceptance on the degrading upstream: [benchmark](benchmarks/p5-degrading-ramp.md); reference: [API](api.md#load-runs).
@@ -161,6 +170,7 @@ A route's `faults` are compiled with the routing table (recompiled on every relo
 | Cascading failure | Circuit breaker with half-open probing; fail fast with 503 + `Retry-After` |
 | Honest load numbers | Open-model generator measuring from intended send time (coordinated omission) |
 | Capture leaking secrets | Redaction list, body cap, in-memory by default |
+| Retries amplifying an outage | Retry budget fed by successful requests (ratio plus a small reserve) over a rolling window; hedges capped by their own budget |
 
 ## Out of scope for the core
 
