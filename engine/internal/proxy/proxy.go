@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ayberkaarda/chokepoint/engine/internal/config"
 	"github.com/ayberkaarda/chokepoint/engine/internal/stats"
@@ -45,6 +47,9 @@ const FaultHeader = "X-Chokepoint-Fault"
 // the number of attempts. Forwarding removes it from upstream responses.
 const AttemptsHeader = "X-Chokepoint-Attempts"
 
+// tracerName is the instrumentation scope of the proxy's spans.
+const tracerName = "github.com/ayberkaarda/chokepoint/engine/internal/proxy"
+
 // Default timeouts applied when neither the route nor Options set one.
 const (
 	DefaultUpstreamTimeout = 30 * time.Second
@@ -68,6 +73,8 @@ type Proxy struct {
 	resMet          *telemetry.ResilienceMetrics
 	log             *slog.Logger
 	tracing         bool
+	tracerProvider  trace.TracerProvider
+	tracer          trace.Tracer // nil when tracing is off
 	chain           http.Handler
 	tunnels         tunnels
 	// latencyMu orders hedge latency samples against the forgetting of
@@ -97,10 +104,16 @@ type Options struct {
 	// negative disables (the transport's header ceiling still applies).
 	UpstreamTimeout time.Duration
 	BodyTimeout     time.Duration
-	// Tracing wraps the data plane and the upstream transport in OpenTelemetry
-	// spans. Leave it off when no exporter is configured: the spans would be
-	// dropped anyway and only cost time on the hot path.
+	// Tracing records OpenTelemetry spans: a server span per request
+	// (route, upstream, attempts and outcome as attributes, limiter, breaker,
+	// fault, retry and hedge decisions as events) and a client span per
+	// upstream attempt, whose W3C traceparent is sent to the upstream. Leave
+	// it off when no exporter is configured: nothing is then traced and the
+	// hot path pays nothing for it.
 	Tracing bool
+	// TracerProvider supplies the tracer when Tracing is set; nil uses the
+	// global provider.
+	TracerProvider trace.TracerProvider
 	// Stages plugs policy middleware into the chain.
 	Stages Stages
 	// Policies, when set, builds per-route policy state (Route.Policy) each
@@ -148,7 +161,11 @@ func New(cfg *config.Config, opts Options) *Proxy {
 		p.idle = c
 	}
 	if opts.Tracing {
-		p.transport = otelhttp.NewTransport(opts.Transport)
+		p.tracerProvider = opts.TracerProvider
+		if p.tracerProvider == nil {
+			p.tracerProvider = otel.GetTracerProvider()
+		}
+		p.tracer = p.tracerProvider.Tracer(tracerName)
 	}
 	p.table.Store(compile(cfg, p.fallback, p.defaults, p.policies, nil))
 	p.chain = Chain(http.HandlerFunc(p.forward),
@@ -207,7 +224,10 @@ func (p *Proxy) SetConfig(cfg *config.Config) {
 func (p *Proxy) Handler() http.Handler {
 	var h http.Handler = p
 	if p.tracing {
+		// The server span is renamed after the matched route by observe.
 		h = otelhttp.NewHandler(p, "proxy",
+			otelhttp.WithTracerProvider(p.tracerProvider),
+			otelhttp.WithPropagators(propagator),
 			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return r.Method + " proxy" }))
 	}
 	return drainHandler{Handler: h, p: p}

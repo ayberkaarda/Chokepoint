@@ -48,6 +48,9 @@ type exchange struct {
 	err      error             // why forwarding failed, if it did
 	attempts int               // upstream attempts sent, when retry or hedge rules applied
 	onSwitch func(http.Header) // called with the 101 headers once relayed
+	// Filled by the policy stages for the server span (see trace.go).
+	outcome string   // why the proxy answered itself, when it did
+	faults  []string // kinds of the faults injected
 }
 
 type exchangeKey struct{}
@@ -125,6 +128,7 @@ func (p *Proxy) observe(next http.Handler) http.Handler {
 		if rp := replayFrom(r.Context()); rp != nil {
 			rp.Route = name
 		}
+		finishServerSpan(r, ex, name, code)
 		switch {
 		case p.metrics == nil:
 		case ex.upgraded:
