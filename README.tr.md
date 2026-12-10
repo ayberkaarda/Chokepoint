@@ -231,7 +231,7 @@ Compose kural dosyası upstream'leri konteyner adlarıyla anar ve makine bu adla
 ```sh
 cd engine
 sed 's#//upstream-[a-z]*:#//localhost:#' ../deploy/chokepoint/rules.yaml > "${TMPDIR:-/tmp}/chokepoint-rules.yaml"
-go run ./cmd/chokepoint -config "${TMPDIR:-/tmp}/chokepoint-rules.yaml"   # vekil :8080, yönetim API'si :8081
+go run ./cmd/chokepoint -config "${TMPDIR:-/tmp}/chokepoint-rules.yaml"   # vekil :8080, yönetim API'si 127.0.0.1:8081
 curl -i http://localhost:8080/orders
 ```
 
@@ -254,8 +254,8 @@ Vekil ayarlarını bayraklardan ya da ortamdan okur (`chokepoint -h` tüm bayrak
 
 | Alan | Değişkenler |
 |---|---|
-| Dinleyiciler ve kurallar | `CHOKEPOINT_LISTEN` (`:8080`), `CHOKEPOINT_ADMIN_LISTEN` (`:8081`), `CHOKEPOINT_CONFIG` (`/etc/chokepoint/rules.yaml`, `SIGHUP` ile yeniden okunur), `CHOKEPOINT_FALLBACK_UPSTREAM`, `CHOKEPOINT_UPSTREAM_TIMEOUT`, `CHOKEPOINT_BODY_TIMEOUT`, `CHOKEPOINT_SHUTDOWN_GRACE` |
-| Yönetim API'si | `CHOKEPOINT_ADMIN_TOKEN` (yalnızca ortamdan: `/healthz` dışındaki her uçta bearer token), `CHOKEPOINT_ADMIN_HOSTS` (DNS rebinding'e karşı Host izin listesi), `CHOKEPOINT_ADMIN_ORIGINS`, `CHOKEPOINT_RULES_HISTORY`, `CHOKEPOINT_ADMIN_WS_MAX_CLIENTS` |
+| Dinleyiciler ve kurallar | `CHOKEPOINT_LISTEN` (`:8080`), `CHOKEPOINT_ADMIN_LISTEN` (`127.0.0.1:8081`; başka bir adres token ya da `CHOKEPOINT_ADMIN_INSECURE=true` ister), `CHOKEPOINT_CONFIG` (`/etc/chokepoint/rules.yaml`, `SIGHUP` ile yeniden okunur), `CHOKEPOINT_FALLBACK_UPSTREAM`, `CHOKEPOINT_UPSTREAM_TIMEOUT`, `CHOKEPOINT_BODY_TIMEOUT`, `CHOKEPOINT_SHUTDOWN_GRACE` |
+| Yönetim API'si | `CHOKEPOINT_ADMIN_TOKEN` (yalnızca ortamdan: `/healthz` dışındaki her uçta bearer token), `CHOKEPOINT_ADMIN_INSECURE` (loopback dışı bir adreste token'sız yönetim API'sine izin verir), `CHOKEPOINT_ADMIN_HOSTS` (DNS rebinding'e karşı Host izin listesi), `CHOKEPOINT_ADMIN_ORIGINS`, `CHOKEPOINT_RULES_HISTORY`, `CHOKEPOINT_ADMIN_WS_MAX_CLIENTS` |
 | Redis | `REDIS_ADDR` (boşsa kayan pencereler kopya başına uygulanır), `REDIS_USERNAME`, `REDIS_PASSWORD`, `REDIS_TLS`, `CHOKEPOINT_REDIS_TIMEOUT`, `CHOKEPOINT_REDIS_POOL_SIZE` |
 | Yakalama | `CHOKEPOINT_CAPTURE` (varsayılan kapalı, Compose'da açık), `CHOKEPOINT_CAPTURE_CAPACITY` (1000), `CHOKEPOINT_CAPTURE_BODY_LIMIT` (65536), `CHOKEPOINT_CAPTURE_HEADER_LIMIT` (16384), `CHOKEPOINT_CAPTURE_SQLITE` (kalıcı dosya; Compose'da `-f deploy/docker-compose.capture-sqlite.yml` ekleyin), `CHOKEPOINT_CAPTURE_REDACT`, `CHOKEPOINT_CAPTURE_REDACT_QUERY` |
 | Yük üreteci | `CHOKEPOINT_LOADGEN` (`auto`: yalnızca yönetim token'ı varsa açık; Compose, yönetim portu loopback'te olduğu için `true` yapar), `CHOKEPOINT_LOADGEN_TARGETS`, `CHOKEPOINT_LOADGEN_MAX_RPS` (5000), `_MAX_CONCURRENCY` (1000), `_MAX_DURATION` (10m), `_MAX_RUNS` (1), `_HISTORY` (20) |

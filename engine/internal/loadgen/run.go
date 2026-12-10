@@ -80,18 +80,56 @@ type Run struct {
 	total    tally
 	curPhase int
 	final    *Report // set once the run has ended; the fields above are then released
+
+	pace pacer // spaces the sends of closed stages to Limits.MaxRPS
+}
+
+// pacer hands out send times at least interval apart, so the workers of a
+// closed stage together never send faster than the operator's MaxRPS (open
+// stages are refused above it when the scenario is validated).
+type pacer struct {
+	mu       sync.Mutex
+	interval time.Duration // 0: no pacing
+	next     time.Time
+}
+
+// reset forgets earlier reservations; a phase starts with a fresh schedule.
+func (p *pacer) reset() {
+	p.mu.Lock()
+	p.next = time.Time{}
+	p.mu.Unlock()
+}
+
+// reserve returns the earliest time the caller may send, at or after now.
+func (p *pacer) reserve(now time.Time) time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.interval <= 0 {
+		return now
+	}
+	if p.next.Before(now) {
+		p.next = now
+	}
+	at := p.next
+	p.next = at.Add(p.interval)
+	return at
 }
 
 func newRun(id string, c *compiled, client *http.Client, parent context.Context) *Run {
 	ctx, cancel := context.WithCancel(parent)
 	// Room for the scheduled seconds plus the longest a request may take.
 	n := int((c.total+c.timeout)/time.Second) + 2
+	var interval time.Duration
+	if c.maxRPS > 0 {
+		interval = time.Duration(float64(time.Second) / c.maxRPS)
+	}
 	return &Run{
 		id: id, c: c, client: client, created: time.Now().UTC(),
 		ctx: ctx, cancel: cancel, done: make(chan struct{}),
 		status: StatusRunning,
 		secs:   make([]*second, 0, n),
 		phases: make([]tally, len(c.phases)),
+		pace:   pacer{interval: interval},
 	}
 }
 
@@ -271,6 +309,7 @@ func (r *Run) closed(i int) {
 	var target atomic.Int64
 	var mu sync.Mutex
 	alive := make([]bool, max(ph.conc0, ph.conc1))
+	r.pace.reset()
 	worker := func(w int) {
 		defer wg.Done()
 		defer func() {
@@ -281,6 +320,19 @@ func (r *Run) closed(i int) {
 		think := time.NewTimer(time.Hour)
 		defer think.Stop()
 		for r.ctx.Err() == nil && time.Now().Before(end) && int64(w) < target.Load() {
+			// Wait for a send slot under the run's rate cap; a slot past
+			// the phase end means this worker is done.
+			if at := r.pace.reserve(time.Now()); at.After(time.Now()) {
+				if !at.Before(end) {
+					return
+				}
+				think.Reset(time.Until(at))
+				select {
+				case <-r.ctx.Done():
+					return
+				case <-think.C:
+				}
+			}
 			r.send(i, time.Now())
 			if ph.think > 0 {
 				// Think time never runs past the phase end, so the next phase

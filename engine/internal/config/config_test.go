@@ -199,6 +199,10 @@ func TestValidateErrors(t *testing.T) {
 		{"bad endpoint", "upstreams: { a: { endpoints: [http://ok:1, 'nope'] } }", "upstreams.a"},
 		{"negative timeout", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, timeout: -1s }]", "timeout must not be negative"},
 		{"negative body timeout", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, body_timeout: -1s }]", "body_timeout must not be negative"},
+		{"credentials in upstream url", "upstreams: { a: { url: 'http://svc:hunter2@a:1' } }", "upstreams.a: credentials in upstream URLs are not supported"},
+		{"user in endpoint", "upstreams: { a: { endpoints: [http://ok:1, 'http://token@b:1'] } }", "upstreams.a: credentials in upstream URLs are not supported"},
+		{"credentials in route upstream", "routes: [{ match: { path_prefix: / }, upstream: 'http://u:p@a:1' }]", "routes[0]: upstream: credentials in upstream URLs are not supported"},
+		{"credentials in route upstream with named upstreams", "upstreams: { a: http://a:1 }\nroutes: [{ match: { path_prefix: / }, upstream: 'http://u:p@a:1' }]", "credentials in upstream URLs are not supported"},
 		{"bad duration", "routes: [{ match: { path_prefix: / }, upstream: http://a:1, breaker: { error_rate: 0.5, min_requests: 1, open_for: soon } }]", "decode rules"},
 	}
 	for _, tt := range tests {
@@ -304,5 +308,40 @@ func TestFaultFields(t *testing.T) {
 	fs := cfg.Routes[0].Faults
 	if len(fs) != 3 || fs[0].JitterMs != 100 || fs[1].Body != "nope" || fs[2].Probability != 0.5 {
 		t.Errorf("faults = %+v", fs)
+	}
+}
+
+// User information is refused even in a URL that does not parse, and the
+// refusal never quotes the URL (it would carry the secret into the answer
+// and the log).
+func TestUnparseableUpstreamWithCredentialsNotEchoed(t *testing.T) {
+	for _, doc := range []string{
+		"upstreams: { a: { url: 'http://svc:s3cret@h:1/%zz' } }",
+		"upstreams: { a: { endpoints: ['http://svc:s3 cret@h:1'] } }",
+		"routes: [{ match: { path_prefix: / }, upstream: 'http://svc:s3cret@h:1/%zz' }]",
+		"routes: [{ match: { path_prefix: / }, upstream: 'http://svc:s3 cret@h:1' }]",
+	} {
+		_, err := Parse(strings.NewReader(doc))
+		if err == nil {
+			t.Errorf("%s: accepted", doc)
+			continue
+		}
+		if !strings.Contains(err.Error(), "credentials in upstream URLs are not supported") || strings.Contains(err.Error(), "s3") {
+			t.Errorf("%s: error %q", doc, err)
+		}
+	}
+}
+
+func TestCheckUpstreamURL(t *testing.T) {
+	for _, raw := range []string{"svc:s3cret@h:1", "//svc:s3cret@h:1", "ftp://svc:s3cret@h:1"} {
+		if err := CheckUpstreamURL(raw); err == nil || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%s: %v, want a refusal without the secret", raw, err)
+		}
+	}
+	if err := CheckUpstreamURL("http://svc:s3cret@h:1"); err == nil || strings.Contains(err.Error(), "s3cret") {
+		t.Errorf("credentials: %v", err)
+	}
+	if err := CheckUpstreamURL("http://h:1/base"); err != nil {
+		t.Errorf("plain URL: %v", err)
 	}
 }

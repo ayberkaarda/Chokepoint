@@ -38,10 +38,15 @@ import (
 
 const serviceName = "chokepoint"
 
+// defaultAdminListen keeps the admin API on loopback unless the operator
+// chooses another address (Compose sets ":8081" and publishes it on loopback).
+const defaultAdminListen = "127.0.0.1:8081"
+
 func main() {
 	healthcheck := flag.String("healthcheck", "", "GET this URL, exit 0 on 2xx and 1 otherwise, then quit")
 	listen := flag.String("listen", envflag.String("CHOKEPOINT_LISTEN", ":8080"), "data plane address")
-	adminListen := flag.String("admin-listen", envflag.String("CHOKEPOINT_ADMIN_LISTEN", ":8081"), "admin API address")
+	adminListen := flag.String("admin-listen", envflag.String("CHOKEPOINT_ADMIN_LISTEN", defaultAdminListen), "admin API address; an address other machines can reach needs CHOKEPOINT_ADMIN_TOKEN or -admin-insecure")
+	adminInsecure := flag.Bool("admin-insecure", envflag.Bool("CHOKEPOINT_ADMIN_INSECURE", false), "allow an admin API without CHOKEPOINT_ADMIN_TOKEN on an address other machines can reach (anyone who reaches it can change the rules)")
 	rulesPath := flag.String("config", envflag.String("CHOKEPOINT_CONFIG", "/etc/chokepoint/rules.yaml"), "rules file (YAML or JSON)")
 	fallback := flag.String("fallback-upstream", envflag.String("CHOKEPOINT_FALLBACK_UPSTREAM", ""), "upstream URL for requests no route matches")
 	grace := flag.Duration("shutdown-grace", envflag.Duration("CHOKEPOINT_SHUTDOWN_GRACE", 15*time.Second), "graceful shutdown timeout")
@@ -88,7 +93,7 @@ func main() {
 		username: os.Getenv("REDIS_USERNAME"), password: os.Getenv("REDIS_PASSWORD"),
 	}
 	ac := adminConfig{
-		listen: *adminListen, history: *history, wsClients: *wsClients, origins: splitList(*origins), hosts: splitList(*hosts),
+		listen: *adminListen, insecure: *adminInsecure, history: *history, wsClients: *wsClients, origins: splitList(*origins), hosts: splitList(*hosts),
 		// The token comes from the environment only, never from a flag.
 		token: os.Getenv("CHOKEPOINT_ADMIN_TOKEN"),
 		loadgen: loadgenConfig{
@@ -163,6 +168,7 @@ func newCaptureStore(log *slog.Logger, cc captureConfig) (*capture.Store, error)
 
 type adminConfig struct {
 	listen    string
+	insecure  bool // an open admin API on a non-loopback address was asked for
 	token     string
 	history   int
 	wsClients int
@@ -278,6 +284,9 @@ func newRedis(rc redisConfig) *redis.Client {
 }
 
 func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Duration, opts proxy.Options, rc redisConfig, ac adminConfig, cc captureConfig) error {
+	if err := checkAdminExposure(log, ac.listen, ac.token, ac.insecure); err != nil {
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// Registered before anything else so that an early SIGHUP is queued for
@@ -311,11 +320,8 @@ func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Durati
 
 	var fallbackURL *url.URL
 	if fallback != "" {
-		if fallbackURL, err = url.Parse(fallback); err != nil {
-			return fmt.Errorf("fallback upstream: %w", err)
-		}
-		if (fallbackURL.Scheme != "http" && fallbackURL.Scheme != "https") || fallbackURL.Host == "" {
-			return fmt.Errorf("fallback upstream: want an absolute http(s) URL, got %q", fallback)
+		if fallbackURL, err = parseFallback(fallback); err != nil {
+			return err
 		}
 	}
 
@@ -411,6 +417,46 @@ func run(log *slog.Logger, listen, rulesPath, fallback string, grace time.Durati
 		server.New(listen, p.Handler()),
 		server.New(ac.listen, api),
 	)
+}
+
+// parseFallback checks the fallback upstream like an upstream URL in the
+// rules: an absolute http(s) URL without user information (which the proxy
+// would not send). The error does not quote a URL that carries credentials.
+func parseFallback(raw string) (*url.URL, error) {
+	if err := config.CheckUpstreamURL(raw); err != nil {
+		return nil, fmt.Errorf("fallback upstream: %w", err)
+	}
+	return url.Parse(raw)
+}
+
+// checkAdminExposure refuses an admin API without a token on an address other
+// machines can reach: anyone reaching it could rewrite the rules and send every
+// client's traffic elsewhere (the Host allowlist reads a header the peer
+// writes). Loopback addresses ("127.0.0.0/8", "::1", "localhost") need no
+// token. insecure accepts the open API anyway, with a warning; Compose sets it
+// because it publishes the port on loopback only.
+func checkAdminExposure(log *slog.Logger, addr, token string, insecure bool) error {
+	if token != "" || loopbackAddr(addr) {
+		return nil
+	}
+	if insecure {
+		log.Warn("INSECURE: the admin API has no CHOKEPOINT_ADMIN_TOKEN and listens on an address other machines may reach; anyone who reaches it can change the rules (CHOKEPOINT_ADMIN_INSECURE is set)", "addr", addr)
+		return nil
+	}
+	return fmt.Errorf("admin API on %q has no CHOKEPOINT_ADMIN_TOKEN and is not bound to loopback: set CHOKEPOINT_ADMIN_TOKEN, listen on 127.0.0.1 (CHOKEPOINT_ADMIN_LISTEN=%s), or set CHOKEPOINT_ADMIN_INSECURE=true to run it open", addr, defaultAdminListen)
+}
+
+// loopbackAddr reports whether a listen address binds to loopback only.
+func loopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // reloadOnSignal re-reads the rules file on SIGHUP and applies it as a new

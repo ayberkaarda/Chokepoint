@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -280,8 +281,37 @@ func TestDotSegmentsRefused(t *testing.T) {
 		{"/public/./x", http.StatusBadRequest},
 		{"/public/%2e%2e/admin", http.StatusBadRequest},
 		{"/public/..", http.StatusBadRequest},
-		{"/files/a%2F..%2Fb", http.StatusOK}, // encoded slash: one segment, passed as is
+		{"/files/a%2F..%2Fb", http.StatusBadRequest}, // an encoded slash must not hide a ".." segment
+		{"/search%2f..%2f..%2fpayments", http.StatusBadRequest},
+		{"/x%2f..%2flimited", http.StatusBadRequest},
+		{"/files/a%5C..%5Cb", http.StatusBadRequest},
+		{"/files/%252e%252e/b", http.StatusBadRequest},
+		{"/files/a%252F..%252Fb", http.StatusBadRequest},
+		{"/api/..;/admin", http.StatusBadRequest},
+		{"/api/.;x/admin", http.StatusBadRequest},
+		{"/api/..%3Bx/admin", http.StatusBadRequest},
+		{"/api/..%5C/admin", http.StatusBadRequest},
+		{"/public/..%00/admin", http.StatusBadRequest}, // NUL and other control bytes
+		{"/files/%00", http.StatusBadRequest},
+		{"/files/a%1Fb", http.StatusBadRequest},
+		{"/files/a%7Fb", http.StatusBadRequest},
+		{"/public/..%09/admin", http.StatusBadRequest},
+		{"/public/..%0d/admin", http.StatusBadRequest},
+		{"/files/a%2500b", http.StatusOK},                     // the literal text "%00": control bytes count in the first decoding only
+		{"/public/%c0%ae%c0%ae/admin", http.StatusBadRequest}, // overlong UTF-8
+		{"/files/%c0%af", http.StatusBadRequest},              // overlong "/"
+		{"/files/%e0%80%ae", http.StatusBadRequest},           // overlong "." in three bytes
+		{"/files/%ff", http.StatusOK},                         // legacy, not UTF-8, cannot form a dot
+		{"/caf%E9", http.StatusOK},
+		{"/q/%25E9", http.StatusOK},
+		{"/files/%25c0%25ae", http.StatusOK},           // the text "%c0%ae"
+		{"/public/..%20/admin", http.StatusBadRequest}, // trailing spaces are trimmed by some servers
+		{"/files/%C3%A9t%C3%A9", http.StatusOK},
+		{"/files/a%20b", http.StatusOK},
+		{"/files/a%2Fb", http.StatusOK}, // an encoded slash inside a segment is passed as is
+		{"/files/a%252Fb", http.StatusOK},
 		{"/files/..x/.y", http.StatusOK},
+		{"/files/a;v=1/b", http.StatusOK},
 	} {
 		_, _ = io.WriteString(conn, "GET "+c.path+" HTTP/1.1\r\nHost: x\r\n\r\n")
 		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
@@ -1151,5 +1181,68 @@ func TestUpstreamErrorDoesNotSmuggleTheUpload(t *testing.T) {
 	}
 	if n := smuggled.Load(); n != 0 {
 		t.Errorf("%d smuggled requests reached the upstream", n)
+	}
+}
+
+// The proxy does not tunnel: CONNECT is refused instead of being forwarded to
+// the upstream as an ordinary request.
+func TestConnectRefused(t *testing.T) {
+	hits := make(chan string, 4)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits <- r.Method
+	}))
+	defer up.Close()
+	p := routeProxy(t, up.URL, config.Route{}, Options{})
+	front := httptest.NewServer(p)
+	defer front.Close()
+	for _, target := range []string{"example.com:443", "/x"} {
+		conn, err := net.Dial("tcp", front.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.WriteString(conn, "CONNECT "+target+" HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		_ = conn.Close()
+		if err != nil {
+			t.Fatalf("CONNECT %s: %v", target, err)
+		}
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("CONNECT %s: status %d, want 405", target, resp.StatusCode)
+		}
+	}
+	select {
+	case m := <-hits:
+		t.Errorf("upstream saw a %s request", m)
+	default:
+	}
+}
+
+// stallingReader stands in for net/http's body reader when the read deadline
+// fires: the server cancels the request context first, and only then does the
+// error come back from Read.
+type stallingReader struct {
+	cancel context.CancelFunc
+	delay  time.Duration
+}
+
+func (s stallingReader) Read([]byte) (int, error) {
+	s.cancel()
+	time.Sleep(s.delay)
+	return 0, os.ErrDeadlineExceeded
+}
+
+func (stallingReader) Close() error { return nil }
+
+// A caller that sees the request context cancelled must be able to tell a
+// stalled body from a client that left: settle waits for the read under way.
+func TestSettleWaitsForStalledRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	body := newClientBody(httptest.NewRecorder(), stallingReader{cancel: cancel, delay: 50 * time.Millisecond}, 0, func() {})
+	go func() { _, _ = body.Read(make([]byte, 1)) }()
+	<-ctx.Done()
+	body.settle()
+	if !body.timedOut.Load() {
+		t.Fatal("settle returned before the stalled read recorded its timeout")
 	}
 }

@@ -69,8 +69,7 @@ func TestCaptureRecordsExchange(t *testing.T) {
 	}))
 	defer up.Close()
 	s := newSink()
-	target := strings.Replace(up.URL, "http://", "http://user:secret@", 1)
-	p := routeProxy(t, target, config.Route{}, Options{Stages: Stages{Capture: Capture(s, 1024)}})
+	p := routeProxy(t, up.URL+"/", config.Route{}, Options{Stages: Stages{Capture: Capture(s, 1024)}})
 	front := httptest.NewServer(p.Handler())
 	defer front.Close()
 
@@ -93,9 +92,9 @@ func TestCaptureRecordsExchange(t *testing.T) {
 		t.Errorf("response %d %q", e.Status, e.RespBody)
 	case e.ReqHeader.Get("Content-Type") != "application/json" || e.RespHeader.Get("Content-Type") != "application/json":
 		t.Errorf("headers %v / %v", e.ReqHeader, e.RespHeader)
-	case e.Upstream != up.URL || strings.Contains(e.Upstream, "secret"):
+	case e.Upstream != up.URL:
 		// A literal upstream URL is labelled by scheme and host only.
-		t.Errorf("upstream %q, want %q without user information", e.Upstream, up.URL)
+		t.Errorf("upstream %q, want %q", e.Upstream, up.URL)
 	case e.Duration <= 0 || e.Time.IsZero() || e.Error != "":
 		t.Errorf("duration %s time %s error %q", e.Duration, e.Time, e.Error)
 	}

@@ -229,3 +229,21 @@ func TestReportShowsMissedInErrors(t *testing.T) {
 		t.Errorf("errors %v responses %d rate %v", em, n, rate)
 	}
 }
+
+// MaxRPS caps closed stages too: workers share a pacer at the cap, however
+// many there are and however fast the target answers.
+func TestClosedStageHeldToMaxRPS(t *testing.T) {
+	srv, hits := okServer(t, 0)
+	m := newManager(t, srv, Limits{MaxRPS: 50, MaxConcurrency: 64})
+	rep := runToEnd(t, m, Scenario{Path: "/", Stages: []Stage{
+		{Model: ModelClosed, Concurrency: 64, Duration: dur(2 * time.Second)},
+	}})
+	n := hits.Load()
+	t.Logf("closed stage, 64 workers, 2 s, max_rps=50: %d requests reached the target", n)
+	if n > 110 || n < 60 {
+		t.Fatalf("%d requests in 2 s with max_rps=50, want about 100", n)
+	}
+	if rep.Summary.Sent != n {
+		t.Errorf("report counts %d sends, target saw %d", rep.Summary.Sent, n)
+	}
+}

@@ -257,6 +257,8 @@ func (r *Route) validate(upstreams map[string]Upstream) []error {
 	switch {
 	case r.Upstream == "":
 		errs = append(errs, errors.New("upstream is required"))
+	case len(upstreams[r.Upstream].All()) == 0 && hasUserinfo(r.Upstream):
+		errs = append(errs, fmt.Errorf("upstream: %w", errUpstreamCredentials))
 	case len(upstreams) > 0 && len(upstreams[r.Upstream].All()) == 0 && validateURL(r.Upstream) != nil:
 		errs = append(errs, fmt.Errorf("upstream %q is not defined in upstreams", r.Upstream))
 	}
@@ -412,13 +414,50 @@ func (c *Config) UpstreamEndpoints(name string) ([]string, bool) {
 	return nil, false
 }
 
+// errUpstreamCredentials refuses user information in an upstream URL. The
+// proxy builds each outbound URL from scheme, host and path and never sends
+// it, so accepting it would suggest an authentication that does not happen.
+// The message leaves the URL out so the secret is not echoed or logged.
+var errUpstreamCredentials = errors.New("credentials in upstream URLs are not supported (the proxy would not send them): remove the user:password@ part")
+
+// CheckUpstreamURL reports whether raw is acceptable as an upstream base URL:
+// an absolute http(s) URL with a host and without user information. Errors
+// for a URL with user information never quote it.
+func CheckUpstreamURL(raw string) error { return validateURL(raw) }
+
 func validateURL(raw string) error {
+	if hasUserinfo(raw) {
+		return errUpstreamCredentials
+	}
 	u, err := url.Parse(raw)
-	if err != nil {
-		return err
+	if err == nil && (u.Scheme != "http" && u.Scheme != "https" || u.Host == "") {
+		err = fmt.Errorf("want an absolute http(s) URL, got %q", raw)
 	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("want an absolute http(s) URL, got %q", raw)
+	if err != nil && strings.Contains(raw, "@") {
+		// It may carry credentials in a form no parser reads as such
+		// ("user:pass@host" without a scheme): do not quote it.
+		return errors.New(`want an absolute http(s) URL without user information (the value, which contains "@", is not shown)`)
 	}
-	return nil
+	return err
+}
+
+// hasUserinfo reports whether raw is a URL with user information. A URL that
+// does not parse (a bad escape, a space in the password) is checked by hand:
+// an "@" in the authority, the part after "//" up to the first "/", "?" or
+// "#", counts.
+func hasUserinfo(raw string) bool {
+	if !strings.Contains(raw, "@") {
+		return false
+	}
+	if u, err := url.Parse(raw); err == nil {
+		return u.User != nil
+	}
+	_, rest, ok := strings.Cut(raw, "//")
+	if !ok {
+		return false
+	}
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	return strings.Contains(rest, "@")
 }

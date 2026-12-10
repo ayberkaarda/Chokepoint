@@ -209,6 +209,9 @@ func (p *Proxy) writeResponse(w http.ResponseWriter, r *http.Request, resp *http
 	w.WriteHeader(resp.StatusCode)
 	if err := copyResponse(w, resp); err != nil {
 		ex.setError(err)
+		if r.Context().Err() != nil {
+			body.settle() // a stalled body cancels the context before timedOut is set
+		}
 		var cut cutError
 		switch {
 		// The status is already on its way: observe records the cut and
@@ -252,6 +255,9 @@ func (p *Proxy) cutResponse(r *http.Request, ex *exchange, err error, status int
 
 func (p *Proxy) upstreamError(ctx context.Context, w http.ResponseWriter, r *http.Request, body *clientBody, host string, err error) {
 	exchangeFrom(r.Context()).setError(err)
+	if r.Context().Err() != nil {
+		body.settle() // a stalled body cancels the context before timedOut is set
+	}
 	body.keepsBody(w.Header())
 	// Failures of the client's own body come first: a stalled body also
 	// cancels the request context (the server treats the read deadline as a
@@ -407,6 +413,9 @@ type clientBody struct {
 	failed   atomic.Bool   // any other read error (malformed framing, reset)
 	closed   chan struct{} // closed by Close: the transport is done with the body
 	once     sync.Once
+	// reading is held for the length of every Read, so settle can wait for
+	// a read under way to record how it ended (see settle).
+	reading sync.Mutex
 }
 
 func newClientBody(w http.ResponseWriter, body io.ReadCloser, idle time.Duration, progress func()) *clientBody {
@@ -460,11 +469,44 @@ func (b *clientBody) release(w http.ResponseWriter) {
 	}
 }
 
+// testHookBodyReadError, when set by a test, runs after a read of the
+// client's body failed and before the failure is recorded: it widens the
+// window in which net/http has already cancelled the request context.
+var testHookBodyReadError func()
+
+// settle waits, at most releaseWait, until no read of the body is under
+// way. A stalled read fails inside net/http, which cancels the request
+// context before the error reaches Read and timedOut or failed is set: a
+// caller that sees the context cancelled must settle before telling a
+// stalled or malformed body from a client that left.
+func (b *clientBody) settle() {
+	if b == nil || b.ended.Load() {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		b.reading.Lock()
+		b.reading.Unlock() //nolint:staticcheck // waiting for the read to end is the point
+		close(done)
+	}()
+	t := time.NewTimer(releaseWait)
+	defer t.Stop()
+	select {
+	case <-done:
+	case <-t.C:
+	}
+}
+
 func (b *clientBody) Read(p []byte) (int, error) {
+	b.reading.Lock()
+	defer b.reading.Unlock()
 	if b.ended.Load() {
 		return 0, io.EOF
 	}
 	n, err := b.ReadCloser.Read(p)
+	if err != nil && testHookBodyReadError != nil {
+		testHookBodyReadError()
+	}
 	switch {
 	case err == io.EOF:
 		b.ended.Store(true)

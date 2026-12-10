@@ -384,3 +384,43 @@ func TestNoLatencyRecordedForRemovedRoute(t *testing.T) {
 		}
 	}
 }
+
+// An Idempotency-Key named in Connection is hop-by-hop and never reaches the
+// upstream, so it does not make a POST retryable: the upstream must see the
+// POST once. A key that is forwarded still allows the retry.
+func TestIdempotencyKeyInConnectionNotRetried(t *testing.T) {
+	keys := make(chan string, 8)
+	up := countedUpstream(t, func(_ int64, w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		keys <- r.Header.Get("Idempotency-Key") + "|" + r.Header.Get("X-Idempotency-Key")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	rule := config.Route{Retry: &config.Retry{Attempts: 3, BudgetRatio: 1, MinPerSecond: 100, On: []string{"connect_error", "503"}, Backoff: time.Millisecond}}
+	p, _ := resProxy(t, []string{up.URL}, rule, Options{})
+	front := httptest.NewServer(p.Handler())
+	defer front.Close()
+	for _, c := range []struct {
+		name, key, connection string
+		want                  int64
+	}{
+		{"stripped", "Idempotency-Key", "Idempotency-Key", 1},
+		{"stripped x-key", "X-Idempotency-Key", "keep-alive, x-idempotency-key", 1},
+		{"forwarded", "Idempotency-Key", "", 3},
+	} {
+		up.hits.Store(0)
+		req, _ := http.NewRequest(http.MethodPost, front.URL+"/redeem", strings.NewReader("code"))
+		req.Header.Set(c.key, "k1")
+		if c.connection != "" {
+			req.Header.Set("Connection", c.connection)
+		}
+		resp, _ := do(t, front.Client(), req)
+		if resp.StatusCode != http.StatusServiceUnavailable || up.hits.Load() != c.want {
+			t.Errorf("%s: status %d after %d upstream requests, want 503 after %d", c.name, resp.StatusCode, up.hits.Load(), c.want)
+		}
+		for n := up.hits.Load(); n > 0; n-- {
+			if k := <-keys; c.connection != "" && k != "|" {
+				t.Errorf("%s: upstream saw key %q", c.name, k)
+			}
+		}
+	}
+}

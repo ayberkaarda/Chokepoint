@@ -1,6 +1,6 @@
 # Admin API
 
-The proxy serves its control plane on the admin address (`CHOKEPOINT_ADMIN_LISTEN`, default `:8081`). The Compose stack publishes it on `127.0.0.1:8081` only, so it is reachable from the host and from other containers on the Compose network (the dashboard calls it server-side through `CHOKEPOINT_ADMIN_URL`), never from other machines. Design and trade-offs: [ADR-0004](adr/0004-versioned-rules-hot-reload.md).
+The proxy serves its control plane on the admin address (`CHOKEPOINT_ADMIN_LISTEN`, default `127.0.0.1:8081`). The Compose stack listens on `:8081` inside the container and publishes it on `127.0.0.1:8081` only, so it is reachable from the host and from other containers on the Compose network (the dashboard calls it server-side through `CHOKEPOINT_ADMIN_URL`), never from other machines. Design and trade-offs: [ADR-0004](adr/0004-versioned-rules-hot-reload.md).
 
 ## Conventions
 
@@ -19,7 +19,7 @@ The proxy serves its control plane on the admin address (`CHOKEPOINT_ADMIN_LISTE
 
 ### Authentication
 
-When `CHOKEPOINT_ADMIN_TOKEN` is set, every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`, reads included; the token is compared in constant time. A missing or wrong token gets `401` with `WWW-Authenticate: Bearer realm="chokepoint-admin"`. Without the variable the proxy logs a warning at start-up and the API is open to anyone who can reach the admin address, which is why Compose binds it to loopback (the Host check below still applies). The token is read from the environment only, never from a flag. Compose passes the same variable to the dashboard.
+When `CHOKEPOINT_ADMIN_TOKEN` is set, every endpoint except `GET /healthz` requires `Authorization: Bearer <token>`, reads included; the token is compared in constant time. A missing or wrong token gets `401` with `WWW-Authenticate: Bearer realm="chokepoint-admin"`. Without the variable the API is open to anyone who can reach the admin address (the Host check below still applies). On a loopback address (`127.0.0.0/8`, `::1`, `localhost`) the proxy then logs a warning at start-up; on any other address (such as `:8081` or `0.0.0.0:8081`) it refuses to start unless `CHOKEPOINT_ADMIN_INSECURE=true` (or `-admin-insecure`) is set, which it logs as an `INSECURE` warning. Compose sets that opt-in because it publishes the admin port on loopback only. The token is read from the environment only, never from a flag. Compose passes the same variable to the dashboard.
 
 ### Host names
 
@@ -31,7 +31,7 @@ State-changing endpoints and `/ws` refuse requests whose `Origin` header names a
 
 ### Credentials in upstream URLs
 
-Rules may carry credentials in upstream URLs (`http://user:pass@host`). The API never returns them: in every rules document it serves, the user information is replaced by `xxxxx` (`http://xxxxx@host`). The rules in force keep the real values. A document read from the API can be sent back unchanged: on `PUT /rules` (and `POST /rules/validate`) a URL whose user information is exactly `xxxxx` gets the real credentials of the base version restored, from the upstream of the same name (or, for a route's literal upstream URL, from the routes) with the same redacted URL. A placeholder that matches no stored URL (a new upstream, a changed host) is refused with `400`; send the real credentials then.
+Upstream URLs must not carry user information (`http://user:pass@host`): the proxy does not send it, so a rule set with such a URL (in `upstreams`, `endpoints` or a route's literal `upstream`) is refused with `422` and the problem `credentials in upstream URLs are not supported`, without the URL itself. The rules file is checked the same way at start-up and on `SIGHUP`, and so is `CHOKEPOINT_FALLBACK_UPSTREAM` (the proxy refuses to start); a URL that does not parse is still recognised as carrying credentials when its authority holds an `@`. Credentials an upstream needs come from the client's own headers, which are forwarded unchanged.
 
 ### Versions and optimistic concurrency
 
@@ -105,7 +105,7 @@ curl -X PUT localhost:8081/rules \
 | Status | Meaning |
 |---|---|
 | `200` | Applied; the body is the new version (as `GET /rules`), `ETag` its number |
-| `400` | The body does not decode as YAML or JSON, has no `routes` field, carries a credential placeholder that matches no stored URL, or `If-Match` / `base_version` is malformed |
+| `400` | The body does not decode as YAML or JSON, has no `routes` field, or `If-Match` / `base_version` is malformed |
 | `409` | The base version is not current; `ETag` names the current one |
 | `413` | Body larger than 256 KiB |
 | `422` | The rules decode but are invalid; `details` lists every problem |
@@ -345,7 +345,7 @@ hedge:
   max_delay: 1s             # max_delay is also used while the route has fewer than 50 samples
 ```
 
-- **What is retried.** An attempt is retryable when it failed to connect (`connect_error`) or its status is listed in `on`; a failed exchange counts as the status the proxy would answer with (`502`, or `504` when the route `timeout` expired, which applies per attempt). Requests with an idempotent method (GET, HEAD, OPTIONS, TRACE, PUT, DELETE) or an `Idempotency-Key` / `X-Idempotency-Key` header are retried on every listed condition; other requests only after `connect_error`. Request bodies of known length up to 64 KiB are read in full before the first attempt and resent; larger or chunked bodies, bodies sent with `Expect: 100-continue` (the upstream must still be able to refuse them before the upload), bodies that do not fit in the proxy-wide 32 MiB replay buffer budget, and upgrade requests are forwarded once, never retried or hedged. A retry is never sent after response bytes reached the client. Retries go to another endpoint of the upstream when there is one.
+- **What is retried.** An attempt is retryable when it failed to connect (`connect_error`) or its status is listed in `on`; a failed exchange counts as the status the proxy would answer with (`502`, or `504` when the route `timeout` expired, which applies per attempt). Requests with an idempotent method (GET, HEAD, OPTIONS, TRACE, PUT, DELETE) or an `Idempotency-Key` / `X-Idempotency-Key` header that reaches the upstream (a key named in `Connection` is hop-by-hop, removed before forwarding, and does not count) are retried on every listed condition; other requests only after `connect_error`. Request bodies of known length up to 64 KiB are read in full before the first attempt and resent; larger or chunked bodies, bodies sent with `Expect: 100-continue` (the upstream must still be able to refuse them before the upload), bodies that do not fit in the proxy-wide 32 MiB replay buffer budget, and upgrade requests are forwarded once, never retried or hedged. A retry is never sent after response bytes reached the client. Retries go to another endpoint of the upstream when there is one.
 - **Budget.** Every request that ends with a non-5xx answer deposits `budget_ratio` of a token; each retry takes one. A retry the budget refuses is not sent and the client gets the failed answer. When an upstream fails completely only the `min_per_second` reserve is left, so it is not flooded with retries. Guarantee: at every granted retry, the retries of the trailing 10 s are at most `budget_ratio` × the successful requests of those 10 s + `min_per_second` × 10 (any 10 s window: the successful requests of the 19 s ending with it).
 - **What is hedged.** Safe requests (GET, HEAD, OPTIONS) without a body, in the first attempt round only (a retry is never hedged, so a request costs at most `attempts` + `max_extra` upstream requests). DELETE and PUT are not hedged: the first answer wins, and a hedged DELETE could return the second copy's `404` after the first copy deleted. If no response headers arrived after the delay and the hedge budget (fed by every hedgeable request) allows it, a copy goes to another endpoint. The first response headers that are not retryable win; the other attempts are cancelled. A retryable answer waits for the copies still in flight. A percentile delay follows the route's upstream answers only (time to response headers), not requests answered by the limiter, the breaker or a fault.
 - **One request to the rest of the chain.** Rate limits, the breaker, faults, captures and statistics see the client's request once and the answer it got: the breaker counts the final outcome, latencies are what the client waited, and a capture entry records `attempts`.
@@ -389,7 +389,7 @@ The body is a scenario (JSON, at most 256 KiB, unknown fields refused):
 - **Open model and coordinated omission.** Every open-model send has an intended time fixed by the rate profile, and its latency is measured from that time; the time from the actual send is reported as service time. At most `max_in_flight` requests are outstanding (default and maximum `CHOKEPOINT_LOADGEN_MAX_CONCURRENCY`); a send due while all are busy waits in a queue of 10,000 and keeps its intended time. A send that waited longer than `timeout` is not sent and counts as a timeout (`expired`); one that finds the queue full counts as `missed`; one that left more than 10 ms after its intended time counts as `late`.
 - `timeout` bounds each request from its send (default 10 s, at most 60 s).
 - `slo` (optional): `percentile` from 50 to 99.99 (default 99), `latency_ms` > 0, `sustain_s` from 1 to 60 (default 2).
-- **Limits:** `CHOKEPOINT_LOADGEN_MAX_RPS` (default 5000) caps every rate, `CHOKEPOINT_LOADGEN_MAX_CONCURRENCY` (1000) workers and `max_in_flight`, `CHOKEPOINT_LOADGEN_MAX_DURATION` (10m, at most 1h: a larger value is refused at startup) each stage and the sum of the stages; `CHOKEPOINT_LOADGEN_MAX_RUNS` (1) runs may be active at once, and the newest `CHOKEPOINT_LOADGEN_HISTORY` (20) finished reports are kept in memory (not persisted).
+- **Limits:** `CHOKEPOINT_LOADGEN_MAX_RPS` (default 5000) caps every rate: an open stage above it is refused, and the workers of a closed stage share send slots spaced to it, so a closed stage never sends faster whatever its concurrency and the target's speed; `CHOKEPOINT_LOADGEN_MAX_CONCURRENCY` (1000) workers and `max_in_flight`, `CHOKEPOINT_LOADGEN_MAX_DURATION` (10m, at most 1h: a larger value is refused at startup) each stage and the sum of the stages; `CHOKEPOINT_LOADGEN_MAX_RUNS` (1) runs may be active at once, and the newest `CHOKEPOINT_LOADGEN_HISTORY` (20) finished reports are kept in memory (not persisted).
 
 | Status | Meaning |
 |---|---|

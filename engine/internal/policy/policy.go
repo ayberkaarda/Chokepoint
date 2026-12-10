@@ -106,6 +106,7 @@ type Route struct {
 	key        func(*http.Request) string
 	breaker    *breaker.Breaker
 	breakerCfg config.Breaker
+	bodyBudget *proxy.BodyBudget // read-ahead of probe bodies (see guard)
 	faults     *faults.Set
 }
 
@@ -142,9 +143,9 @@ func (b *Builder) Build(rt, prev *proxy.Route) any {
 	if bc := rule.Breaker; bc != nil {
 		st.breakerCfg = *bc
 		if old != nil && old.breaker != nil && old.breakerCfg == *bc {
-			st.breaker = old.breaker
+			st.breaker, st.bodyBudget = old.breaker, old.bodyBudget
 		} else {
-			st.breaker = b.newBreaker(rt.Name, *bc)
+			st.breaker, st.bodyBudget = b.newBreaker(rt.Name, *bc), proxy.NewBodyBudget(0)
 		}
 		b.live.Store(rt.ID(), liveBreaker{name: rt.Name, br: st.breaker})
 	} else {
@@ -343,7 +344,40 @@ func (b *Builder) guard(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		done, ok := st.breaker.Allow()
+		// A half-open probe should be a request whose outcome its client
+		// cannot delay: one without a body, or whose body (of known length up
+		// to proxy.MaxReplayBody, within the route's read-ahead budget) has
+		// been read here first. A client that trickles its upload then waits
+		// outside the probe slots instead of holding them. A request whose
+		// body streams is a probe only as a last resort (no eligible probe
+		// for open_for), one at a time and with a deadline (AllowStreamed),
+		// so a route that only receives such uploads still recovers.
+		var (
+			done func(breaker.Outcome)
+			ok   bool
+		)
+		if !st.breaker.WantsProbe() {
+			// Closed: the body streams as usual. Open: refused below without
+			// reading anything.
+			done, ok = st.breaker.AllowProbe(r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0)
+		} else {
+			var release func()
+			var bs proxy.BodyState
+			r, release, bs = proxy.BufferBody(w, r, st.bodyBudget)
+			defer release()
+			switch bs {
+			case proxy.BodyFailed:
+				return
+			case proxy.BodyStreamed:
+				var hold time.Duration
+				if rt := proxy.RouteFrom(r.Context()); rt != nil {
+					hold = rt.Timeout
+				}
+				done, ok = st.breaker.AllowStreamed(hold)
+			default:
+				done, ok = st.breaker.AllowProbe(true)
+			}
+		}
 		if !ok {
 			proxy.SetOutcome(r.Context(), proxy.OutcomeBreakerOpen)
 			proxy.SpanEvent(r.Context(), "breaker.rejected", attribute.String("state", st.breaker.State().String()))

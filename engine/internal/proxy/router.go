@@ -188,23 +188,131 @@ func (t *Table) Match(method, path string) *Route {
 	return t.fallback
 }
 
-// hasDotSegment reports whether the escaped path contains a "." or ".."
-// segment, including percent-encoded ones such as "%2e%2e". Such paths are
+// maxUnescapeDepth bounds how many layers of percent-encoding invalidPath
+// peels off a segment ("%25252e" is three layers over ".").
+const maxUnescapeDepth = 4
+
+// invalidPath reports whether the escaped path has a "." or ".." segment as
+// any upstream might read it, or bytes upstreams disagree on. Such paths are
 // refused rather than cleaned: an upstream may resolve "/public/../admin" to
-// "/admin" while the proxy applied the /public route's policies. Segments are
-// split on literal slashes only, so an encoded slash (%2F) never creates one.
-func hasDotSegment(escapedPath string) bool {
-	for rest := escapedPath; rest != ""; {
-		var seg string
-		seg, rest, _ = strings.Cut(rest, "/")
-		if strings.Contains(seg, "%") {
-			if u, err := url.PathUnescape(seg); err == nil {
-				seg = u
+// "/admin" while the proxy applied the /public route's policies.
+//
+// The path is split on literal slashes, and each segment is checked as is and
+// after each of up to maxUnescapeDepth rounds of percent-decoding (so "%2e%2e",
+// "%252e%252e" and deeper forms count).
+//   - In the form the upstream sees (as sent and decoded once), a control
+//     byte (0x00-0x1F, 0x7F, such as an encoded NUL, tab or CR) or an
+//     overlong UTF-8 sequence (such as "%c0%ae" for ".") refuses the path:
+//     servers cut at NUL, trim white space or decode overlong sequences to
+//     ASCII differently. Deeper forms are not checked for these bytes: they
+//     are the literal text the client meant ("/q/%2500" is the text "%00").
+//     Other bytes that are not UTF-8 (a legacy encoding such as "/caf%E9")
+//     are allowed: they cannot form a dot or a separator.
+//   - In every form the segment is split again on "/" and "\" (decoded "%2F", "%5C", or a
+//     literal backslash), each part is cut at its first ";" (a path
+//     parameter, as in "..;x") and trailing spaces are trimmed; a part equal
+//     to "." or ".." refuses the path.
+//
+// An encoded slash inside a segment that forms no dot segment ("/files/a%2Fb")
+// is allowed and passed on unchanged. A segment that carries an encoded
+// relative path or URL with a dot segment ("/files/.%2Fsrc", "a%2F..%2Fb") is
+// refused on purpose, although a strict upstream would read it as one
+// segment.
+func invalidPath(escapedPath string) bool {
+	for _, seg := range strings.Split(escapedPath, "/") {
+		for depth := 0; ; depth++ {
+			if (depth <= 1 && badBytes(seg)) || hasDotPart(seg) {
+				return true
 			}
+			if depth == maxUnescapeDepth {
+				break
+			}
+			dec, changed := unescapeLenient(seg)
+			if !changed {
+				break
+			}
+			seg = dec
 		}
-		if seg == "." || seg == ".." {
+	}
+	return false
+}
+
+// hasDotPart reports whether one segment, split on "/" and "\" and with path
+// parameters cut off, has a "." or ".." part.
+func hasDotPart(seg string) bool {
+	for _, part := range strings.FieldsFunc(seg, func(r rune) bool { return r == '/' || r == '\\' }) {
+		part, _, _ = strings.Cut(part, ";")
+		part = strings.TrimRight(part, " ")
+		if part == "." || part == ".." {
 			return true
 		}
 	}
 	return false
+}
+
+// badBytes reports whether s has a control byte or an overlong UTF-8 sequence.
+func badBytes(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == 0x7f {
+			return true
+		}
+		if i+1 < len(s) && overlongStart(c, s[i+1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// overlongStart reports whether c followed by next starts an overlong UTF-8
+// sequence: a two-byte form of an ASCII character (lead 0xC0 or 0xC1), or a
+// three- or four-byte form of a shorter one (0xE0 then below 0xA0, 0xF0 then
+// below 0x90), the forms a lenient decoder can turn into "." or "/".
+func overlongStart(c, next byte) bool {
+	cont := next >= 0x80 && next <= 0xBF
+	switch c {
+	case 0xC0, 0xC1:
+		return cont
+	case 0xE0:
+		return cont && next < 0xA0
+	case 0xF0:
+		return cont && next < 0x90
+	}
+	return false
+}
+
+// unescapeLenient decodes every valid %XX sequence in s and leaves invalid
+// ones as they are, the way a lenient upstream would. It reports whether
+// anything was decoded.
+func unescapeLenient(s string) (string, bool) {
+	if !strings.Contains(s, "%") {
+		return s, false
+	}
+	var b strings.Builder
+	changed := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) && isHex(s[i+1]) && isHex(s[i+2]) {
+			b.WriteByte(unhex(s[i+1])<<4 | unhex(s[i+2]))
+			i += 2
+			changed = true
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String(), changed
+}
+
+func isHex(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
+}
+
+func unhex(c byte) byte {
+	switch {
+	case c <= '9':
+		return c - '0'
+	case c <= 'F':
+		return c - 'A' + 10
+	default:
+		return c - 'a' + 10
+	}
 }

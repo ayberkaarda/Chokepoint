@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -161,4 +166,44 @@ func TestPruneDropsRemovedRoutes(t *testing.T) {
 	}
 	var nilM *RequestMetrics
 	nilM.Prune(keep) // must not panic
+}
+
+// The tracer provider Setup builds caps every span attribute value and the
+// number of attributes, events and event attributes, whatever its callers set.
+func TestTracerProviderLimitsSpanSize(t *testing.T) {
+	exp := tracetest.NewInMemoryExporter()
+	tp := newTracerProvider(sdktrace.WithSyncer(exp))
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+	big := strings.Repeat("A", 1<<20)
+	_, span := tp.Tracer("t").Start(context.Background(), "s")
+	for i := range 200 {
+		span.SetAttributes(attribute.String(fmt.Sprintf("a%d", i), big))
+		// Event attribute values are not shortened by the SDK: callers keep
+		// them short (the proxy cuts error messages itself).
+		short := strings.Repeat("e", MaxSpanAttrLen)
+		span.AddEvent("e", trace.WithAttributes(
+			attribute.String("x1", short), attribute.String("x2", short), attribute.String("x3", short),
+			attribute.String("x4", short), attribute.String("x5", short)))
+	}
+	span.End()
+	spans := exp.GetSpans()
+	if len(spans) != 1 {
+		t.Fatalf("exported %d spans", len(spans))
+	}
+	size := 0
+	for _, kv := range spans[0].Attributes {
+		size += len(kv.Value.String())
+	}
+	for _, e := range spans[0].Events {
+		for _, kv := range e.Attributes {
+			size += len(kv.Value.String())
+		}
+	}
+	t.Logf("retained attribute bytes of one span: %d (%d attributes, %d events)", size, len(spans[0].Attributes), len(spans[0].Events))
+	if size > MaxSpanBytes {
+		t.Fatalf("a span holds %d attribute bytes, want at most %d", size, MaxSpanBytes)
+	}
+	if MaxExportBatchSize*MaxSpanBytes > CollectorRequestLimit {
+		t.Fatalf("a full batch may hold %d bytes, over the collector's %d", MaxExportBatchSize*MaxSpanBytes, CollectorRequestLimit)
+	}
 }

@@ -41,7 +41,7 @@ func (a *API) doc(v *rules.Version, withRules bool) (versionDoc, error) {
 		Routes: len(v.Rules.Routes), Current: v.Number == a.store.Current().Number,
 	}
 	if withRules {
-		raw, err := yaml.Marshal(redacted(v.Rules))
+		raw, err := yaml.Marshal(v.Rules)
 		if err != nil {
 			return d, err
 		}
@@ -61,7 +61,7 @@ func etag(n int) string { return `"` + strconv.Itoa(n) + `"` }
 func (a *API) writeVersion(w http.ResponseWriter, r *http.Request, v *rules.Version) {
 	w.Header().Set("ETag", etag(v.Number))
 	if r.URL.Query().Get("format") == "yaml" {
-		raw, err := yaml.Marshal(redacted(v.Rules))
+		raw, err := yaml.Marshal(v.Rules)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "encode rules", err.Error())
 			return
@@ -125,14 +125,6 @@ func (a *API) putRules(w http.ResponseWriter, r *http.Request) {
 			`name the version these rules are based on: If-Match: "<version>" or a base_version field`)
 		return
 	}
-	// Credentials the API served redacted come back as the placeholder: put
-	// the real ones of the base version back. A stale base fails in Apply.
-	if prev, err := a.store.Get(*base); err == nil {
-		if err := restoreCredentials(cfg, prev.Rules); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
 	note, err := noteFrom(r)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -155,10 +147,6 @@ func (a *API) validateRules(w http.ResponseWriter, r *http.Request) {
 	}
 	cfg, _, ok := a.parseRules(w, body)
 	if !ok {
-		return
-	}
-	if err := restoreCredentials(cfg, a.store.Current().Rules); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -338,121 +326,4 @@ func ifMatch(r *http.Request) (*int, error) {
 		return nil, fmt.Errorf("If-Match must name one version as a strong entity tag, such as %s", etag(1))
 	}
 	return &n, nil
-}
-
-// redacted returns a copy of cfg whose upstream URLs carry no credentials:
-// any userinfo (user name and password) is replaced by "xxxxx", so
-// credentials embedded in upstream URLs never leave the proxy. A document
-// read from the API and sent back must have them filled in again.
-func redacted(cfg *config.Config) *config.Config {
-	c := *cfg
-	if cfg.Upstreams != nil {
-		c.Upstreams = make(map[string]config.Upstream, len(cfg.Upstreams))
-		for name, up := range cfg.Upstreams {
-			out := config.Upstream{URL: redactURL(up.URL)}
-			if up.Endpoints != nil {
-				out.Endpoints = make([]string, len(up.Endpoints))
-				for i, e := range up.Endpoints {
-					out.Endpoints[i] = redactURL(e)
-				}
-			}
-			c.Upstreams[name] = out
-		}
-	}
-	c.Routes = make([]config.Route, len(cfg.Routes))
-	for i, rt := range cfg.Routes {
-		rt.Upstream = redactURL(rt.Upstream)
-		c.Routes[i] = rt
-	}
-	return &c
-}
-
-func redactURL(raw string) string {
-	if !strings.Contains(raw, "@") {
-		return raw
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.User == nil {
-		return raw
-	}
-	u.User = url.User(redactedUser)
-	return u.String()
-}
-
-// redactedUser replaces the user information of upstream URLs in output.
-const redactedUser = "xxxxx"
-
-// hasPlaceholder reports whether raw is a URL whose user information is the
-// redaction placeholder.
-func hasPlaceholder(raw string) bool {
-	if !strings.Contains(raw, redactedUser+"@") {
-		return false
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.User == nil {
-		return false
-	}
-	_, hasPass := u.User.Password()
-	return u.User.Username() == redactedUser && !hasPass
-}
-
-// restoreCredentials replaces URLs that carry the redaction placeholder with
-// the real URLs of prev: an upstream's URL or endpoint with the same
-// redacted form in the upstream of the same name, a route's literal upstream
-// URL with the same redacted form in any route. A placeholder with nothing
-// (or more than one candidate) to restore is an error, so the placeholder is
-// never applied as a credential.
-func restoreCredentials(cfg, prev *config.Config) error {
-	lookup := func(candidates []string, raw string) (string, error) {
-		found := ""
-		for _, c := range candidates {
-			if redactURL(c) == raw && c != raw {
-				if found != "" && found != c {
-					return "", fmt.Errorf("upstream URL %s: the redacted credentials match more than one stored URL; send the real credentials", raw)
-				}
-				found = c
-			}
-		}
-		if found == "" {
-			return "", fmt.Errorf("upstream URL %s: carries the redacted placeholder %q but no stored URL matches it; send the real credentials", raw, redactedUser+"@")
-		}
-		return found, nil
-	}
-	for name, up := range cfg.Upstreams {
-		stored := prev.Upstreams[name].All()
-		changed := false
-		if hasPlaceholder(up.URL) {
-			real, err := lookup(stored, up.URL)
-			if err != nil {
-				return fmt.Errorf("upstreams.%s: %w", name, err)
-			}
-			up.URL, changed = real, true
-		}
-		for i, e := range up.Endpoints {
-			if hasPlaceholder(e) {
-				real, err := lookup(stored, e)
-				if err != nil {
-					return fmt.Errorf("upstreams.%s: %w", name, err)
-				}
-				up.Endpoints[i], changed = real, true // cfg is a fresh decode: ours to change
-			}
-		}
-		if changed {
-			cfg.Upstreams[name] = up
-		}
-	}
-	var literals []string
-	for _, rt := range prev.Routes {
-		literals = append(literals, rt.Upstream)
-	}
-	for i := range cfg.Routes {
-		if hasPlaceholder(cfg.Routes[i].Upstream) {
-			real, err := lookup(literals, cfg.Routes[i].Upstream)
-			if err != nil {
-				return fmt.Errorf("routes[%d]: %w", i, err)
-			}
-			cfg.Routes[i].Upstream = real
-		}
-	}
-	return nil
 }

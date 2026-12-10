@@ -181,3 +181,35 @@ func TestPoliciesBuildAndRetire(t *testing.T) {
 		t.Fatalf("retired %v, want [/b]", pol.retired)
 	}
 }
+
+func TestHasDotSegment(t *testing.T) {
+	for _, c := range []struct {
+		path string
+		want bool
+	}{
+		{"/a/../b", true},
+		{"/a/./b", true},
+		{"/a/%2e%2E/b", true},
+		{"/a%2f..%2fb", true},
+		{"/a%2F..", true},
+		{"/a%5c..%5cb", true},
+		{`/a\..\b`, true},
+		{"/a/..;/b", true},
+		{"/a/..;x=1/b", true},
+		{"/a/..%3b/b", true},
+		{"/a/%252e%252e/b", true},
+		{"/a%252f..%252fb", true},
+		{"/a/%25252e%25252e/b", true},
+		{"/", false},
+		{"/a/b", false},
+		{"/a%2Fb", false},
+		{"/a%252Fb", false},
+		{"/a/..x/.y/...", false},
+		{"/a;v=1/b", false},
+		{"/a/%zz", false},
+	} {
+		if got := invalidPath(c.path); got != c.want {
+			t.Errorf("invalidPath(%q) = %v, want %v", c.path, got, c.want)
+		}
+	}
+}

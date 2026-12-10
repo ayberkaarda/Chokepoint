@@ -135,7 +135,25 @@ type Breaker struct {
 	inflight int       // half-open probes admitted and not yet finished
 	passed   int       // half-open probes that succeeded
 	buckets  []bucket
+	// Half-open bookkeeping for streamed probes (see AllowStreamed).
+	halfOpenAt  time.Time     // when the current half-open period began
+	lastProbeAt time.Time     // when an eligible probe was last admitted in it
+	streamed    *streamedSlot // the streamed probe holding a slot, if any
 }
+
+// streamedSlot is the one half-open slot a streamed-body probe may hold.
+type streamedSlot struct {
+	state    *atomic.Int32 // the admission's settle state
+	deadline time.Time     // the slot is freed (outcome ignored) after this
+}
+
+// Settle states of one admission.
+const (
+	pending int32 = iota
+	succeeded
+	final
+	expired // a streamed probe whose slot was freed before it settled
+)
 
 // New builds a breaker from the route config. MinRequests below 1 is treated
 // as 1 and a non-positive OpenFor uses DefaultOpenFor.
@@ -193,6 +211,68 @@ func (b *Breaker) RetryAfter() time.Duration {
 // must call done exactly once with the outcome; further calls are ignored,
 // except that a Success may later be amended once by LateFailure.
 func (b *Breaker) Allow() (done func(Outcome), ok bool) {
+	return b.AllowProbe(true)
+}
+
+// AllowProbe is Allow for a request that may or may not serve as a half-open
+// probe. A request whose outcome its own client can delay (a request body
+// still to be uploaded) must not hold a probe slot: such a client could keep
+// the breaker half-open by never finishing. With probe false the request is
+// refused while the breaker is half-open, as while it is open; in closed
+// state it is admitted as usual.
+func (b *Breaker) AllowProbe(probe bool) (done func(Outcome), ok bool) {
+	kind := kindEligible
+	if !probe {
+		kind = kindNone
+	}
+	return b.allow(kind, 0)
+}
+
+// AllowStreamed is Allow for a request whose body streams (its client can
+// delay the outcome). In closed state it is admitted as usual. While
+// half-open it is a probe only when no eligible probe (AllowProbe(true)) was
+// admitted for open_for, so that a route whose requests all stream can still
+// recover, and only one such probe holds a slot at a time. Its slot is freed
+// once hold or open_for (whichever is longer) has passed since admission, so a client that never finishes cannot keep it; its
+// outcome still counts if it comes in the same half-open period.
+func (b *Breaker) AllowStreamed(hold time.Duration) (done func(Outcome), ok bool) {
+	return b.allow(kindStreamed, max(hold, b.openFor))
+}
+
+// WantsProbe reports whether the next request could be a half-open probe:
+// the breaker is half-open, or open with open_for elapsed.
+func (b *Breaker) WantsProbe() bool {
+	now := b.now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.st == HalfOpen || b.st == Open && !now.Before(b.openedAt.Add(b.openFor))
+}
+
+type probeKind int
+
+const (
+	kindEligible probeKind = iota // may be a probe
+	kindNone                      // never a probe
+	kindStreamed                  // a probe only as a last resort, with a deadline
+)
+
+// expireStreamedLocked frees the streamed probe's slot once it settled or its
+// deadline passed. An expired probe's outcome still counts if it arrives in
+// the same half-open period (see recordExpired).
+func (b *Breaker) expireStreamedLocked(now time.Time) {
+	sl := b.streamed
+	switch {
+	case sl == nil:
+	case sl.state.Load() != pending:
+		b.streamed = nil // settled: record freed the slot
+	case !now.Before(sl.deadline) && sl.state.CompareAndSwap(pending, expired):
+		b.inflight--
+		b.streamed = nil
+	}
+}
+
+func (b *Breaker) allow(kind probeKind, hold time.Duration) (done func(Outcome), ok bool) {
+	state := new(atomic.Int32)
 	now := b.now()
 	b.mu.Lock()
 	var from State
@@ -200,6 +280,7 @@ func (b *Breaker) Allow() (done func(Outcome), ok bool) {
 	if b.st == Open && !now.Before(b.openedAt.Add(b.openFor)) {
 		from, changed = Open, true
 		b.setLocked(HalfOpen)
+		b.halfOpenAt = now
 	}
 	switch b.st {
 	case Open:
@@ -207,26 +288,26 @@ func (b *Breaker) Allow() (done func(Outcome), ok bool) {
 		b.notify(changed, from, Open)
 		return nil, false
 	case HalfOpen:
-		if b.inflight+b.passed >= b.probes {
+		b.expireStreamedLocked(now)
+		quiet := !now.Before(later(b.halfOpenAt, b.lastProbeAt).Add(b.openFor))
+		refuse := kind == kindNone || kind == kindStreamed && (b.streamed != nil || !quiet)
+		if refuse || b.inflight+b.passed >= b.probes {
 			b.mu.Unlock()
 			b.notify(changed, from, HalfOpen)
 			return nil, false
 		}
 		b.inflight++
+		if kind == kindStreamed {
+			b.streamed = &streamedSlot{state: state, deadline: now.Add(hold)}
+		} else {
+			b.lastProbeAt = now
+		}
 	}
 	st, gen := b.st, b.gen
 	b.mu.Unlock()
 	b.notify(changed, from, HalfOpen)
 
-	const (
-		pending int32 = iota
-		succeeded
-		final
-	)
-	var (
-		state atomic.Int32
-		at    int64 // bucket epoch the success was counted in, set before succeeded
-	)
+	var at int64 // bucket epoch the success was counted in, set before succeeded
 	return func(o Outcome) {
 		switch {
 		case state.CompareAndSwap(pending, final):
@@ -240,6 +321,11 @@ func (b *Breaker) Allow() (done func(Outcome), ok bool) {
 			}
 		case o == LateFailure && state.CompareAndSwap(succeeded, final):
 			b.amend(st, gen, at)
+		case state.CompareAndSwap(expired, final):
+			if o == LateFailure {
+				o = Failure
+			}
+			b.recordExpired(gen, o)
 		}
 	}, true
 }
@@ -277,6 +363,35 @@ func (b *Breaker) amend(st State, gen uint64, at int64) {
 			changed = true
 		} else {
 			trip(b.addLocked(now, true))
+		}
+	}
+	to := b.st
+	b.mu.Unlock()
+	b.notify(changed, from, to)
+}
+
+// recordExpired applies the outcome of a streamed probe whose slot was freed
+// at its deadline (inflight was already given back). In the same half-open
+// period a success counts as a passed probe, so a route whose uploads all
+// outlast the hold can still close, and a failure reopens; otherwise it is
+// dropped.
+func (b *Breaker) recordExpired(gen uint64, o Outcome) {
+	now := b.now()
+	b.mu.Lock()
+	from := b.st
+	changed := false
+	if gen == b.gen && b.st == HalfOpen {
+		switch o {
+		case Failure:
+			b.openLocked(now)
+			changed = true
+		case Success:
+			b.passed++
+			if b.passed >= b.probes {
+				b.setLocked(Closed)
+				b.closedAt = now
+				changed = true
+			}
 		}
 	}
 	to := b.st
@@ -395,7 +510,16 @@ func (b *Breaker) setLocked(st State) {
 	b.gen++
 	b.inflight = 0
 	b.passed = 0
+	b.lastProbeAt = time.Time{}
+	b.streamed = nil
 	clear(b.buckets)
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }
 
 func (b *Breaker) notify(changed bool, from, to State) {

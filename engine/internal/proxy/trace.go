@@ -6,7 +6,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -161,8 +163,8 @@ func (p *Proxy) traced(next http.Handler) http.Handler {
 		ctx := propagator.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 		kv := append(make([]attribute.KeyValue, 0, 8), methodAttrs(r.Method)...)
 		kv = append(kv,
-			attribute.String("url.path", r.URL.EscapedPath()),
-			attribute.String("server.address", r.Host),
+			attribute.String("url.path", truncateAttr(r.URL.EscapedPath(), MaxSpanAttrLen)),
+			attribute.String("server.address", truncateAttr(r.Host, MaxSpanAttrLen)),
 			attribute.String("network.protocol.version", protoVersion(r)),
 		)
 		if r.TLS != nil {
@@ -174,12 +176,50 @@ func (p *Proxy) traced(next http.Handler) http.Handler {
 			kv = append(kv, attribute.String("client.address", ip))
 		}
 		if ua := r.UserAgent(); ua != "" {
-			kv = append(kv, attribute.String("user_agent.original", ua))
+			kv = append(kv, attribute.String("user_agent.original", truncateAttr(ua, MaxSpanAttrLen)))
 		}
 		ctx, span := p.tracer.Start(ctx, spanMethod(r.Method)+" proxy", trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(kv...))
 		defer span.End()
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// MaxSpanAttrLen is the most bytes of a client-chosen string (path, Host,
+// User-Agent) the proxy puts in a span attribute. It matches the limit the
+// telemetry package sets on its tracer provider, and also holds for a
+// provider passed in Options.TracerProvider.
+const MaxSpanAttrLen = 1024
+
+// truncateAttr cuts s to at most n bytes, never inside a UTF-8 character.
+func truncateAttr(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// recordError adds the exception event span.RecordError would, with the
+// message cut to MaxSpanAttrLen bytes (an error can quote the request URL, and
+// the SDK limits do not shorten event attributes), and returns that message.
+func recordError(span trace.Span, err error) string {
+	msg := truncateAttr(err.Error(), MaxSpanAttrLen)
+	span.AddEvent("exception", trace.WithAttributes(
+		attribute.String("exception.type", errorType(err)),
+		attribute.String("exception.message", msg),
+	))
+	return msg
+}
+
+// errorType names the type of err as span.RecordError does.
+func errorType(err error) string {
+	t := reflect.TypeOf(err)
+	if t.PkgPath() == "" && t.Name() == "" {
+		return t.String()
+	}
+	return t.PkgPath() + "." + t.Name()
 }
 
 func protoVersion(r *http.Request) string {
@@ -227,7 +267,7 @@ func finishServerSpan(r *http.Request, ex *exchange, route string, code int) {
 	}
 	s.SetAttributes(kv...)
 	if ex.err != nil && !ex.clientGone {
-		s.RecordError(ex.err)
+		recordError(s, ex.err)
 	}
 	switch {
 	case ex.cut != 0:
@@ -278,9 +318,9 @@ func (p *Proxy) startClientSpan(ctx context.Context, rt *Route, out *http.Reques
 	}
 	kv := append(make([]attribute.KeyValue, 0, 8), methodAttrs(out.Method)...)
 	kv = append(kv,
-		attribute.String("server.address", out.URL.Hostname()),
+		attribute.String("server.address", truncateAttr(out.URL.Hostname(), MaxSpanAttrLen)),
 		// The query is left out: it may carry credentials.
-		attribute.String("url.full", (&url.URL{Scheme: out.URL.Scheme, Host: out.URL.Host, Path: out.URL.Path, RawPath: out.URL.RawPath}).String()),
+		attribute.String("url.full", truncateAttr((&url.URL{Scheme: out.URL.Scheme, Host: out.URL.Host, Path: out.URL.Path, RawPath: out.URL.RawPath}).String(), MaxSpanAttrLen)),
 		AttrAttempt.Int(n),
 	)
 	if _, port, err := net.SplitHostPort(out.URL.Host); err == nil {
@@ -321,8 +361,7 @@ func endClientSpan(span trace.Span, ctx context.Context, resp *http.Response, er
 		// the upstream either; the span says so with an event.
 		span.AddEvent("cancelled", trace.WithAttributes(attribute.String("reason", cancelReason(ctx))))
 	case err != nil:
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+		span.SetStatus(codes.Error, recordError(span, err))
 	case resp != nil:
 		span.SetAttributes(attribute.Int("http.response.status_code", resp.StatusCode))
 		if resp.StatusCode >= 500 {
