@@ -43,7 +43,7 @@ jobs:
         run: |
           docker run -d --name otel-nop -p 127.0.0.1:4318:4318 \
             -v "$PWD/deploy/bench/otel-collector-nop.yaml:/etc/otelcol/config.yaml:ro" \
-            otel/opentelemetry-collector-contrib:0.111.0 --config=/etc/otelcol/config.yaml
+            otel/opentelemetry-collector-contrib:0.166.0 --config=/etc/otelcol/config.yaml
       - name: Run P1 forwarding benchmark with every request traced
         env:
           OTLP_ENDPOINT: http://127.0.0.1:4318

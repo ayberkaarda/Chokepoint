@@ -100,6 +100,8 @@ Exemplars: a histogram sample recorded while a sampled span is active keeps that
 
 **Access.** Grafana is published on `127.0.0.1:3001` only. Anonymous visitors get the Viewer role for the local demo, and a Viewer can query every trace and metric (paths, client addresses, user agents). The admin password comes from `GRAFANA_ADMIN_PASSWORD`, or is generated at random on every start: there is no default `admin` password. Before exposing Grafana, set `GF_AUTH_ANONYMOUS_ENABLED=false` and `GF_AUTH_DISABLE_LOGIN_FORM=false` and log in as admin.
 
+Prometheus (`127.0.0.1:9090`), Tempo (`127.0.0.1:3200`) and the collector (`127.0.0.1:4317`, `4318`, `13133`) are published on loopback only and have no authentication: any local process can read every metric and trace or send OTLP data. Prometheus runs without `--web.enable-lifecycle`, so `/-/reload` and `/-/quit` are off and a page in a local browser cannot stop or reconfigure it; restart the container to load a changed `prometheus.yml`. Keep these ports on loopback, or put an authenticating proxy in front before publishing them.
+
 The Tempo data source links a span back to its route's request rate and p99 in Prometheus (`tracesToMetrics` on `chokepoint.route`).
 
 ## Checking it end to end
