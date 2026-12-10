@@ -1,0 +1,313 @@
+.canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+  font-family: var(--font-cond);
+}
+
+.canvas text {
+  paint-order: stroke;
+  stroke: var(--bg);
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}
+
+.station {
+  cursor: pointer;
+  outline: none;
+}
+
+.stationName {
+  font-size: 15px;
+  font-weight: 600;
+  fill: var(--ink);
+  text-anchor: middle;
+}
+
+.stationMetric {
+  font-size: 13px;
+  font-weight: 600;
+  text-anchor: middle;
+  font-variant-numeric: tabular-nums;
+}
+
+.stationRect {
+  fill: var(--raised);
+  stroke: var(--line-2);
+  stroke-width: 1;
+  transition: height 600ms ease;
+}
+
+.stationSelected {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.station:focus-visible .stationRect,
+.station:focus-visible .stationName {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.station:hover .stationRect {
+  stroke: var(--ink-3);
+}
+
+.lane {
+  cursor: pointer;
+  outline: none;
+}
+
+.lane:focus-visible .routeName {
+  fill: var(--accent);
+  text-decoration: underline;
+}
+
+.routeName {
+  font-family: var(--font-code);
+  font-size: 15px;
+  fill: var(--ink);
+}
+
+.routeSelected {
+  fill: var(--accent);
+}
+
+.routeRate {
+  font-size: 13px;
+  fill: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.band {
+  transition: stroke-width 600ms ease;
+}
+
+.drain {
+  transition: stroke-width 600ms ease;
+}
+
+.particles {
+  stroke: var(--bg);
+  stroke-width: 2.5;
+  stroke-dasharray: 3 45;
+  opacity: 0.55;
+  animation: flow 1.4s linear infinite;
+  pointer-events: none;
+}
+
+@keyframes flow {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: -48;
+  }
+}
+
+.holdBox {
+  fill: var(--bg);
+  stroke: var(--accent);
+  stroke-width: 1.5;
+}
+
+.holdText {
+  font-size: 14px;
+  font-weight: 600;
+  fill: var(--ink);
+  text-anchor: middle;
+}
+
+.wall {
+  animation: wall 200ms ease-out;
+}
+
+@keyframes wall {
+  from {
+    transform: translateY(-12px);
+    opacity: 0;
+  }
+}
+
+.probeText {
+  font-size: 13px;
+  fill: var(--ink-2);
+  text-anchor: middle;
+}
+
+.upName {
+  font-family: var(--font-code);
+  font-size: 14px;
+  fill: var(--ink);
+}
+
+.upLine {
+  font-size: 13px;
+  fill: var(--ink-2);
+  font-family: var(--font-body);
+}
+
+.stoppedTitle {
+  font-size: 16px;
+  font-weight: 600;
+  fill: var(--ink);
+}
+
+.stoppedLine {
+  font-size: 14px;
+  fill: var(--ink-2);
+  font-family: var(--font-body);
+}
+
+.sinkFigure {
+  font-size: 20px;
+  font-weight: 600;
+  fill: var(--ink);
+  text-anchor: middle;
+  font-variant-numeric: tabular-nums;
+}
+
+.sinkLabel {
+  font-size: 13px;
+  fill: var(--ink-2);
+  text-anchor: middle;
+  font-family: var(--font-body);
+}
+
+/* Screen layout */
+.headerFigures {
+  display: flex;
+  gap: 28px;
+}
+
+.canvasWrap {
+  position: relative;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 8px;
+  margin-bottom: 16px;
+}
+
+.scrubHead {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 4px;
+}
+
+.scrubTitle {
+  margin: 0;
+  font-family: var(--font-cond);
+  font-weight: 600;
+  font-size: 16px;
+}
+
+.scrubHint {
+  font-size: 13px;
+  color: var(--ink-3);
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+
+.replayBanner {
+  position: absolute;
+  top: 0;
+  right: 0;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+
+.note {
+  font-size: 12px;
+  color: var(--ink-3);
+  margin: 4px 0 0;
+}
+
+.idle {
+  font-size: 13px;
+  color: var(--ink-3);
+  margin: 0 0 8px;
+}
+
+.idle code {
+  font-family: var(--font-code);
+  color: var(--ink-2);
+}
+
+.figPair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 18px;
+}
+
+.pctRow {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.pct {
+  display: flex;
+  flex-direction: column;
+}
+
+.pctLabel {
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.pctValue {
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+.faultRow {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+  gap: 8px;
+}
+
+.faultProb {
+  font-size: 12px;
+  color: var(--ink-3);
+  margin-left: 4px;
+}
+
+.inspActions {
+  display: flex;
+  gap: 12px;
+  margin-top: 22px;
+  flex-wrap: wrap;
+}
+
+.inspHead {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.routeLink {
+  font-family: var(--font-code);
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.routeLink:hover {
+  text-decoration: underline;
+}
+
+.message {
+  margin-top: 10px;
+  font-size: 13px;
+}

@@ -250,11 +250,37 @@ services:
     restart: unless-stopped
     environment:
       CHOKEPOINT_ADMIN_URL: http://proxy:8081
+      # Added server-side to every admin call; never sent to the browser.
       CHOKEPOINT_ADMIN_TOKEN: ${CHOKEPOINT_ADMIN_TOKEN:-}
+      # Limiter refusals, injected faults, breaker states, retries and hedges
+      # on the flow canvas come from the proxy's metrics. Optional: without
+      # it those figures are left out.
+      CHOKEPOINT_PROMETHEUS_URL: http://prometheus:9090
+      # Host names the dashboard answers besides localhost, 127.0.0.1 and
+      # ::1 (comma-separated; "*.example.com" patterns allowed, ports are
+      # ignored). "*", "*.com" and wildcards over common multi-part public
+      # suffixes such as "*.co.uk" are refused because they would let
+      # DNS-rebinding pages in: put the wildcard under your own domain.
+      CHOKEPOINT_WEB_HOSTS: ${CHOKEPOINT_WEB_HOSTS:-}
+      # Behind a reverse proxy that rewrites the Host header, list the
+      # public origin(s) browsers use (e.g. https://dash.example.com) so
+      # state-changing requests pass the same-origin check, and add the
+      # rewritten host name (e.g. web) to CHOKEPOINT_WEB_HOSTS. A proxy
+      # that preserves Host needs neither.
+      CHOKEPOINT_WEB_ORIGINS: ${CHOKEPOINT_WEB_ORIGINS:-}
+      # The data-plane address used in "Copy as curl" (never the captured
+      # Host header, which the client chose).
+      CHOKEPOINT_PROXY_URL: ${CHOKEPOINT_PROXY_URL:-http://localhost:8080}
       PORT: "3000"
       HOSTNAME: 0.0.0.0
+    # The dashboard can change the rules and start load runs, so it is
+    # published on loopback only. To reach it from other machines on
+    # purpose, set CHOKEPOINT_ADMIN_TOKEN, put an authenticating reverse
+    # proxy (TLS, login) in front of it, add its host name to
+    # CHOKEPOINT_WEB_HOSTS and change this line, e.g. to
+    # "${CHOKEPOINT_WEB_BIND:-127.0.0.1}:3000:3000".
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       proxy:
         condition: service_healthy

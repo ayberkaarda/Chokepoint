@@ -1,0 +1,433 @@
+/* Rule editor (board 03). */
+
+.sectionHead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 0 8px;
+}
+
+.sectionTitle {
+  margin: 0;
+  font-family: var(--font-cond);
+  font-weight: 600;
+  font-size: 16px;
+  line-height: 22px;
+}
+
+.sectionAside {
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+/* Version rail */
+.rail {
+  position: relative;
+  margin: 4px 0 18px;
+  height: 92px;
+}
+
+.rail > svg {
+  position: absolute;
+  inset: 0 0 auto 0;
+  overflow: visible;
+}
+
+.railStops {
+  position: absolute;
+  inset: 0;
+}
+
+.stop {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0;
+  width: 132px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.stop:disabled {
+  cursor: default;
+}
+
+.ringSlot {
+  width: 28px;
+  height: 28px;
+  margin: 8px 0 6px;
+}
+
+.stopName {
+  font-family: var(--font-cond);
+  font-weight: 600;
+  font-size: 15px;
+  line-height: 20px;
+}
+
+.stopMeta {
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--ink-2);
+  white-space: nowrap;
+}
+
+.stopLive {
+  color: var(--ok);
+}
+
+.stopDraft {
+  color: var(--accent);
+}
+
+.stopSelected .stopName {
+  text-decoration: underline;
+  text-decoration-color: var(--accent);
+  text-underline-offset: 4px;
+}
+
+/* Editor */
+.editorFrame {
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: var(--bg);
+  padding: 6px 0;
+  overflow: hidden;
+}
+
+.editorBox {
+  position: relative;
+  width: 100%;
+}
+
+.editorSkeleton {
+  height: 100%;
+  background: repeating-linear-gradient(
+    to bottom,
+    transparent 0,
+    transparent 8px,
+    var(--panel) 8px,
+    var(--panel) 14px,
+    transparent 14px,
+    transparent 22px
+  );
+  opacity: 0.6;
+  margin: 0 16px;
+}
+
+.textEditor {
+  display: flex;
+  font-family: var(--font-code);
+  font-size: 12.5px;
+  line-height: 22px;
+  overflow: auto;
+}
+
+.gutter {
+  flex: none;
+  min-width: 40px;
+  padding: 0 8px 0 12px;
+  text-align: right;
+  color: var(--ink-3);
+  user-select: none;
+}
+
+.gutterChanged {
+  color: var(--ink);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.gutterBad {
+  color: var(--failed);
+}
+
+.textArea {
+  flex: 1;
+  min-height: 100%;
+  border: 0;
+  padding: 0 12px;
+  resize: none;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  line-height: inherit;
+  white-space: pre;
+  overflow: hidden;
+}
+
+.textArea:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.formatToggle {
+  display: inline-flex;
+  gap: 2px;
+  align-items: center;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+
+.formatToggle button {
+  border: 0;
+  background: transparent;
+  color: var(--ink-3);
+  padding: 2px 4px;
+  border-radius: 3px;
+  cursor: pointer;
+  font-size: 13px;
+}
+
+.formatToggle button[aria-pressed="true"] {
+  color: var(--ink);
+}
+
+.formatToggle button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+/* Problems under the editor */
+.problems {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  font-size: 13px;
+}
+
+.problems li {
+  display: flex;
+  gap: 10px;
+  padding: 3px 0;
+}
+
+.problemLine {
+  font-family: var(--font-code);
+  color: var(--ink-3);
+  min-width: 56px;
+}
+
+.problemLine button {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline dotted;
+}
+
+.problemText {
+  color: var(--failed);
+}
+
+/* Lower split: diff and expected effect */
+.lower {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 20px 24px;
+  margin-top: 26px;
+}
+
+.lowerDiff {
+  flex: 1 1 460px;
+  min-width: 0;
+}
+
+.lowerEffect {
+  flex: 1 1 400px;
+  min-width: 0;
+}
+
+.diff {
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: var(--bg);
+  padding: 10px 0;
+  font-family: var(--font-code);
+  font-size: 12.5px;
+  line-height: 22px;
+  overflow-x: auto;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.diffHunk {
+  padding: 0 12px;
+  color: var(--ink-2);
+}
+
+.diffLine {
+  display: flex;
+  white-space: pre;
+  padding: 0 12px 0 0;
+}
+
+.diffSign {
+  flex: none;
+  width: 34px;
+  padding-left: 12px;
+  color: var(--ink-3);
+}
+
+.diffAdd {
+  background: var(--ok-row);
+}
+
+.diffAdd .diffSign {
+  color: var(--ok);
+}
+
+.diffRemove {
+  background: var(--failed-row);
+}
+
+.diffRemove .diffSign {
+  color: var(--failed);
+}
+
+.diffEqual {
+  color: var(--ink-2);
+}
+
+.diffEmpty {
+  padding: 4px 12px;
+  color: var(--ink-3);
+  font-family: var(--font-body);
+  font-size: 14px;
+}
+
+/* Expected-effect mini flow */
+.effectSvg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+/* Inspector */
+.lead {
+  margin: 10px 0 0;
+  font-size: 14px;
+  line-height: 21px;
+  color: var(--ink-2);
+}
+
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 16px 0 4px;
+}
+
+.note {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 12px;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.noteInput {
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 14px;
+}
+
+.checks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.check {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  padding: 7px 0;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  transform: translateY(-1px);
+}
+
+.dotOk {
+  background: var(--ok);
+}
+.dotWaiting {
+  background: var(--waiting);
+}
+.dotFailed {
+  background: var(--failed);
+}
+.dotIdle {
+  background: var(--ink-3);
+}
+
+.footnote {
+  margin: 14px 0 0;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--ink-3);
+}
+
+.alert {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border: 1px solid #ff6b6b66;
+  border-radius: 6px;
+  background: #ff6b6b14;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.alert p {
+  margin: 0 0 8px;
+}
+
+.alertOk {
+  border-color: #7bd88f66;
+  background: #7bd88f14;
+}
+
+.details {
+  margin: 0 0 8px;
+  padding-left: 18px;
+  color: var(--ink-2);
+  font-size: 13px;
+}
+
+/* Monaco classes are global names. */
+.editorFrame :global(.cp-changed-line) {
+  background: rgba(255, 122, 198, 0.1);
+}
+
+.editorFrame :global(.cp-changed-gutter) {
+  box-shadow: inset 2px 0 0 var(--accent);
+  margin-left: 2px;
+}
+
+.editorFrame :global(.monaco-editor .margin),
+.editorFrame :global(.monaco-editor .monaco-editor-background) {
+  background-color: var(--bg);
+}
