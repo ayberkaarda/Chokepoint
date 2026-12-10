@@ -295,9 +295,6 @@ func (p *Proxy) forwardResilient(w http.ResponseWriter, r *http.Request, rt *Rou
 	if ex != nil {
 		ex.target, ex.attempts = a.target, sent
 	}
-	if a.err == nil && a.resp.StatusCode < 500 && rs.retryBudget != nil {
-		rs.retryBudget.Deposit()
-	}
 	if sent > 1 {
 		w.Header().Set(AttemptsHeader, strconv.Itoa(sent))
 	}
@@ -306,7 +303,12 @@ func (p *Proxy) forwardResilient(w http.ResponseWriter, r *http.Request, rt *Rou
 		return
 	}
 	defer func() { _ = a.resp.Body.Close() }()
-	p.writeResponse(w, r, a.resp, ex)
+	p.writeResponse(w, r, a.resp, ex, nil) // the body was read in advance
+	// Credit the retry budget once the response was delivered whole: one cut
+	// mid-stream is a failure although its status was healthy.
+	if a.resp.StatusCode < 500 && rs.retryBudget != nil && (ex == nil || ex.cut == 0) {
+		rs.retryBudget.Deposit()
+	}
 }
 
 // race sends one attempt and, when hedging is allowed, an extra copy each
