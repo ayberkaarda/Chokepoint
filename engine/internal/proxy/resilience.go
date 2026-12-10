@@ -248,7 +248,7 @@ func (p *Proxy) forwardResilient(w http.ResponseWriter, r *http.Request, rt *Rou
 		_, err := io.ReadFull(body, b)
 		if err == nil {
 			var one [1]byte
-			if _, rerr := body.Read(one[:]); rerr != io.EOF {
+			if _, rerr := body.Read(one[:]); !errors.Is(rerr, io.EOF) {
 				err = rerr
 			}
 		}
