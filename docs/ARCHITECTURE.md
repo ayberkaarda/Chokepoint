@@ -2,7 +2,7 @@
 
 Chokepoint is one reverse proxy core used three ways from one dashboard: as a gateway (routing, rate limiting, circuit breaking, live percentiles, hot-reloaded rules), as an inspector (capture, filter, edit and replay, diff) and as a chaos and load studio (fault injection, load runs, breaking-point reports).
 
-This document describes the target design. The project is in phase P0 (skeleton): the proxy only forwards to a demo upstream, and the components below arrive phase by phase as listed in the [README](../README.md#project-status).
+This document describes the target design. The forwarding core (P1), the rate limiters and the circuit breaker (P2) are built; the other components arrive phase by phase as listed in the [README](../README.md#project-status).
 
 ## Components
 
@@ -47,7 +47,7 @@ flowchart LR
   Proxy -.-> OTEL
 ```
 
-The middleware chain runs in a fixed order: an outermost observe stage (status, duration and route of every request, recorded once the rest of the chain is done), route match, then the rate limiter, circuit breaker, fault injector and capture tap slots, and finally the forwarding step. The capture tap wraps the forwarding step, so it sees the upstream response. Since P1 the observe, route match and forward stages are implemented; the four policy slots pass requests through unchanged until their phases plug them in. The proxy exports traces and metrics over OTLP to an OpenTelemetry Collector, which fans out to Prometheus (metrics) and Tempo (traces); Grafana reads both through provisioned data sources and dashboards.
+The middleware chain runs in a fixed order: an outermost observe stage (status, duration and route of every request, recorded once the rest of the chain is done), route match, then the rate limiter, circuit breaker, fault injector and capture tap slots, and finally the forwarding step. The capture tap wraps the forwarding step, so it sees the upstream response. The observe, route match and forward stages arrived in P1, the rate limiter and circuit breaker stages in P2; the fault injector and capture tap slots pass requests through unchanged until P5 and P4 plug them in. The proxy exports traces and metrics over OTLP to an OpenTelemetry Collector, which fans out to Prometheus (metrics) and Tempo (traces); Grafana reads both through provisioned data sources and dashboards.
 
 ## Critical path: a request through the chain with a hot-reloaded rule
 
@@ -83,8 +83,9 @@ The Go module is `github.com/ayberkaarda/chokepoint/engine`. Binaries live under
 | `cmd/chokepoint` | Proxy data plane (`:8080`) and admin API (`:8081`) in one process |
 | `cmd/upstream` | Demo upstream with `-mode healthy`, `slow` (lognormal latency), `flaky` (error rate knob) or `degrading` (latency grows with concurrency, giving a visible breaking point) |
 | `internal/proxy` | `http.Server` and a tuned upstream transport; middleware as `func(Handler) Handler`; the forwarding loop itself, with no third-party proxy library and no `httputil.ReverseProxy` on the core path ([ADR-0001](adr/0001-own-forwarding-loop.md)) |
-| `internal/limiter` | `TokenBucket` (lock-free on atomics) and `SlidingWindowCounter` (Redis Lua script, one round trip) |
+| `internal/limiter` | `TokenBucket` (lock-free on atomics; per-key buckets in sharded LRUs, at most 65,536 keys) and `SlidingWindowCounter` (Redis Lua script, one round trip, local token bucket fallback with back-off when Redis cannot decide; [ADR-0003](adr/0003-sliding-window-rate-limit.md)) |
 | `internal/breaker` | Closed / open / half-open state machine with rolling buckets and a half-open probe quota |
+| `internal/policy` | Builds each route's limiter and breaker when the routing table is compiled and provides the limiter (`429`) and breaker (`503`) chain stages |
 | `internal/stats` | Per-route ring of one-second histograms, merged for 1-minute and 5-minute windows |
 | `internal/capture` | Bounded ring buffer, body size cap, header redaction list (`Authorization`, `Cookie`), optional SQLite store |
 | `internal/loadgen` | Open-model scheduler that fires at intended times and measures from the intended start; closed-model workers; ramp profiles |
@@ -116,6 +117,14 @@ routes:
 - `faults` are applied in order, each with its own probability.
 
 The default rules file for the Compose stack is `deploy/chokepoint/rules.yaml`.
+
+## Rate limiting and circuit breaking
+
+Per-route policy state is built while the routing table is compiled and stored in the compiled route, so a rule change swaps routes, limiters and breakers in one atomic step and in-flight requests finish with the state they started with. A route whose ID (path prefix plus methods) and policy settings are unchanged keeps its limiter and breaker across a reload; a changed or new route starts fresh.
+
+- **Rate limiter stage.** The key selector picks the bucket: empty for one bucket per route, `ip` for the connection's peer address with IPv6 reduced to its /64 (`X-Forwarded-For` is ignored because clients can forge it), or `header:<Name>` (requests without the header share one bucket). Long key values are replaced by a fixed-size digest before they reach memory or Redis. `token_bucket` is local to each replica; `sliding_window` is shared by all replicas through Redis (`REDIS_ADDR`) with a single-round-trip Lua script that reads the Redis clock. A rejected request gets `429` with `Retry-After`; decided responses carry `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `X-RateLimit-Reset` (replacing any the upstream sent). When Redis fails, exceeds `CHOKEPOINT_REDIS_TIMEOUT` (default 100 ms) or has no free pooled connection, a local per-key token bucket with the same limit decides instead (the limit then holds per replica), the request is counted in `chokepoint_ratelimit_backend_errors_total`, and after a backend failure Redis is skipped for one second. `REDIS_USERNAME`, `REDIS_PASSWORD`, `REDIS_TLS` and `CHOKEPOINT_REDIS_POOL_SIZE` configure the client; the script needs a single Redis node (standalone or Sentinel). Without `REDIS_ADDR`, `sliding_window` routes use a local token bucket. Design and accuracy: [ADR-0003](adr/0003-sliding-window-rate-limit.md).
+- **Circuit breaker stage.** While a route's breaker is open the request gets `503` with `Retry-After` and the upstream is not contacted. Otherwise the request is forwarded and its outcome recorded as soon as the response status is known (headers written or `101` hijack), so a long stream or WebSocket tunnel never holds a half-open probe slot for its lifetime. A failure is a `5xx` caused by the upstream, sent by it or generated by the proxy (`502`, `504`); `4xx` and `101` are successes; requests that end without a status (the client left, `499`) and the proxy's own refusals (shutting down, upgrade impossible) are ignored: they free their slot without being counted. After `open_for` the breaker lets a quota of probes through half-open and closes when they succeed.
+- **Metrics.** `chokepoint_ratelimit_rejected_total{route}`, `chokepoint_ratelimit_backend_errors_total` and `chokepoint_breaker_state{route}` (0 closed, 1 open, 2 half-open, observed from the live routes only, so removed routes disappear), next to the P1 request metrics.
 
 ## Core engineering problems
 

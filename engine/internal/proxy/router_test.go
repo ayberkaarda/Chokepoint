@@ -3,6 +3,7 @@ package proxy
 import (
 	"math/rand/v2"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 
@@ -129,5 +130,54 @@ func TestCompileTimeouts(t *testing.T) {
 	}
 	if b.Pool != nil {
 		t.Error("unresolved upstream should compile to a nil pool")
+	}
+}
+
+func TestRouteIDIgnoresMethodOrder(t *testing.T) {
+	cfg := &config.Config{Routes: []config.Route{
+		{Match: config.Match{PathPrefix: "/a", Method: []string{"POST", "GET", "GET"}}, Upstream: "http://x:1"},
+		{Match: config.Match{PathPrefix: "/b"}, Upstream: "http://x:1"},
+	}}
+	other := &config.Config{Routes: []config.Route{
+		{Match: config.Match{PathPrefix: "/a", Method: []string{"GET", "POST"}}, Upstream: "http://x:1"},
+	}}
+	a := Compile(cfg, nil, Defaults{}).Match("GET", "/a")
+	b := Compile(other, nil, Defaults{}).Match("GET", "/a")
+	if a.ID() != b.ID() || a.ID() != "/a GET,POST" {
+		t.Fatalf("IDs %q and %q, want both %q", a.ID(), b.ID(), "/a GET,POST")
+	}
+	if id := Compile(cfg, nil, Defaults{}).Match("GET", "/b").ID(); id != "/b" {
+		t.Fatalf("ID without methods = %q", id)
+	}
+}
+
+type recordingPolicies struct {
+	built   []string
+	retired []string
+}
+
+func (r *recordingPolicies) Build(rt, prev *Route) any {
+	r.built = append(r.built, rt.ID()+map[bool]string{true: "+prev", false: ""}[prev != nil])
+	return nil
+}
+
+func (r *recordingPolicies) Retire(rt *Route) { r.retired = append(r.retired, rt.ID()) }
+
+func TestPoliciesBuildAndRetire(t *testing.T) {
+	pol := &recordingPolicies{}
+	p := New(&config.Config{Routes: []config.Route{
+		{Match: config.Match{PathPrefix: "/a"}, Upstream: "http://x:1"},
+		{Match: config.Match{PathPrefix: "/b"}, Upstream: "http://x:1"},
+	}}, Options{Policies: pol})
+	pol.built = nil
+	p.SetConfig(&config.Config{Routes: []config.Route{
+		{Match: config.Match{PathPrefix: "/a"}, Upstream: "http://x:1"},
+		{Match: config.Match{PathPrefix: "/c"}, Upstream: "http://x:1"},
+	}})
+	if len(pol.built) != 2 || !slices.Contains(pol.built, "/a+prev") || !slices.Contains(pol.built, "/c") {
+		t.Fatalf("built %v", pol.built)
+	}
+	if len(pol.retired) != 1 || pol.retired[0] != "/b" {
+		t.Fatalf("retired %v, want [/b]", pol.retired)
 	}
 }

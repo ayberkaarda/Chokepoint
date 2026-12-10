@@ -1,0 +1,17 @@
+# Rules for the two-replica limiter benchmark (deploy/bench/limiter.compose.yml).
+version: 1
+
+upstreams:
+  healthy: { url: "http://upstream:9001" }
+
+routes:
+  # Shared limit: both replicas count in Redis (the acceptance gate).
+  - match: { path_prefix: /shared }
+    upstream: healthy
+    rate_limit: { algo: sliding_window, limit: 100, window: 1s }
+
+  # Contrast: a local token bucket is per replica, so two replicas admit twice
+  # the limit between them.
+  - match: { path_prefix: /local }
+    upstream: healthy
+    rate_limit: { algo: token_bucket, limit: 100, window: 1s }

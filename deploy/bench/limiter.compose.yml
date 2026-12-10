@@ -1,0 +1,69 @@
+# Two-replica rate limiter accuracy benchmark (phase P2 acceptance).
+# Run it through scripts/bench-p2-limiter.sh. Self-contained: no host ports,
+# so it does not clash with the main stack.
+name: chokepoint-limiter-bench
+
+x-engine: &engine
+  build:
+    context: ../../engine
+  image: chokepoint-engine:dev
+
+x-proxy: &proxy
+  <<: *engine
+  command: ["/usr/local/bin/chokepoint"]
+  environment:
+    CHOKEPOINT_LISTEN: ":8080"
+    CHOKEPOINT_ADMIN_LISTEN: ":8081"
+    CHOKEPOINT_CONFIG: /etc/chokepoint/rules.yaml
+    REDIS_ADDR: redis:6379
+  volumes:
+    - ./limiter-rules.yaml:/etc/chokepoint/rules.yaml:ro
+  depends_on:
+    redis:
+      condition: service_healthy
+    upstream:
+      condition: service_healthy
+  healthcheck:
+    test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/healthz"]
+    interval: 2s
+    timeout: 2s
+    retries: 15
+
+services:
+  redis:
+    image: redis:7.4.1-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  upstream:
+    <<: *engine
+    command: ["/usr/local/bin/upstream", "-mode", "healthy"]
+    environment:
+      UPSTREAM_LISTEN: ":9001"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9001/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  proxy-a:
+    <<: *proxy
+
+  proxy-b:
+    <<: *proxy
+
+  # One-shot load driver: docker compose run --rm load -targets ... -rate ...
+  load:
+    build:
+      context: ../../engine
+      target: bench
+    image: chokepoint-bench:dev
+    profiles: ["load"]
+    depends_on:
+      proxy-a:
+        condition: service_healthy
+      proxy-b:
+        condition: service_healthy

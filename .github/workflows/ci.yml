@@ -18,6 +18,17 @@ jobs:
     defaults:
       run:
         working-directory: engine
+    # A real Redis for the sliding-window limiter tests (CHOKEPOINT_TEST_REDIS).
+    services:
+      redis:
+        image: redis:7.4.1-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
     steps:
       - uses: actions/checkout@v7
       # Go version comes from the toolchain directive in engine/go.mod,
@@ -42,6 +53,8 @@ jobs:
           version: v2.16.0
           working-directory: engine
       - name: go test -race
+        env:
+          CHOKEPOINT_TEST_REDIS: localhost:6379
         run: go test -race -count=1 ./...
 
   web:

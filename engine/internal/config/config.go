@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -165,9 +166,18 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
+	seen := make(map[string]int, len(c.Routes))
 	for i := range c.Routes {
 		for _, err := range c.Routes[i].validate(c.Upstreams) {
 			errs = append(errs, fmt.Errorf("routes[%d]: %w", i, err))
+		}
+		// Two routes with the same prefix and method set would shadow each
+		// other and share policy state; refuse them.
+		k := c.Routes[i].Match.key()
+		if j, dup := seen[k]; dup {
+			errs = append(errs, fmt.Errorf("routes[%d]: same path_prefix and methods as routes[%d]", i, j))
+		} else {
+			seen[k] = i
 		}
 	}
 	return errors.Join(errs...)
@@ -239,6 +249,13 @@ func (r *Route) validate(upstreams map[string]Upstream) []error {
 		}
 	}
 	return errs
+}
+
+// key identifies a matcher independently of method order and repeats.
+func (m Match) key() string {
+	ms := slices.Clone(m.Method)
+	slices.Sort(ms)
+	return m.PathPrefix + " " + strings.Join(slices.Compact(ms), ",")
 }
 
 // validKey accepts "", "ip" and "header:<Name>".

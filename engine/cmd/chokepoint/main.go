@@ -3,20 +3,27 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/url"
 	"os"
 	"os/signal"
+	"runtime"
 	"syscall"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 
 	"github.com/ayberkaarda/chokepoint/engine/internal/admin"
 	"github.com/ayberkaarda/chokepoint/engine/internal/config"
 	"github.com/ayberkaarda/chokepoint/engine/internal/envflag"
+	"github.com/ayberkaarda/chokepoint/engine/internal/limiter"
+	"github.com/ayberkaarda/chokepoint/engine/internal/policy"
 	"github.com/ayberkaarda/chokepoint/engine/internal/proxy"
 	"github.com/ayberkaarda/chokepoint/engine/internal/server"
 	"github.com/ayberkaarda/chokepoint/engine/internal/telemetry"
@@ -33,6 +40,10 @@ func main() {
 	grace := flag.Duration("shutdown-grace", envflag.Duration("CHOKEPOINT_SHUTDOWN_GRACE", 15*time.Second), "graceful shutdown timeout")
 	upstreamTimeout := flag.Duration("upstream-timeout", envflag.Duration("CHOKEPOINT_UPSTREAM_TIMEOUT", proxy.DefaultUpstreamTimeout), "default upstream inactivity limit before response headers, restarted by request body progress (routes may override; negative disables, the transport's 5m header ceiling still applies)")
 	bodyTimeout := flag.Duration("body-timeout", envflag.Duration("CHOKEPOINT_BODY_TIMEOUT", proxy.DefaultBodyTimeout), "default idle timeout between reads of a request body (routes may override; negative disables)")
+	redisAddr := flag.String("redis-addr", envflag.String("REDIS_ADDR", ""), "Redis address (host:port) for shared sliding_window limits; empty enforces them per replica")
+	redisTimeout := flag.Duration("redis-timeout", envflag.Duration("CHOKEPOINT_REDIS_TIMEOUT", limiter.DefaultBackendTimeout), "timeout of one rate limit check against Redis; on failure the replica-local fallback limiter decides")
+	redisPool := flag.Int("redis-pool-size", envflag.Int("CHOKEPOINT_REDIS_POOL_SIZE", 0), "Redis connection pool size (0: 64 or 10 per CPU, whichever is larger)")
+	redisTLS := flag.Bool("redis-tls", envflag.Bool("REDIS_TLS", false), "connect to Redis over TLS")
 	flag.Parse()
 
 	if *healthcheck != "" {
@@ -45,13 +56,61 @@ func main() {
 
 	log := telemetry.NewLogger(os.Stdout, logLevel(), serviceName)
 	opts := proxy.Options{UpstreamTimeout: *upstreamTimeout, BodyTimeout: *bodyTimeout}
-	if err := run(log, *listen, *adminListen, *rulesPath, *fallback, *grace, opts); err != nil {
+	rc := redisConfig{
+		addr: *redisAddr, timeout: *redisTimeout, poolSize: *redisPool, tls: *redisTLS,
+		// Credentials come from the environment only, never from flags, so
+		// they do not show up in process listings.
+		username: os.Getenv("REDIS_USERNAME"), password: os.Getenv("REDIS_PASSWORD"),
+	}
+	if err := run(log, *listen, *adminListen, *rulesPath, *fallback, *grace, opts, rc); err != nil {
 		log.Error("exit", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(log *slog.Logger, listen, adminListen, rulesPath, fallback string, grace time.Duration, opts proxy.Options) error {
+type redisConfig struct {
+	addr               string
+	timeout            time.Duration
+	poolSize           int
+	tls                bool
+	username, password string
+}
+
+// newRedis builds the client for shared rate limits. It fails fast: a slow,
+// busy or absent Redis must not hold requests up; the limiter then decides
+// locally (see limiter.SlidingWindowCounter).
+func newRedis(rc redisConfig) *redis.Client {
+	pool := rc.poolSize
+	if pool <= 0 {
+		pool = max(64, 10*runtime.GOMAXPROCS(0))
+	}
+	opts := &redis.Options{
+		Addr:         rc.addr,
+		Username:     rc.username,
+		Password:     rc.password,
+		DialTimeout:  250 * time.Millisecond,
+		ReadTimeout:  rc.timeout,
+		WriteTimeout: rc.timeout,
+		PoolSize:     pool,
+		// Half the call timeout: a saturated pool then surfaces as
+		// redis.ErrPoolTimeout well before the call deadline, which the limiter
+		// treats as "this replica is busy" (no back-off), not "Redis is down".
+		PoolTimeout:           max(rc.timeout/2, time.Millisecond),
+		MaxRetries:            -1,
+		ContextTimeoutEnabled: true,
+		DisableIdentity:       true,
+	}
+	if rc.tls {
+		host, _, err := net.SplitHostPort(rc.addr)
+		if err != nil {
+			host = rc.addr
+		}
+		opts.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host}
+	}
+	return redis.NewClient(opts)
+}
+
+func run(log *slog.Logger, listen, adminListen, rulesPath, fallback string, grace time.Duration, opts proxy.Options, rc redisConfig) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -92,6 +151,20 @@ func run(log *slog.Logger, listen, adminListen, rulesPath, fallback string, grac
 	if err != nil {
 		return fmt.Errorf("metrics: %w", err)
 	}
+	policyMetrics, err := telemetry.NewPolicyMetrics(nil)
+	if err != nil {
+		return fmt.Errorf("metrics: %w", err)
+	}
+	popts := policy.Options{Metrics: policyMetrics, Log: log, RedisTimeout: rc.timeout}
+	if rc.addr != "" {
+		rdb := newRedis(rc)
+		defer func() { _ = rdb.Close() }()
+		popts.Redis = rdb
+		log.Info("rate limit backend", "redis", rc.addr, "timeout", rc.timeout, "tls", rc.tls, "auth", rc.password != "")
+	}
+	pol := policy.New(popts)
+	stages := pol.Stages()
+	opts.Stages.Limiter, opts.Stages.Breaker, opts.Policies = stages.Limiter, stages.Breaker, pol
 	opts.Fallback, opts.Metrics, opts.Log, opts.Tracing = fallbackURL, metrics, log, enabled
 	p := proxy.New(cfg, opts)
 	defer p.CloseIdleConnections()

@@ -30,3 +30,19 @@ func Duration(key string, def time.Duration) time.Duration {
 	}
 	return def
 }
+
+// Int returns the variable parsed as an int, or def.
+func Int(key string, def int) int {
+	if v, err := strconv.Atoi(os.Getenv(key)); err == nil {
+		return v
+	}
+	return def
+}
+
+// Bool returns the variable parsed by strconv.ParseBool, or def.
+func Bool(key string, def bool) bool {
+	if v, err := strconv.ParseBool(os.Getenv(key)); err == nil {
+		return v
+	}
+	return def
+}

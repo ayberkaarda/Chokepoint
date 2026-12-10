@@ -6,6 +6,14 @@ upstreams:
   flaky:     { url: "http://upstream-flaky:9003" }
   degrading: { url: "http://upstream-degrading:9004" }
 
+# Policies enforced since P2:
+#   rate_limit  429 + Retry-After when exceeded. sliding_window is shared by all
+#               replicas through Redis (REDIS_ADDR); token_bucket is per replica.
+#               key: "" (one bucket per route), ip (IPv6 per /64), or
+#               header:<Name> (meant for authenticated identities such as API
+#               keys: anonymous clients can invent values).
+#   breaker     503 + Retry-After while open; opens when the 5xx rate over the
+#               last 10s reaches error_rate after min_requests, probes after open_for.
 routes:
   - match: { path_prefix: /orders, method: [GET, POST] }
     upstream: healthy
@@ -18,9 +26,19 @@ routes:
     rate_limit: { algo: token_bucket, limit: 200, window: 1s, key: ip }
     breaker: { error_rate: 0.5, min_requests: 20, open_for: 10s }
 
+  # Demo of a rate limit you can hit by hand: five requests per 10s per
+  # client IP, shared by all replicas.
+  #   for i in $(seq 8); do curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/limited; done
+  - match: { path_prefix: /limited }
+    upstream: healthy
+    rate_limit: { algo: sliding_window, limit: 5, window: 10s, key: ip }
+
+  # Demo of the breaker: the flaky upstream fails about 20% of requests, above
+  # the 10% threshold, so under steady traffic the breaker opens, answers 503
+  # for 10s, then probes half-open.
   - match: { path_prefix: /payments }
     upstream: flaky
-    breaker: { error_rate: 0.5, min_requests: 20, open_for: 10s }
+    breaker: { error_rate: 0.1, min_requests: 20, open_for: 10s }
 
   - match: { path_prefix: /reports }
     upstream: degrading

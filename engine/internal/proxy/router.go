@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -24,9 +25,13 @@ type Route struct {
 	Timeout time.Duration
 	// BodyTimeout is the idle limit between request body reads (0: none).
 	BodyTimeout time.Duration
+	// Policy is the per-route policy state (rate limiter, breaker) built by
+	// Options.Policies when the table was compiled; nil when there is none.
+	Policy any
 
 	prefix  string
 	methods []string // empty: any method
+	id      string
 }
 
 func (r *Route) allows(method string) bool {
@@ -39,6 +44,34 @@ func (r *Route) allows(method string) bool {
 		}
 	}
 	return false
+}
+
+// ID identifies the route across rule versions and replicas: its path prefix
+// plus its methods, sorted and de-duplicated so that their order in the rule
+// file does not matter. Two routes may share a prefix when their methods
+// differ. The ID also namespaces shared limiter state in Redis.
+func (r *Route) ID() string { return r.id }
+
+func routeID(prefix string, methods []string) string {
+	if len(methods) == 0 {
+		return prefix
+	}
+	ms := slices.Clone(methods)
+	slices.Sort(ms)
+	return prefix + " " + strings.Join(slices.Compact(ms), ",")
+}
+
+// Policies builds per-route policy state while a table is compiled, so that
+// the state is swapped atomically together with the routes it belongs to.
+type Policies interface {
+	// Build returns the state for rt, stored in rt.Policy. prev is the route
+	// with the same ID in the table being replaced (nil if none); an
+	// implementation may carry its state over when the rule's policy
+	// settings did not change.
+	Build(rt, prev *Route) any
+	// Retire is called, after the new table is built, for every route of the
+	// replaced table whose ID is no longer present.
+	Retire(rt *Route)
 }
 
 // Table is a compiled rule set: routes ordered by descending path prefix
@@ -60,6 +93,12 @@ type Defaults struct {
 // requests no route matches. Routes whose upstream does not resolve are kept
 // with a nil Pool so that they answer 502 instead of falling through.
 func Compile(cfg *config.Config, fallback *url.URL, d Defaults) *Table {
+	return compile(cfg, fallback, d, nil, nil)
+}
+
+// compile is Compile with policy state: pol (optional) builds each route's
+// Policy, reusing state from the matching route of prev (optional).
+func compile(cfg *config.Config, fallback *url.URL, d Defaults, pol Policies, prev *Table) *Table {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
@@ -73,11 +112,28 @@ func Compile(cfg *config.Config, fallback *url.URL, d Defaults) *Table {
 			BodyTimeout: pick(rule.BodyTimeout, d.BodyTimeout),
 			prefix:      rule.Match.PathPrefix,
 			methods:     rule.Match.Method,
+			id:          routeID(rule.Match.PathPrefix, rule.Match.Method),
 		}
 		if raw, ok := cfg.UpstreamEndpoints(rule.Upstream); ok {
 			rt.Pool = newPoolFromStrings(rule.Upstream, raw)
 		}
 		t.routes = append(t.routes, rt)
+	}
+	if pol != nil {
+		var old map[string]*Route
+		if prev != nil {
+			old = make(map[string]*Route, len(prev.routes))
+			for _, rt := range prev.routes {
+				old[rt.ID()] = rt
+			}
+		}
+		for _, rt := range t.routes {
+			rt.Policy = pol.Build(rt, old[rt.ID()])
+			delete(old, rt.ID())
+		}
+		for _, rt := range old {
+			pol.Retire(rt)
+		}
 	}
 	sort.SliceStable(t.routes, func(a, b int) bool { return len(t.routes[a].prefix) > len(t.routes[b].prefix) })
 	if fallback != nil {
@@ -97,6 +153,10 @@ func pick(v, def time.Duration) time.Duration {
 	}
 	return def
 }
+
+// Routes returns the compiled routes in match order. The slice must not be
+// modified.
+func (t *Table) Routes() []*Route { return t.routes }
 
 // Config returns the rule set the table was compiled from.
 func (t *Table) Config() *config.Config { return t.cfg }

@@ -13,7 +13,7 @@
 
 </div>
 
-> **Yayın öncesi.** P0 (iskelet) ve P1 (iletim çekirdeği) fazları tamamlandı: Go modülü, Next.js pano kabuğu, demo upstream servisleri ve gözlemlenebilirlik yığınıyla Docker Compose ortamı, CI ve vekilin yönlendirme, upstream havuzları, zaman aşımları, akış, WebSocket geçişi ve düzgün kapanış içeren kendi iletim döngüsü. Aşağıda mod ya da özellik olarak anlatılan geri kalan her şey fazlara göre planlanmıştır ve henüz yazılmadı. Görseller tasarım maketidir. Bkz. [Proje durumu](#proje-durumu).
+> **Yayın öncesi.** P0 (iskelet), P1 (iletim çekirdeği) ve P2 (sınırlayıcılar ve devre kesici) fazları tamamlandı: Go modülü, Next.js pano kabuğu, demo upstream servisleri ve gözlemlenebilirlik yığınıyla Docker Compose ortamı, CI, vekilin yönlendirme, upstream havuzları, zaman aşımları, akış, WebSocket geçişi ve düzgün kapanış içeren kendi iletim döngüsü ile rota başına hız sınırlama ve devre kesme. Aşağıda mod ya da özellik olarak anlatılan geri kalan her şey fazlara göre planlanmıştır ve henüz yazılmadı. Görseller tasarım maketidir. Bkz. [Proje durumu](#proje-durumu).
 
 **Göz atmaya değer:**
 
@@ -32,7 +32,7 @@ Kayıt P6'da gelecek.
 
 Üç mod da tek bir vekil çekirdeğini ve tek bir panoyu paylaşır. Altlarındaki iletim çekirdeği yazıldı (P1); modların özellikleri planlanmıştır, henüz yazılmadı; her parçayı hangi fazın getireceği [Proje durumu](#proje-durumu) bölümünde yazıyor.
 
-- **Ağ geçidi (Gateway) modu.** Yazıldı: yol segmenti sınırlarında eşleşen en uzun önekle yönlendirme (`/orders`, `/orders/1` ile eşleşir, `/orderszzz` ile eşleşmez) ve isteğe bağlı metotlar, bir upstream'in uç noktaları arasında sıralı dağıtım (round-robin), rota başına upstream hareketsizlik zaman aşımı (`504`) ve istek gövdesi boşta kalma zaman aşımı (`408`), nokta segmentli yolların `400` ile reddi, akış hâlinde ve parçalı (chunked) yanıtlar, WebSocket geçişi ve kapanışta düzgün boşaltma. Planlandı: hız sınırlama (yerel token bucket ya da bir başlığa göre anahtarlanan Redis kayan pencere), devre kesici (kapalı, açık, deneme kotalı yarı açık; açıkken `Retry-After` ile `503`), rota başına canlı gecikme yüzdelikleri ve yeniden başlatma gerektirmeden çalışma anında değiştirilen sürümlü kurallar.
+- **Ağ geçidi (Gateway) modu.** Yazıldı: yol segmenti sınırlarında eşleşen en uzun önekle yönlendirme (`/orders`, `/orders/1` ile eşleşir, `/orderszzz` ile eşleşmez) ve isteğe bağlı metotlar, bir upstream'in uç noktaları arasında sıralı dağıtım (round-robin), rota başına upstream hareketsizlik zaman aşımı (`504`) ve istek gövdesi boşta kalma zaman aşımı (`408`), nokta segmentli yolların `400` ile reddi, akış hâlinde ve parçalı (chunked) yanıtlar, WebSocket geçişi ve kapanışta düzgün boşaltma; kilitsiz yerel token bucket ya da tüm kopyaların paylaştığı Redis kayan penceresiyle, rota, istemci IP'si ya da başlık başına anahtarlanan hız sınırlama (`Retry-After` ve `X-RateLimit-*` ile `429`; Redis erişilemezse her kopya sınırı kendi içinde uygular); rota başına devre kesici (kapalı, açık, deneme kotalı yarı açık; açıkken `Retry-After` ile `503`, upstream'e gidilmez). Planlandı: rota başına canlı gecikme yüzdelikleri ve yeniden başlatma gerektirmeden çalışma anında değiştirilen sürümlü kurallar.
 - **İnceleme (Inspect) modu.** İstek/yanıt çiftlerinin yakalanması, canlı akış üzerinde süzgeç (rota, durum, eşiğin üstünde gecikme, metin araması), yakalanan bir isteğin düzenlenip yeniden oynatılması ve iki yanıtın JSON farkı.
 - **Kaos/Yük (Chaos/Load) modu.** Kurala bağlı hata enjeksiyonu (gecikme, hata durumu, bağlantı düşürme; her biri bir olasılıkla), açık ve kapalı modeller ve rampalarla bir hedefe yük koşuları, ve istek hızını, hata oranını ve zaman içindeki gecikme dağılımını gösteren, p99'un SLO'yu aştığı noktayı işaretleyen bir koşu raporu.
 
@@ -140,7 +140,7 @@ cd Chokepoint
 docker compose -f deploy/docker-compose.yml up --build
 ```
 
-Her servisin bir sağlık kontrolü vardır ve bağımlı servisler, bağımlılıkları sağlıklı olana kadar bekler. Veri düzlemi (`:8080`) her isteği [`deploy/chokepoint/rules.yaml`](deploy/chokepoint/rules.yaml) dosyasına göre, segment sınırlarında eşleşen en uzun yol önekine sahip rotaya yönlendirir: `/orders` → `upstream-healthy`, `/search` → `upstream-slow`, `/payments` → `upstream-flaky` (yanıtların yaklaşık %20'si bilerek `500`), `/reports` → `upstream-degrading`, geri kalan her şey → `upstream-healthy`. `rate_limit`, `breaker` ve `faults` alanları okunup doğrulanır ama henüz uygulanmaz.
+Her servisin bir sağlık kontrolü vardır ve bağımlı servisler, bağımlılıkları sağlıklı olana kadar bekler. Veri düzlemi (`:8080`) her isteği [`deploy/chokepoint/rules.yaml`](deploy/chokepoint/rules.yaml) dosyasına göre, segment sınırlarında eşleşen en uzun yol önekine sahip rotaya yönlendirir: `/orders` → `upstream-healthy`, `/search` → `upstream-slow`, `/payments` → `upstream-flaky` (yanıtların yaklaşık %20'si bilerek `500`), `/reports` → `upstream-degrading`, geri kalan her şey → `upstream-healthy`. Hız sınırları ve devre kesiciler uygulanır: `/limited` istemci IP'si başına 10 sn'de beş isteği kabul eder (altıncısı `429` alır), `/payments` rotasının devre kesicisi sürekli trafik altında açılır ve denemeleri başarılı olana kadar `503` döner. `faults` alanları okunup doğrulanır ama henüz uygulanmaz.
 
 | Servis (Compose adı) | Makine portu | Sağlık kontrolü |
 |---|---|---|
@@ -216,7 +216,7 @@ Vekil ayarlarını bayraklardan ya da ortam değişkenlerinden okur: `CHOKEPOINT
 | web derleme | `pnpm build` (`web` içinde) | Next.js üretim derlemesi |
 | duman testi | `docker compose -f deploy/docker-compose.yml up -d --build --wait` ardından `scripts/smoke.sh` | Tüm yığın, her sağlık uç noktası ve bir vekil isteği |
 
-Go testleri sızan goroutine'leri `goleak` ile denetler. Sonraki fazlar sınırlayıcılar için özellik tabanlı testler ("hiçbir pencerede sınır artı patlama payından fazlasını kabul etmez") ve iki kopyalı sınırlayıcı doğruluk testi ekleyecek.
+Go testleri sızan goroutine'leri `goleak` ile denetler. Sınırlayıcıların tohumlu rastgele varış örüntüleri üzerinde özellik tabanlı testleri vardır ("hiçbir pencerede sınır artı patlama payından fazlasını kabul etmez"); Redis testleri `CHOKEPOINT_TEST_REDIS` ile verilen gerçek bir Redis'e karşı çalışır (CI bir tane başlatır), değişken boşsa atlanır.
 
 ### CI
 
@@ -239,7 +239,7 @@ Sıfır gecikmeli oran büyük ölçüde vekilin maliyetini değil, fazladan ağ
 
 **Yeniden üretmek için:** deponun kök dizininden `scripts/bench-p1.sh` komutunu çalıştırın (kararlı rakamlar için bir Linux konteyneri önerilir). Betik ikili dosyaları derler, dört ölçümü yapar, `docs/benchmarks/p1-forwarding.md` dosyasını yeniden yazar ve kapı geçilemezse sıfırdan farklı bir kodla çıkar; `SERVICE_TIME`, `CONC`, `DUR` ve `RUNS` varsayılanları değiştirir. `bench` iş akışı aynı betiği elle tetiklendiğinde ve haftalık olarak çalıştırır; asla pull request kapısı değildir.
 
-Kopyalar arası sınırlayıcı doğruluğu (P2) ve yük üretecinin bir referans araçla karşılaştırılması (P5) kendi fazlarıyla gelecek.
+P2 kopyalar arası sınırlayıcı doğruluğu, 2026-12-10 tarihinde [`scripts/bench-p2-limiter.sh`](scripts/bench-p2-limiter.sh) ile ölçüldü: iki vekil kopyası, 40 sn boyunca saniyede 400 isteklik açık model yük altında Redis'te 100 istek/sn'lik bir `sliding_window` sınırını paylaşır. Eşit aralıklı varışlarla **100,00 istek/sn**, Poisson varışlarla **99,97 istek/sn** kabul ettiler (kapı 95 ile 105 arası: **GEÇTİ**); aynı düzende yerel token bucket 200 istek/sn kabul eder. Tam tablo: [docs/benchmarks/p2-limiter-accuracy.md](docs/benchmarks/p2-limiter-accuracy.md); tasarım ve ödünleşimler: [ADR-0003](docs/adr/0003-sliding-window-rate-limit.md). Yük üretecinin bir referans araçla karşılaştırılması (P5) kendi fazıyla gelecek.
 
 ## Proje durumu
 
@@ -247,8 +247,8 @@ Kopyalar arası sınırlayıcı doğruluğu (P2) ve yük üretecinin bir referan
 |---|---|---|
 | P0 | İskelet: Go modülü, Next.js pano kabuğu, demo upstream'ler ve gözlemlenebilirlikle Compose yığını, CI | Tamamlandı |
 | P1 | İletim çekirdeği: dinleyici, yönlendirici, upstream havuzu, zaman aşımları, akış, başlık hijyeni, düzgün kapanış | Tamamlandı |
-| P2 | Sınırlayıcılar ve devre kesici: token bucket, Redis kayan pencere, devre kesici, özellik tabanlı testler | Sıradaki |
-| P3 | İstatistik ve yönetim: rota başına istatistik motoru, yönetim REST ve WebSocket, sıcak yenilemeli sürümlü kurallar | Planlandı |
+| P2 | Sınırlayıcılar ve devre kesici: token bucket, Redis kayan pencere, devre kesici, özellik tabanlı testler | Tamamlandı |
+| P3 | İstatistik ve yönetim: rota başına istatistik motoru, yönetim REST ve WebSocket, sıcak yenilemeli sürümlü kurallar | Sıradaki |
 | P4 | Yakalama ve yeniden oynatma: yakalama halkası, süzgeçler, düzenleyip yeniden oynatma, yanıt farkı | Planlandı |
 | P5 | Hata enjeksiyonu ve yük üreteci: gecikme, durum ve düşürme hataları, açık ve kapalı modeller, rampalar, koşu raporları | Planlandı |
 | P6 | Pano ve gözlemlenebilirlik cilası: trafik duvarı, histogramlar, kural düzenleyici, yük koşusu görünümü, vekil üzerinden izler, Grafana panosu, demo kaydı, kıyaslamalar | Planlandı |
@@ -257,10 +257,10 @@ Güncel faz, açık pull request, son CI sonucu ve sonraki adım [docs/STATUS.md
 
 ### Bilinen sınırlamalar
 
-- **Yalnızca iletim çekirdeği:** vekil yönlendirir ve iletir; kurallardaki hız sınırları, devre kesiciler ve hata enjeksiyonları okunup doğrulanır ama P2 ve P5'e kadar uygulanmaz, yakalama ve yük koşuları ise henüz yok.
+- **Henüz hata enjeksiyonu, yakalama ya da yük koşusu yok:** vekil yönlendirir, iletir, hız sınırlar ve devre keser; kurallardaki hata enjeksiyonları okunup doğrulanır ama P5'e kadar uygulanmaz, yakalama ve yük koşuları henüz yok, kurallar ise sıcak yenileme P3'te gelene kadar açılışta okunur.
 - **Yalnızca HTTP/1.1:** HTTP/2, gRPC ve HTTPS araya girme çekirdek kapsamın dışında.
 - **Ekran görüntüsü değil, maket:** tasarım önizlemesi çalışan panoyu değil, planlanan panoyu gösterir.
-- **Kıyaslamalar yalnızca iletimi kapsıyor:** sınırlayıcı ve yük üreteci rakamları P2 ve P5'te gelecek; P1 rakamları tek bir geliştirme makinesinden alındı.
+- **Kıyaslamalar iletimi ve sınırlayıcı doğruluğunu kapsıyor:** yük üreteci rakamları P5'te gelecek; rakamlar tek bir geliştirme makinesinden alındı.
 
 ## Proje yapısı
 
@@ -282,8 +282,8 @@ Chokepoint/
 | Belge | İçerik |
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Bileşen ve istek akışı diyagramları, paketler, kural modeli, temel mühendislik problemleri |
-| [docs/adr/](docs/adr/) | Mimari karar kayıtları: [0001](docs/adr/0001-own-forwarding-loop.md) `httputil.ReverseProxy` yerine kendi iletim döngüsü, [0002](docs/adr/0002-benchmark-methodology.md) iletim ek yükü için kıyaslama yöntemi |
-| [docs/benchmarks/](docs/benchmarks/) | Kaydedilmiş kıyaslama sonuçları: [P1 iletim](docs/benchmarks/p1-forwarding.md) |
+| [docs/adr/](docs/adr/) | Mimari karar kayıtları: [0001](docs/adr/0001-own-forwarding-loop.md) `httputil.ReverseProxy` yerine kendi iletim döngüsü, [0002](docs/adr/0002-benchmark-methodology.md) iletim ek yükü için kıyaslama yöntemi, [0003](docs/adr/0003-sliding-window-rate-limit.md) paylaşılan hız sınırları için Redis'te ağırlıklı kayan pencere sayacı |
+| [docs/benchmarks/](docs/benchmarks/) | Kaydedilmiş kıyaslama sonuçları: [P1 iletim](docs/benchmarks/p1-forwarding.md), [P2 sınırlayıcı doğruluğu](docs/benchmarks/p2-limiter-accuracy.md) |
 | [docs/STATUS.md](docs/STATUS.md) | Güncel faz, açık pull request, son CI sonucu, sonraki adım |
 
 ## Lisans

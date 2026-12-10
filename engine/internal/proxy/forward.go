@@ -166,11 +166,13 @@ func (p *Proxy) upstreamError(ctx context.Context, w http.ResponseWriter, r *htt
 		switch {
 		case body.timedOut.Load():
 			p.log.WarnContext(r.Context(), "request body idle timeout", "upstream", target.Host)
+			exchangeFrom(r.Context()).markLocal() // the client's fault, not the upstream's
 			w.Header().Set("Connection", "close")
 			http.Error(w, http.StatusText(http.StatusRequestTimeout), http.StatusRequestTimeout)
 			return
 		case body.failed.Load() && r.Context().Err() == nil:
 			p.log.InfoContext(r.Context(), "malformed request body", "err", err)
+			exchangeFrom(r.Context()).markLocal() // the client's fault, not the upstream's
 			w.Header().Set("Connection", "close")
 			http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
 			return
