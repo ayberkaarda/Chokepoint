@@ -2,7 +2,11 @@ import { expect, test } from "@playwright/test";
 
 test("a load run starts, shows live progress and stops", async ({ page }) => {
   await page.goto("/load");
-  await page.getByRole("button", { name: "New run" }).first().click();
+  // With no runs kept the form is already open; otherwise open it.
+  const form = page.getByRole("form", { name: "New load run" });
+  const newRun = page.getByRole("button", { name: "New run" }).first();
+  await expect(form.or(newRun).first()).toBeVisible();
+  if (!(await form.isVisible())) await newRun.click();
   await page
     .getByRole("group", { name: "Presets" })
     .getByRole("button", { name: "Short ramp, 20 s" })
