@@ -104,6 +104,7 @@ func (m *Manager) Start(sc Scenario) (*Run, error) {
 		return nil, err
 	}
 	c.queueSize = m.lim.QueueSize
+	c.maxRPS = m.lim.MaxRPS
 	c.sc.Headers = redactHeaders(sc.Headers)
 	c.sc.Stages = slices.Clone(sc.Stages)
 	if sc.SLO != nil {

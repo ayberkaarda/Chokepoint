@@ -252,6 +252,7 @@ type compiled struct {
 	slo         *SLO
 	body        []byte
 	queueSize   int
+	maxRPS      float64 // Limits.MaxRPS: closed stages are paced to it
 }
 
 // compile validates sc against the limits and the allowed targets and
