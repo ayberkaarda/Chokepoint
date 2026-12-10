@@ -102,21 +102,33 @@ export class LiveHub {
   private open(): void {
     this.setState("connecting");
     let opened = false;
-    const socket = this.opts.connect({
-      onOpen: () => {
-        opened = true;
-        this.attempt = 0;
-        this.setState("live");
-      },
-      onMessage: (raw) => this.publish(raw),
-      onClose: () => {
-        if (this.socket !== socket) return;
-        this.socket = undefined;
-        this.setState("down");
-        if (!opened) this.attempt++;
-        if (this.subs.size > 0) this.scheduleRetry();
-      },
-    });
+    let socket: UpstreamSocket | undefined;
+    const onClose = () => {
+      if (this.socket !== socket) return;
+      this.socket = undefined;
+      this.setState("down");
+      if (!opened) this.attempt++;
+      if (this.subs.size > 0) this.scheduleRetry();
+    };
+    try {
+      socket = this.opts.connect({
+        onOpen: () => {
+          opened = true;
+          this.attempt = 0;
+          this.setState("live");
+        },
+        onMessage: (raw) => this.publish(raw),
+        onClose,
+      });
+    } catch {
+      // A connect that throws (e.g. a malformed admin URL) counts as a
+      // failed attempt: report "down" and retry with back-off.
+      this.socket = undefined;
+      this.setState("down");
+      this.attempt++;
+      if (this.subs.size > 0) this.scheduleRetry();
+      return;
+    }
     this.socket = socket;
   }
 

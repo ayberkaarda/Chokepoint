@@ -161,6 +161,26 @@ describe("LiveHub", () => {
   });
 });
 
+describe("LiveHub connect failures (W10)", () => {
+  it("reports down and retries when connect throws", () => {
+    const t = fakeTimers();
+    let calls = 0;
+    const hub = new LiveHub({
+      connect: () => {
+        calls++;
+        throw new SyntaxError("bad URL");
+      },
+      timers: t.timers,
+    });
+    const a = sub();
+    expect(() => hub.subscribe(a.s)).not.toThrow();
+    expect(a.got.some((c) => c.includes('"state":"down"'))).toBe(true);
+    expect(t.size).toBe(1);
+    t.runAll();
+    expect(calls).toBe(2);
+  });
+});
+
 describe("streamSubscriber", () => {
   it("refuses chunks when the stream queue is full and closes cleanly", async () => {
     const onEnd = vi.fn();
