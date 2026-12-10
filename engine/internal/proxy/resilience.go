@@ -231,7 +231,7 @@ func (p *Proxy) forwardResilient(w http.ResponseWriter, r *http.Request, rt *Rou
 			body.failed.Store(true)
 		}
 		if err != nil {
-			p.upstreamError(ctx, w, r, body, rt.Pool.Name(), err)
+			p.upstreamError(ctx, w, r, body, rt.Pool.Endpoints()[0].Host, err) // a host, never credentials
 			return
 		}
 		payload = b
