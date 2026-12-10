@@ -257,8 +257,18 @@ services:
       # it those figures are left out.
       CHOKEPOINT_PROMETHEUS_URL: http://prometheus:9090
       # Host names the dashboard answers besides localhost, 127.0.0.1 and
-      # ::1 (comma-separated, "*.example.com" patterns allowed).
+      # ::1 (comma-separated, "*.example.com" patterns allowed; "*" is
+      # refused because it would let DNS-rebinding pages in).
       CHOKEPOINT_WEB_HOSTS: ${CHOKEPOINT_WEB_HOSTS:-}
+      # Behind a reverse proxy that rewrites the Host header, list the
+      # public origin(s) browsers use (e.g. https://dash.example.com) so
+      # state-changing requests pass the same-origin check, and add the
+      # rewritten host name (e.g. web) to CHOKEPOINT_WEB_HOSTS. A proxy
+      # that preserves Host needs neither.
+      CHOKEPOINT_WEB_ORIGINS: ${CHOKEPOINT_WEB_ORIGINS:-}
+      # The data-plane address used in "Copy as curl" (never the captured
+      # Host header, which the client chose).
+      CHOKEPOINT_PROXY_URL: ${CHOKEPOINT_PROXY_URL:-http://localhost:8080}
       PORT: "3000"
       HOSTNAME: 0.0.0.0
     # The dashboard can change the rules and start load runs, so it is

@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { filterQuery, matchEndpoint } from "./allowlist";
-import { checkJsonContentType, checkSameOrigin, hostAllowed, hostName } from "./guards";
+import {
+  allowedHosts,
+  allowedOrigins,
+  checkJsonContentType,
+  checkSameOrigin,
+  hostAllowed,
+  hostName,
+} from "./guards";
 
 const h = (o: Record<string, string>) => new Headers(o);
 
@@ -42,7 +49,10 @@ describe("allowlist", () => {
 
   it("keeps only the endpoint's query parameters", () => {
     const e = matchEndpoint("GET", "/captures")!;
-    const q = filterQuery(e, new URLSearchParams("q=status:5xx&limit=10&token=x&before=a"));
+    const { query: q } = filterQuery(
+      e,
+      new URLSearchParams("q=status:5xx&limit=10&token=x&before=a"),
+    );
     expect(q.toString()).toBe("q=status%3A5xx&limit=10&before=a");
   });
 });
@@ -105,5 +115,38 @@ describe("same-origin check", () => {
       checkJsonContentType(h({ "content-type": "application/x-www-form-urlencoded" })).ok,
     ).toBe(false);
     expect(checkJsonContentType(h({})).ok).toBe(false);
+  });
+});
+
+describe("host and origin configuration (W6, W7)", () => {
+  it("refuses * and single-label wildcards in CHOKEPOINT_WEB_HOSTS", () => {
+    const list = allowedHosts("*, *.com, dash.example.com, *.lab.example");
+    expect(list).not.toContain("*");
+    expect(list).not.toContain("*.com");
+    expect(list).toContain("dash.example.com");
+    expect(list).toContain("*.lab.example");
+    expect(hostAllowed("evil.example", list)).toBe(false);
+  });
+
+  it("accepts a configured public origin when a reverse proxy rewrote Host", () => {
+    const origins = allowedOrigins("https://dash.example.com, nonsense, ftp://x");
+    expect(origins).toEqual(["https://dash.example.com"]);
+    const headers = h({
+      "sec-fetch-site": "same-origin",
+      origin: "https://dash.example.com",
+      host: "web:3000",
+    });
+    expect(checkSameOrigin(headers, origins, ["web"]).ok).toBe(true);
+    expect(checkSameOrigin(headers, [], ["web"]).ok).toBe(false);
+  });
+
+  it("still refuses a same-host Origin whose host is not allowed (DNS rebinding)", () => {
+    const headers = h({ origin: "http://rebound.example:3000", host: "rebound.example:3000" });
+    expect(checkSameOrigin(headers, [], allowedHosts("")).ok).toBe(false);
+  });
+
+  it("refuses another port on the same host", () => {
+    const headers = h({ origin: "http://localhost:5173", host: "localhost:3000" });
+    expect(checkSameOrigin(headers, [], allowedHosts("")).ok).toBe(false);
   });
 });
